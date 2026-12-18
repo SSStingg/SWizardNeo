@@ -937,5 +937,13 @@ extension L10nTable {
         "更新包校验失败，已取消更新，当前应用未受影响。": "Falha na validação do pacote de atualização. Atualização cancelada; a app atual está intacta.",
         "下载更新失败（HTTP {0}）。": "Falha ao transferir a atualização (HTTP {0}).",
         "替换应用失败：{0}。已恢复当前应用。": "Falha ao substituir a app: {0}. A app atual foi restaurada.",
+        "上传队列（{0}）": "Fila de envio ({0})",
+        "清除队列": "Limpar fila",
+        "等待上传": "Aguardando",
+        "正在上传": "Enviando",
+        "上传完成": "Enviado",
+        "上传失败": "Falha no envio",
+        "已跳过": "Ignorado",
+        "已取消": "Cancelado",
     ]
 }

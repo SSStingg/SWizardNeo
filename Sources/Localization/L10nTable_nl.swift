@@ -937,5 +937,13 @@ extension L10nTable {
         "更新包校验失败，已取消更新，当前应用未受影响。": "Validatie van updatepakket mislukt. Update geannuleerd; de huidige app is onaangetast.",
         "下载更新失败（HTTP {0}）。": "Downloaden van update mislukt (HTTP {0}).",
         "替换应用失败：{0}。已恢复当前应用。": "App vervangen mislukt: {0}. De huidige app is hersteld.",
+        "上传队列（{0}）": "Uploadwachtrij ({0})",
+        "清除队列": "Wachtrij wissen",
+        "等待上传": "Wachtend",
+        "正在上传": "Bezig met uploaden",
+        "上传完成": "Geüpload",
+        "上传失败": "Upload mislukt",
+        "已跳过": "Overgeslagen",
+        "已取消": "Geannuleerd",
     ]
 }

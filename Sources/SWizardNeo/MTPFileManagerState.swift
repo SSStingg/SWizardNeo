@@ -150,6 +150,28 @@ final class MTPFileManagerState {
         let isDestructive: Bool
     }
 
+    /// 上传队列条目：一次拖多个文件逐个排队传，界面逐项显示状态。
+    struct UploadQueueItem: Identifiable, Equatable {
+        enum Status: Equatable {
+            case waiting, transferring, done, failed, skipped, cancelled
+        }
+        let id: UUID
+        let name: String
+        let size: UInt64
+        var status: Status = .waiting
+    }
+
+    /// 待传批次：拖放当刻锁定目标分区/目录，排队期间用户
+    /// 导航到别处也不串目录。
+    private struct PendingUpload {
+        let urls: [URL]
+        let folder: MTPDaemonItem?
+        let storage: MTPDaemonStorage
+        let pathNames: [String]
+        let parentID: UInt32
+        let queueIDs: [UUID]
+    }
+
     enum ConflictDecision: Equatable {
         case replace
         case skip
@@ -197,6 +219,12 @@ final class MTPFileManagerState {
     private(set) var listingCount = 0
     var errorMessage: String?
     private(set) var transfer: TransferState?
+    /// 上传队列（当前批 + 排队批），传完保留结果供查看，
+    /// 下一批新上传开始时清掉旧结果。
+    private(set) var uploadQueue: [UploadQueueItem] = []
+    private var pendingUploads: [PendingUpload] = []
+    private var isProcessingUploadQueue = false
+    var isUploadQueueActive: Bool { isProcessingUploadQueue }
     var isBusyOperation = false // 内部可写，便于拦截逻辑测试
     var namePrompt: NamePrompt?
     var deletePrompt: DeletePrompt?
@@ -365,7 +393,8 @@ final class MTPFileManagerState {
     /// 上传到当前目录（folder 为 nil）或指定文件夹行是否允许。
     func canUpload(toFolder folder: MTPDaemonItem?) -> Bool {
         let targetPath = currentPathNames + (folder.map { [$0.name] } ?? [])
-        return isConnected && !isBusyOperation
+        // 上传进行中允许继续拖放排队；其它操作占 busy 时不许。
+        return isConnected && (!isBusyOperation || isProcessingUploadQueue)
             && (currentStorage?.canUpload(path: targetPath) ?? false)
     }
 
@@ -1075,6 +1104,16 @@ final class MTPFileManagerState {
     }
 
     func cancelCurrentOperation() {
+        // 取消即取消整个队列：排队批不再传，逐项标已取消。
+        if !pendingUploads.isEmpty {
+            let pendingIDs = Set(pendingUploads.flatMap(\.queueIDs))
+            pendingUploads = []
+            for index in uploadQueue.indices
+            where pendingIDs.contains(uploadQueue[index].id)
+                && uploadQueue[index].status == .waiting {
+                uploadQueue[index].status = .cancelled
+            }
+        }
         batchCancelRequested = true
         deleteCancelRequested = true
         daemon.cancelCurrent()
@@ -1139,6 +1178,7 @@ final class MTPFileManagerState {
     // MARK: - 上传
 
     private struct UploadJob {
+        let queueID: UUID
         let source: URL
         /// 相对目标目录的子目录段（空表示直接传到目标目录）。
         let relativeDirectories: [String]
@@ -1147,10 +1187,11 @@ final class MTPFileManagerState {
         let isDirectory: Bool
     }
 
-    private func expandUploadJobs(urls: [URL]) -> [UploadJob] {
+    private func expandUploadJobs(urls: [URL], queueIDs: [UUID]) -> [UploadJob] {
         var jobs: [UploadJob] = []
         let fileManager = FileManager.default
-        for url in urls {
+        for (index, url) in urls.enumerated() {
+            let queueID = queueIDs[index]
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
                 log(trf("跳过不存在的文件：{0}", url.lastPathComponent), level: .warning)
@@ -1158,12 +1199,12 @@ final class MTPFileManagerState {
             }
             if !isDirectory.boolValue {
                 let size = (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-                jobs.append(UploadJob(source: url, relativeDirectories: [],
+                jobs.append(UploadJob(queueID: queueID, source: url, relativeDirectories: [],
                                       name: url.lastPathComponent, size: size,
                                       isDirectory: false))
                 continue
             }
-            jobs.append(UploadJob(source: url, relativeDirectories: [],
+            jobs.append(UploadJob(queueID: queueID, source: url, relativeDirectories: [],
                                   name: url.lastPathComponent, size: 0,
                                   isDirectory: true))
             let rootPath = url.path
@@ -1178,7 +1219,7 @@ final class MTPFileManagerState {
                         forKeys: [.isDirectoryKey, .fileSizeKey])
                     let childIsDirectory = values?.isDirectory ?? false
                     jobs.append(UploadJob(
-                        source: child,
+                        queueID: queueID, source: child,
                         relativeDirectories: [url.lastPathComponent] + Array(components.dropLast()),
                         name: last,
                         size: UInt64(values?.fileSize ?? 0),
@@ -1196,7 +1237,23 @@ final class MTPFileManagerState {
         }
     }
 
-    /// 上传文件/文件夹到当前目录（或指定文件夹行）。同名冲突逐个弹窗确认。
+    private func setQueueStatus(_ ids: [UUID],
+                                _ status: UploadQueueItem.Status) {
+        let wanted = Set(ids)
+        for index in uploadQueue.indices
+        where wanted.contains(uploadQueue[index].id) {
+            uploadQueue[index].status = status
+        }
+    }
+
+    /// 清除已结束的队列结果（传输中不许清）。
+    func clearUploadQueue() {
+        guard !isProcessingUploadQueue else { return }
+        uploadQueue = []
+    }
+
+    /// 上传入口：一次可拖多个文件；已有上传在传时新批自动
+    /// 排队逐个传，不再报「已有操作在进行」。
     func upload(urls: [URL], toFolder folder: MTPDaemonItem? = nil) async {
         log(trf("收到上传请求：{0} 项（{1}）。", urls.count, urls.map(\.lastPathComponent).joined(separator: "、")))
         guard !urls.isEmpty else {
@@ -1209,9 +1266,56 @@ final class MTPFileManagerState {
             log(tr("上传中止：未连接或无当前分区。"), level: .error)
             return
         }
-        guard !isBusyOperation else {
+        guard !isBusyOperation || isProcessingUploadQueue else {
             errorMessage = tr("已有操作在进行，等它结束再试。")
             log(tr("上传中止：已有操作未结束。"), level: .warning)
+            return
+        }
+        let targetPathNames = currentPathNames + (folder.map { [$0.name] } ?? [])
+        guard storage.canUpload(path: targetPathNames) else {
+            errorMessage = storage.restrictionHint(path: targetPathNames)
+                ?? tr("当前分区不允许上传。")
+            return
+        }
+        if !isProcessingUploadQueue { uploadQueue = [] }
+        let queueIDs = urls.map { _ in UUID() }
+        for (url, id) in zip(urls, queueIDs) {
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            uploadQueue.append(UploadQueueItem(
+                id: id, name: url.lastPathComponent, size: size))
+        }
+        pendingUploads.append(PendingUpload(
+            urls: urls, folder: folder, storage: storage,
+            pathNames: currentPathNames, parentID: currentParentID,
+            queueIDs: queueIDs))
+        if isProcessingUploadQueue {
+            log(trf("已加入队列 {0} 个文件", urls.count))
+            return
+        }
+        isProcessingUploadQueue = true
+        while !pendingUploads.isEmpty {
+            let pending = pendingUploads.removeFirst()
+            if !isConnected {
+                setQueueStatus(pending.queueIDs, .failed)
+                log(tr("未连接 Switch，无法上传。"), level: .error)
+                continue
+            }
+            await performUpload(pending)
+        }
+        isProcessingUploadQueue = false
+    }
+
+    /// 执行一批上传（队列逐批调用）。同名冲突逐个弹窗确认，
+    /// 单个文件失败继续下一个，不停整批（会话级失败除外）。
+    private func performUpload(_ pending: PendingUpload) async {
+        let urls = pending.urls
+        let folder = pending.folder
+        let storage = pending.storage
+        guard isConnected else {
+            setQueueStatus(pending.queueIDs, .failed)
+            errorMessage = tr("未连接 Switch，无法上传。")
+            log(tr("上传中止：未连接或无当前分区。"), level: .error)
             return
         }
         // 同步占位：确认弹窗阶段也算 busy，防第二个操作进来
@@ -1220,14 +1324,16 @@ final class MTPFileManagerState {
         defer { finishTransferOperation(generation: generation) }
         batchCancelRequested = false
         applyToAllDecision = nil
-        let targetPathNames = currentPathNames + (folder.map { [$0.name] } ?? [])
+        let targetPathNames = pending.pathNames + (folder.map { [$0.name] } ?? [])
         guard storage.canUpload(path: targetPathNames) else {
+            setQueueStatus(pending.queueIDs, .skipped)
             errorMessage = storage.restrictionHint(path: targetPathNames)
                 ?? tr("当前分区不允许上传。")
             return
         }
-        var jobs = expandUploadJobs(urls: urls)
+        var jobs = expandUploadJobs(urls: urls, queueIDs: pending.queueIDs)
         guard !jobs.isEmpty else {
+            setQueueStatus(pending.queueIDs, .skipped)
             errorMessage = tr("所选文件展开后为空（可能不存在或读不到），未上传。")
             log(tr("上传中止：展开后无文件。"), level: .error)
             return
@@ -1242,6 +1348,10 @@ final class MTPFileManagerState {
                     level: .warning)
             }
             jobs = packages
+            // 被安装入口过滤掉的条目标已跳过
+            let keptIDs = Set(jobs.map(\.queueID))
+            setQueueStatus(pending.queueIDs.filter { !keptIDs.contains($0) },
+                           .skipped)
             guard !jobs.isEmpty else {
                 errorMessage = tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
                 return
@@ -1251,7 +1361,10 @@ final class MTPFileManagerState {
                     title: tr("安装到机身内存？"),
                     message: trf("将把 {0} 个游戏包安装到机身内存。虚拟系统下装机身内存更慢、更不稳，一般建议装到 SD 卡。", jobs.count),
                     confirmTitle: tr("安装到机身内存"), isDestructive: false)
-                guard confirmed, isOperationCurrent(generation) else { return }
+                guard confirmed, isOperationCurrent(generation) else {
+                    setQueueStatus(pending.queueIDs, .cancelled)
+                    return
+                }
             }
         }
         if storage.kind == .saves {
@@ -1259,7 +1372,10 @@ final class MTPFileManagerState {
                 title: tr("恢复存档？"),
                 message: tr("上传到存档区即恢复存档，同名文件会被覆盖且无回收站。建议先把现有存档下载备份。确定继续？"),
                 confirmTitle: tr("继续恢复"), isDestructive: true)
-            guard confirmed, isOperationCurrent(generation) else { return }
+            guard confirmed, isOperationCurrent(generation) else {
+                setQueueStatus(pending.queueIDs, .cancelled)
+                return
+            }
         }
 
         errorMessage = nil
@@ -1268,13 +1384,14 @@ final class MTPFileManagerState {
         batchCompletedBytes = 0
         transferStartedAt = Date()
 
-        let targetParentID = folder?.id ?? currentParentID
+        let targetParentID = folder?.id ?? pending.parentID
         // 每个父目录的现有条目缓存（小写名 -> 条目），冲突判断用
         var listings: [UInt32: [String: MTPDaemonItem]] = [:]
         func loadListing(parentID: UInt32) async throws -> [String: MTPDaemonItem] {
             if let cached = listings[parentID] { return cached }
             let collected: [MTPDaemonItem]
-            if folder == nil, parentID == currentParentID {
+            if folder == nil, parentID == currentParentID,
+               selectedStorageID == storage.id {
                 collected = items
             } else {
                 let collector = DaemonItemCollector()
@@ -1323,16 +1440,39 @@ final class MTPFileManagerState {
         var failed = 0
         var batchCancelled = false
         var reconnectAfterCancel = false
+        // 队列条目状态：文件夹展开多 job，全部结束才定最终状态，
+        // 失败优先于跳过优先于完成。
+        var queueRemaining: [UUID: Int] = [:]
+        for job in jobs { queueRemaining[job.queueID, default: 0] += 1 }
+        var queueWorst: [UUID: UploadQueueItem.Status] = [:]
+        func noteQueueJob(_ job: UploadJob,
+                          _ outcome: UploadQueueItem.Status) {
+            let rank: [UploadQueueItem.Status: Int] =
+                [.done: 0, .skipped: 1, .cancelled: 2, .failed: 3]
+            if (rank[outcome] ?? 0) > (rank[queueWorst[job.queueID] ?? .done] ?? 0) {
+                queueWorst[job.queueID] = outcome
+            }
+            queueRemaining[job.queueID, default: 1] -= 1
+            if queueRemaining[job.queueID] == 0 {
+                setQueueStatus([job.queueID],
+                               queueWorst[job.queueID] ?? .done)
+            }
+        }
         for job in jobs {
             if !isOperationCurrent(generation) {
                 batchCancelled = true
                 break
             }
             var uploadStarted = false
+            if let index = uploadQueue.firstIndex(where: { $0.id == job.queueID }),
+               uploadQueue[index].status == .waiting {
+                uploadQueue[index].status = .transferring
+            }
             do {
                 if job.isDirectory {
                     _ = try await ensureDirectory(
                         relativeDirectories: job.relativeDirectories + [job.name])
+                    noteQueueJob(job, .done)
                     continue
                 }
                 let parentID = try await ensureDirectory(
@@ -1346,6 +1486,7 @@ final class MTPFileManagerState {
                     if existing.isDirectory {
                         log(trf("跳过 {0}：设备上有同名文件夹。", job.name), level: .warning)
                         skipped += 1
+                        noteQueueJob(job, .skipped)
                         continue
                     }
                     let decision = await askConflict(
@@ -1360,10 +1501,12 @@ final class MTPFileManagerState {
                     switch decision {
                     case .stop:
                         batchCancelRequested = true
+                        noteQueueJob(job, .cancelled)
                         continue
                     case .skip:
                         skipped += 1
                         batchCompletedBytes += job.size
+                        noteQueueJob(job, .skipped)
                         continue
                     case .replace:
                         overwrite = .replace
@@ -1375,6 +1518,7 @@ final class MTPFileManagerState {
                 if let invalid = MTPFileNameValidator.validate(remoteName) {
                     log(trf("跳过 {0}：{1}", job.name, invalid), level: .warning)
                     skipped += 1
+                    noteQueueJob(job, .skipped)
                     continue
                 }
                 guard let staging = daemon.stagingDirectory else {
@@ -1408,6 +1552,7 @@ final class MTPFileManagerState {
                     }
                 }
                 batchCompletedBytes += job.size
+                noteQueueJob(job, result.skipped ? .skipped : .done)
                 if result.skipped {
                     skipped += 1
                 } else {
@@ -1447,6 +1592,7 @@ final class MTPFileManagerState {
                     break
                 }
                 failed += 1
+                noteQueueJob(job, .failed)
                 let message = daemonError?.message ?? error.localizedDescription
                 errorMessage = message
                 log(trf("上传 {0} 失败：{1}", job.name, message), level: .error)
@@ -1460,6 +1606,15 @@ final class MTPFileManagerState {
             }
         }
         if batchCancelRequested { batchCancelled = true }
+        if batchCancelled {
+            // 本批没传完的条目（当前+排队）标已取消，已完成的不动
+            for index in uploadQueue.indices
+            where pending.queueIDs.contains(uploadQueue[index].id)
+                && (uploadQueue[index].status == .waiting
+                    || uploadQueue[index].status == .transferring) {
+                uploadQueue[index].status = .cancelled
+            }
+        }
         if batchCancelled {
             log(trf("已取消：已完成 {0} 个（已保留），其余未传。", succeeded),
                 level: .warning)
@@ -1477,7 +1632,8 @@ final class MTPFileManagerState {
             await connect()
             return
         }
-        if folder == nil, isConnected {
+        if folder == nil, isConnected, selectedStorageID == storage.id,
+           currentParentID == pending.parentID {
             await listCurrent()
         }
         await refreshStorages()

@@ -937,5 +937,13 @@ extension L10nTable {
         "更新包校验失败，已取消更新，当前应用未受影响。": "Prüfung des Update-Pakets fehlgeschlagen. Update abgebrochen; die aktuelle App ist unverändert.",
         "下载更新失败（HTTP {0}）。": "Download des Updates fehlgeschlagen (HTTP {0}).",
         "替换应用失败：{0}。已恢复当前应用。": "Ersetzen der App fehlgeschlagen: {0}. Die aktuelle App wurde wiederhergestellt.",
+        "上传队列（{0}）": "Upload-Warteschlange ({0})",
+        "清除队列": "Warteschlange leeren",
+        "等待上传": "Wartend",
+        "正在上传": "Wird hochgeladen",
+        "上传完成": "Hochgeladen",
+        "上传失败": "Upload fehlgeschlagen",
+        "已跳过": "Übersprungen",
+        "已取消": "Abgebrochen",
     ]
 }

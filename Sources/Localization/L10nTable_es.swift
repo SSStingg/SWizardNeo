@@ -937,5 +937,13 @@ extension L10nTable {
         "更新包校验失败，已取消更新，当前应用未受影响。": "La validación del paquete de actualización falló. Actualización cancelada; la app actual no se ha modificado.",
         "下载更新失败（HTTP {0}）。": "Error al descargar la actualización (HTTP {0}).",
         "替换应用失败：{0}。已恢复当前应用。": "Error al reemplazar la app: {0}. Se ha restaurado la app actual.",
+        "上传队列（{0}）": "Cola de subida ({0})",
+        "清除队列": "Borrar cola",
+        "等待上传": "En espera",
+        "正在上传": "Subiendo",
+        "上传完成": "Subido",
+        "上传失败": "Error al subir",
+        "已跳过": "Omitido",
+        "已取消": "Cancelado",
     ]
 }

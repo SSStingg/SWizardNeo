@@ -937,5 +937,13 @@ extension L10nTable {
         "更新包校验失败，已取消更新，当前应用未受影响。": "Convalida del pacchetto di aggiornamento non riuscita. Aggiornamento annullato; l'app attuale è intatta.",
         "下载更新失败（HTTP {0}）。": "Download dell'aggiornamento non riuscito (HTTP {0}).",
         "替换应用失败：{0}。已恢复当前应用。": "Sostituzione dell'app non riuscita: {0}. L'app attuale è stata ripristinata.",
+        "上传队列（{0}）": "Coda di caricamento ({0})",
+        "清除队列": "Svuota coda",
+        "等待上传": "In attesa",
+        "正在上传": "Caricamento",
+        "上传完成": "Caricato",
+        "上传失败": "Caricamento fallito",
+        "已跳过": "Saltato",
+        "已取消": "Annullato",
     ]
 }

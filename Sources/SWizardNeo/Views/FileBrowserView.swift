@@ -348,6 +348,10 @@ struct FileBrowserView: View {
             listHeader
             Divider()
             fileList
+            if !state.uploadQueue.isEmpty {
+                Divider()
+                uploadQueuePanel
+            }
             if let transfer = state.transfer {
                 Divider()
                 transferBar(transfer)
@@ -932,6 +936,85 @@ struct FileBrowserView: View {
         guard item.modificationDate > 0 else { return "—" }
         let date = Date(timeIntervalSince1970: TimeInterval(item.modificationDate))
         return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    /// 上传队列：逐项显示等待/传输中/完成/失败，失败继续下一个。
+    private var uploadQueuePanel: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(trf("上传队列（{0}）", state.uploadQueue.count))
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if !state.isUploadQueueActive {
+                    Button(tr("清除队列")) { state.clearUploadQueue() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(state.uploadQueue) { item in
+                        HStack(spacing: 8) {
+                            Image(systemName: queueIcon(item.status))
+                                .foregroundStyle(queueColor(item.status))
+                                .frame(width: 16)
+                            Text(item.name)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            if item.size > 0 {
+                                Text(formatBytes(item.size))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(queueStatusText(item.status))
+                                .foregroundStyle(queueColor(item.status))
+                                .frame(width: 72, alignment: .trailing)
+                        }
+                        .font(.system(size: 13))
+                    }
+                }
+            }
+            .frame(maxHeight: 132)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(SWTheme.elevated.opacity(0.45))
+    }
+
+    private func queueIcon(
+        _ status: MTPFileManagerState.UploadQueueItem.Status) -> String {
+        switch status {
+        case .waiting: return "clock"
+        case .transferring: return "arrow.up.circle.fill"
+        case .done: return "checkmark.circle.fill"
+        case .failed: return "xmark.circle.fill"
+        case .skipped: return "forward.circle.fill"
+        case .cancelled: return "minus.circle.fill"
+        }
+    }
+
+    private func queueColor(
+        _ status: MTPFileManagerState.UploadQueueItem.Status) -> Color {
+        switch status {
+        case .waiting: return .secondary
+        case .transferring: return SWTheme.accent
+        case .done: return .green
+        case .failed: return .red
+        case .skipped, .cancelled: return .orange
+        }
+    }
+
+    private func queueStatusText(
+        _ status: MTPFileManagerState.UploadQueueItem.Status) -> String {
+        switch status {
+        case .waiting: return tr("等待上传")
+        case .transferring: return tr("正在上传")
+        case .done: return tr("上传完成")
+        case .failed: return tr("上传失败")
+        case .skipped: return tr("已跳过")
+        case .cancelled: return tr("已取消")
+        }
     }
 
     private func transferBar(_ transfer: MTPFileManagerState.TransferState) -> some View {

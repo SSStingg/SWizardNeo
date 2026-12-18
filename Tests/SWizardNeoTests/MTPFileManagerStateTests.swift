@@ -109,6 +109,40 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(daemon.uploads.first?.overwrite, .fail)
     }
 
+    func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        daemon.failUploadNames = ["b.txt"]
+        let a = try makeTempFile(name: "a.txt", contents: "a")
+        let b = try makeTempFile(name: "b.txt", contents: "b")
+        let c = try makeTempFile(name: "c.nsp", contents: "c")
+        defer { [a, b, c].forEach { try? FileManager.default.removeItem(at: $0) } }
+        await state.upload(urls: [a, b, c])
+        XCTAssertEqual(daemon.uploads.map(\.name), ["a.txt", "b.txt", "c.nsp"])
+        XCTAssertEqual(state.uploadQueue.map(\.status),
+                       [.done, .failed, .done])
+    }
+
+    func testUploadWhileTransferringQueuesAndCancelCancelsQueue() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        daemon.uploadHangsUntilCancel = true
+        let a = try makeTempFile(name: "a.nsp", contents: "a")
+        let b = try makeTempFile(name: "b.nsp", contents: "b")
+        defer { [a, b].forEach { try? FileManager.default.removeItem(at: $0) } }
+        let first = Task { await state.upload(urls: [a]) }
+        try await waitUntil { state.transfer != nil }
+        // 传输中再拖：排队不拒绝
+        await state.upload(urls: [b])
+        XCTAssertEqual(state.uploadQueue.map(\.status),
+                       [.transferring, .waiting])
+        state.cancelCurrentOperation()
+        await first.value
+        XCTAssertEqual(daemon.uploads.map(\.name), ["a.nsp"])
+        XCTAssertEqual(state.uploadQueue.map(\.status),
+                       [.cancelled, .cancelled])
+    }
+
     func testUploadConflictReplaceUsesDeleteThenSend() async throws {
         let (state, daemon, _) = makeState()
         await state.connect()
@@ -560,6 +594,7 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     var resumeError: MTPDaemonError?
     /// 上传挂起直到 cancelCurrent（模拟大文件传输中取消）。
     var uploadHangsUntilCancel = false
+    var failUploadNames: Set<String> = []
     var cancelErrorCode = "CANCELLED"
     var cancelMessage = "已取消"
     /// mkdir 挂起，cancelCurrent 时以成功返回（模拟取消发生在
@@ -773,6 +808,9 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
                 size: UInt64, overwrite: MTPOverwriteMode,
                 onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> (itemID: UInt32, replaced: Bool, skipped: Bool) {
         uploads.append(UploadRecord(name: name, overwrite: overwrite))
+        if failUploadNames.contains(name) {
+            throw MTPDaemonError(code: "IO_ERROR", message: "模拟失败")
+        }
         if uploadHangsUntilCancel {
             onProgress(size / 2, size)
             try await withCheckedThrowingContinuation { continuation in
