@@ -71,7 +71,7 @@ jobs:
           fi
 
       - name: Install build dependencies
-        run: brew install libusb libmtp
+        run: brew install libusb libmtp pkg-config
 
       - name: Build and package app bundle
         run: |
@@ -168,33 +168,22 @@ jobs:
           rm -rf "$PACKAGE_DIR"
           mkdir -p "$PACKAGE_DIR"
           mv "$APP_DIR" "$PACKAGE_DIR/SWizardNeo.app"
-          ditto -c -k --sequesterRsrc --keepParent "$PACKAGE_DIR" "SWizardNeo-${VERSION}-macos-arm64.zip"
+          ln -s /Applications "$PACKAGE_DIR/Applications"
+          hdiutil create -volname "SWizardNeo" -srcfolder "$PACKAGE_DIR" -ov -format UDZO "SWizardNeo-${VERSION}-macos-arm64.dmg"
 
       - name: Generate release notes
         run: |
-          PREVIOUS_TAG=$(git tag --sort=-creatordate | grep -Fxv "$VERSION" | head -n1 || true)
-
           {
             echo "## SWizardNeo ${VERSION}"
             echo ""
-            echo "Alpha release of SWizardNeo for Nintendo Switch installs."
+            echo "One app for everything between your Mac and your Switch: connect, transfer files, install games, and upgrade Atmosphere packs."
             echo ""
-            echo "### What's New"
-            if [[ -n "$PREVIOUS_TAG" ]]; then
-              git log --pretty='- %s' "${PREVIOUS_TAG}..${VERSION}"
-            else
-              echo "- Initial release"
-            fi
+            echo "- Four modes: MTP, DBIbackend, FTP, Hekate USB"
+            echo "- 14 languages, auto-detected"
+            echo "- Requires macOS 15+ on Apple Silicon"
             echo ""
-            echo "### Download"
-            printf -- '- Use `SWizardNeo-%s-macos-arm64.zip`\n' "$VERSION"
-            echo "- Unzip the archive"
-            echo "- Install and open from Terminal:"
-            printf -- '  `ditto "$HOME/Downloads/SWizardNeo-%s/SWizardNeo.app" "/Applications/SWizardNeo.app" && xattr -dr com.apple.quarantine "/Applications/SWizardNeo.app" && open "/Applications/SWizardNeo.app"`\n' "$VERSION"
-            echo ""
-            echo "### Notes"
-            echo "- This hobby alpha build is unsigned/not notarized"
-            echo "- Right-click Open may still be blocked on some systems; use the Terminal install command above"
+            echo "Download the DMG, drag SWizardNeo to Applications. The app is unsigned; if macOS blocks first launch, run:"
+            printf -- '`xattr -dr com.apple.quarantine /Applications/SWizardNeo.app`\n'
           } > RELEASE_NOTES.md
 
       - name: Publish GitHub release
@@ -206,7 +195,7 @@ jobs:
           body_path: RELEASE_NOTES.md
           prerelease: ${{ contains(env.VERSION, '-') }}
           make_latest: ${{ inputs.make_latest }}
-          files: SWizardNeo-${{ env.VERSION }}-macos-arm64.zip
+          files: SWizardNeo-${{ env.VERSION }}-macos-arm64.dmg
 
       - name: Publish GitHub release (tag push)
         if: github.event_name == 'push'
@@ -217,4 +206,4 @@ jobs:
           body_path: RELEASE_NOTES.md
           prerelease: ${{ contains(env.VERSION, '-') }}
           make_latest: ${{ contains(env.VERSION, '-') && 'false' || 'true' }}
-          files: SWizardNeo-${{ env.VERSION }}-macos-arm64.zip
+          files: SWizardNeo-${{ env.VERSION }}-macos-arm64.dmg
