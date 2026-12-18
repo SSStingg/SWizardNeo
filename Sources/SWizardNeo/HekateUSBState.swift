@@ -974,10 +974,10 @@ final class HekateUSBState {
             namePrompt = nil
             refresh()
         case .failure(let message):
-            var prompt = prompt
-            prompt.error = message
-            namePrompt = prompt
-            logHandler(trf("[Hekate USB] 新建/改名失败（{0}）：{1}", prompt.target?.lastPathComponent ?? prompt.text, message), .error)
+            var updatedPrompt = prompt
+            updatedPrompt.error = message
+            namePrompt = updatedPrompt
+            logHandler(trf("[Hekate USB] 新建/改名失败（{0}）：{1}", updatedPrompt.target?.lastPathComponent ?? updatedPrompt.text, message), .error)
         }
     }
 
@@ -1306,13 +1306,12 @@ final class HekateUSBState {
             logHandler(trf("[Hekate USB] 一键升级中止：{0}", error), .error)
             return
         }
-        guard let preview = result.preview else {
+        guard var preview = result.preview else {
             errorMessage = tr("整合包检查失败，未做任何改动。")
             logHandler(tr("[Hekate USB] 一键升级中止：检查无结果。"), .error)
             return
         }
-        var preview = preview
-        preview.volumeUUID = volume?.volumeUUID
+        preview.volumeUUID = volume.volumeUUID
         pendingUpgradeJobs = result.jobs
         pendingUpgradeDirectories = result.directories
         pendingUpgradeDeleteURLs = result.deleteURLs
