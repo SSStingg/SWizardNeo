@@ -107,6 +107,8 @@ final class MTPFileManagerStateTests: XCTestCase {
         await state.upload(urls: [file])
         XCTAssertEqual(daemon.uploads.map(\.name), ["金手指.txt"])
         XCTAssertEqual(daemon.uploads.first?.overwrite, .fail)
+        // 单文件成功不弹汇总
+        XCTAssertNil(state.uploadSummaryPrompt)
     }
 
     func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
@@ -121,6 +123,13 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(daemon.uploads.map(\.name), ["a.txt", "b.txt", "c.nsp"])
         XCTAssertEqual(state.uploadQueue.map(\.status),
                        [.done, .failed, .done])
+        // 队列结束汇总弹窗：数量对、失败文件名逐个列出
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 1)
+        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failedNames, ["b.txt"])
+        state.dismissUploadSummary()
+        XCTAssertNil(state.uploadSummaryPrompt)
     }
 
     func testUploadWhileTransferringQueuesAndCancelCancelsQueue() async throws {
@@ -141,6 +150,8 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(daemon.uploads.map(\.name), ["a.nsp"])
         XCTAssertEqual(state.uploadQueue.map(\.status),
                        [.cancelled, .cancelled])
+        XCTAssertEqual(state.uploadSummaryPrompt?.cancelled, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failedNames, [])
     }
 
     func testUploadConflictReplaceUsesDeleteThenSend() async throws {

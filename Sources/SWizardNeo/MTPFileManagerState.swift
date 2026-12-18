@@ -161,6 +161,15 @@ final class MTPFileManagerState {
         var status: Status = .waiting
     }
 
+    /// 队列结束汇总弹窗：成功/失败/跳过数量 + 失败文件名逐个列出。
+    struct UploadSummary: Equatable {
+        let succeeded: Int
+        let failed: Int
+        let skipped: Int
+        let cancelled: Int
+        let failedNames: [String]
+    }
+
     /// 待传批次：拖放当刻锁定目标分区/目录，排队期间用户
     /// 导航到别处也不串目录。
     private struct PendingUpload {
@@ -230,6 +239,8 @@ final class MTPFileManagerState {
     var deletePrompt: DeletePrompt?
     var conflictPrompt: ConflictPrompt?
     var confirmPrompt: ConfirmPrompt?
+    /// 队列全部传完后的汇总弹窗（单文件成功不弹）。
+    var uploadSummaryPrompt: UploadSummary?
     /// 传输取消确认弹窗（点底部「取消」先确认，确认才断开）。
     var cancelTransferPrompt = false
     /// 已确认取消、等守护进程收尾中（按钮显示「正在取消…」防重复点）。
@@ -1250,7 +1261,10 @@ final class MTPFileManagerState {
     func clearUploadQueue() {
         guard !isProcessingUploadQueue else { return }
         uploadQueue = []
+        uploadSummaryPrompt = nil
     }
+
+    func dismissUploadSummary() { uploadSummaryPrompt = nil }
 
     /// 上传入口：一次可拖多个文件；已有上传在传时新批自动
     /// 排队逐个传，不再报「已有操作在进行」。
@@ -1277,7 +1291,10 @@ final class MTPFileManagerState {
                 ?? tr("当前分区不允许上传。")
             return
         }
-        if !isProcessingUploadQueue { uploadQueue = [] }
+        if !isProcessingUploadQueue {
+            uploadQueue = []
+            uploadSummaryPrompt = nil
+        }
         let queueIDs = urls.map { _ in UUID() }
         for (url, id) in zip(urls, queueIDs) {
             let size = (try? FileManager.default
@@ -1304,6 +1321,17 @@ final class MTPFileManagerState {
             await performUpload(pending)
         }
         isProcessingUploadQueue = false
+        // 队列全部结束弹汇总：失败文件逐个列出，不用翻日志找。
+        // 单文件成功不打扰；多文件或有失败/跳过才弹。
+        let summary = UploadSummary(
+            succeeded: uploadQueue.filter { $0.status == .done }.count,
+            failed: uploadQueue.filter { $0.status == .failed }.count,
+            skipped: uploadQueue.filter { $0.status == .skipped }.count,
+            cancelled: uploadQueue.filter { $0.status == .cancelled }.count,
+            failedNames: uploadQueue.filter { $0.status == .failed }.map(\.name))
+        if uploadQueue.count > 1 || summary.failed > 0 || summary.skipped > 0 {
+            uploadSummaryPrompt = summary
+        }
     }
 
     /// 执行一批上传（队列逐批调用）。同名冲突逐个弹窗确认，
@@ -1613,6 +1641,16 @@ final class MTPFileManagerState {
                 && (uploadQueue[index].status == .waiting
                     || uploadQueue[index].status == .transferring) {
                 uploadQueue[index].status = .cancelled
+            }
+        }
+        if !batchCancelled {
+            // 会话级失败停批等路径下没轮到的条目算失败，
+            // 汇总数量才对得上总数。
+            for index in uploadQueue.indices
+            where pending.queueIDs.contains(uploadQueue[index].id)
+                && (uploadQueue[index].status == .waiting
+                    || uploadQueue[index].status == .transferring) {
+                uploadQueue[index].status = .failed
             }
         }
         if batchCancelled {

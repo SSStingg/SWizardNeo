@@ -1162,7 +1162,7 @@ struct FileBrowserView: View {
     private var dialogOverlay: some View {
         if state.namePrompt != nil || state.deletePrompt != nil
             || state.conflictPrompt != nil || state.confirmPrompt != nil
-            || state.cancelTransferPrompt {
+            || state.cancelTransferPrompt || state.uploadSummaryPrompt != nil {
             ZStack {
                 Color.black.opacity(0.35)
                     .ignoresSafeArea()
@@ -1187,6 +1187,8 @@ struct FileBrowserView: View {
                        value: state.confirmPrompt == nil)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.cancelTransferPrompt)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                       value: state.uploadSummaryPrompt == nil)
         }
     }
 
@@ -1202,7 +1204,53 @@ struct FileBrowserView: View {
             confirmDialog(prompt)
         } else if state.cancelTransferPrompt {
             cancelTransferDialog
+        } else if let summary = state.uploadSummaryPrompt {
+            uploadSummaryDialog(summary)
         }
+    }
+
+    private func uploadSummaryDialog(
+        _ summary: MTPFileManagerState.UploadSummary) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(tr("上传结束"),
+                  systemImage: summary.failed > 0
+                      ? "exclamationmark.triangle.fill"
+                      : "checkmark.circle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(summary.failed > 0 ? .orange : .green)
+            Text(trf("成功 {0} 个，失败 {1} 个，跳过 {2} 个。",
+                     summary.succeeded, summary.failed, summary.skipped))
+                .font(.system(size: 15))
+            if summary.cancelled > 0 {
+                Text(trf("已取消 {0} 个。", summary.cancelled))
+                    .font(.system(size: 15))
+                    .foregroundStyle(.secondary)
+            }
+            if !summary.failedNames.isEmpty {
+                Text(tr("失败的文件："))
+                    .font(.system(size: 15, weight: .semibold))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(summary.failedNames.enumerated()),
+                                id: \.offset) { _, name in
+                            Label(name, systemImage: "xmark.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 180)
+            }
+            HStack {
+                Spacer()
+                Button(tr("关闭")) { state.dismissUploadSummary() }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
     }
 
     private func nameDialog(_ prompt: MTPFileManagerState.NamePrompt) -> some View {

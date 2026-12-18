@@ -945,5 +945,9 @@ extension L10nTable {
         "上传失败": "Échec de l'envoi",
         "已跳过": "Ignoré",
         "已取消": "Annulé",
+        "上传结束": "Envoi terminé",
+        "成功 {0} 个，失败 {1} 个，跳过 {2} 个。": "{0} réussis, {1} échoués, {2} ignorés.",
+        "已取消 {0} 个。": "{0} annulés.",
+        "失败的文件：": "Fichiers en échec :",
     ]
 }
