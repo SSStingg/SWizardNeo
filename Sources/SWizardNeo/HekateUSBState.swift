@@ -245,6 +245,13 @@ final class HekateUSBState {
         private var lastSampleSent: UInt64 = 0
         private var lastSampleAt: Date = Date()
 
+        init(title: String, sent: UInt64, total: UInt64, startedAt: Date) {
+            self.title = title
+            self.sent = sent
+            self.total = total
+            self.startedAt = startedAt
+        }
+
         mutating func noteSent(_ newSent: UInt64, at now: Date = Date()) {
             sent = newSent
             let dt = now.timeIntervalSince(lastSampleAt)
