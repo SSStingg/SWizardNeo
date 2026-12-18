@@ -8,6 +8,13 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt.md) · [Nederlands](README.nl.md) · [Русский](README.ru.md)
 
+<div align="center">
+<h2>Une seule app pour tout entre votre Mac et votre Switch.</h2>
+<p><b>Connecter · Transférer · Installer · Mettre à jour Atmosphere</b></p>
+<p>Fini le jonglage entre outils. SWizardNeo connecte votre Mac à votre Switch, gère vos fichiers, installe vos jeux et met à jour votre pack Atmosphere — tout au même endroit.</p>
+</div>
+
+
 ## Points forts
 
 - **Quatre modes de connexion** dans une seule app — l'un d'eux fonctionne toujours

@@ -8,6 +8,13 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt.md) · [Nederlands](README.nl.md) · [Русский](README.ru.md)
 
+<div align="center">
+<h2>一個程式，搞定 Mac 與 Switch 的一切。</h2>
+<p><b>連接 · 傳檔案 · 裝遊戲 · 升級大氣層整合包</b></p>
+<p>不用再換來換去。SWizardNeo 連接 Mac 與 Switch，檔案管理、遊戲安裝、大氣層整合包升級，一站全部解決。</p>
+</div>
+
+
 ## 功能亮點
 
 - **四種連接模式**合一，總有一種能用

@@ -8,6 +8,13 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt.md) · [Nederlands](README.nl.md) · [Русский](README.ru.md)
 
+<div align="center">
+<h2>आपके Mac और Switch के बीच सब कुछ, एक ही ऐप में।</h2>
+<p><b>कनेक्ट · फ़ाइल ट्रांसफ़र · गेम इंस्टॉल · Atmosphere पैक अपग्रेड</b></p>
+<p>अब अलग-अलग टूल नहीं। SWizardNeo आपके Mac को Switch से जोड़ता है, फ़ाइलें संभालता है, गेम इंस्टॉल करता है और Atmosphere पैक अपग्रेड करता है — सब एक ही जगह।</p>
+</div>
+
+
 ## मुख्य विशेषताएँ
 
 - एक ऐप में **चार कनेक्शन मोड** — कोई न कोई हमेशा काम करता है

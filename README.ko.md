@@ -8,6 +8,13 @@
 
 [English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt.md) · [Nederlands](README.nl.md) · [Русский](README.ru.md)
 
+<div align="center">
+<h2>Mac과 Switch 사이의 모든 것을 앱 하나로.</h2>
+<p><b>연결 · 파일 전송 · 게임 설치 · Atmosphere 팩 업그레이드</b></p>
+<p>더 이상 도구를 바꿔 가며 쓸 필요가 없습니다. SWizardNeo 하나로 Mac과 Switch를 연결하고, 파일 관리부터 게임 설치, Atmosphere 팩 업그레이드까지 모두 해결하세요.</p>
+</div>
+
+
 ## 주요 기능
 
 - **4가지 연결 모드**를 한 앱에 — 하나는 반드시 됩니다
