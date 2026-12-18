@@ -1,0 +1,188 @@
+import Foundation
+
+/// Tracks per-file and overall transfer progress with speed/ETA.
+@Observable
+public final class TransferProgress: @unchecked Sendable {
+    public struct FileProgress: Identifiable, Sendable {
+        public let id: String
+        public let name: String
+        public let totalBytes: UInt64
+        public var transferredBytes: UInt64 = 0
+
+        public var fraction: Double {
+            guard totalBytes > 0 else { return 0 }
+            return Double(transferredBytes) / Double(totalBytes)
+        }
+
+        public var isComplete: Bool { transferredBytes >= totalBytes }
+    }
+
+    public var files: [FileProgress] = []
+    public var currentFileName: String?
+    public var overallStats: TransferStats = .zero
+
+    private var speedCalculator: SpeedCalculator?
+    /// 每文件已实际发送的字节区间（合并后）。DBIbackend 是随机读：
+    /// Switch 先读文件尾部元数据，请求偏移会直接跳到 99%，
+    /// 进度只能按实际发出的唯一字节算，重复请求同一段不重复计数。
+    private var sentRanges: [String: [(start: UInt64, end: UInt64)]] = [:]
+    /// 本次传输开始时间：FTP 在上传开始时记，平均速度 =
+    /// 实际已发送字节 / 真实用时；其余模式首个进度样本时记。
+    public private(set) var transferStartedAt: Date?
+    /// 计时起点已传字节，平均速度只算起点后新增。
+    private var baselineTransferred: UInt64 = 0
+
+    /// 传输真正开始时调用：时钟与基线一起定，之后迟到的
+    /// 首个样本带多少字节，平均速度都是已传/真实用时。
+    public func beginTransfer(at date: Date = Date()) {
+        transferStartedAt = date
+        baselineTransferred = files.reduce(0) { $0 + $1.transferredBytes }
+        speedCalculator = SpeedCalculator(startTime: date,
+                                          baselineBytes: baselineTransferred)
+        speedCalculator?.addSample(totalBytes: baselineTransferred, at: date)
+    }
+
+    public var liveElapsedTime: TimeInterval {
+        guard let transferStartedAt else { return overallStats.elapsedTime }
+        return max(overallStats.elapsedTime,
+                   Date().timeIntervalSince(transferStartedAt))
+    }
+
+    public var liveAverageBytesPerSecond: Double {
+        let elapsed = liveElapsedTime
+        guard elapsed > 0.2 else { return overallStats.averageBytesPerSecond }
+        let transferred = files.reduce(0) { $0 + $1.transferredBytes }
+        return max(Double(transferred) - Double(baselineTransferred), 0) / elapsed
+    }
+
+    public var overallFraction: Double {
+        let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
+        let transferred = files.reduce(0) { $0 + $1.transferredBytes }
+        guard totalBytes > 0 else { return 0 }
+        return Double(transferred) / Double(totalBytes)
+    }
+
+    public init() {}
+
+    public func register(name: String, totalBytes: UInt64) {
+        files.append(FileProgress(id: name, name: name, totalBytes: totalBytes))
+    }
+
+    public func updateProgress(fileName: String, transferredBytes: UInt64) {
+        guard let index = files.firstIndex(where: { $0.name == fileName }) else { return }
+        // 只进不退、封顶总量：FTP 百分比抖动/MTP 迟到回调不许把进度拉回去。
+        let clamped = min(transferredBytes, files[index].totalBytes)
+        files[index].transferredBytes = max(files[index].transferredBytes, clamped)
+        currentFileName = fileName
+
+        refreshStats()
+    }
+
+    /// 记录一段实际发送的字节区间，进度 = 已发送区间的并集长度。
+    /// 随机读跳到文件尾只算那一段的字节，不会把进度顶到 99%。
+    public func recordSentRange(fileName: String, offset: UInt64, length: UInt64) {
+        guard length > 0,
+              let index = files.firstIndex(where: { $0.name == fileName }) else { return }
+        let total = files[index].totalBytes
+        guard offset < total else { return }
+        let end = min(offset + length, total)
+
+        var ranges = sentRanges[fileName] ?? []
+        var newStart = offset
+        var newEnd = end
+        var merged: [(start: UInt64, end: UInt64)] = []
+        merged.reserveCapacity(ranges.count + 1)
+        for range in ranges {
+            if range.end < newStart || range.start > newEnd {
+                merged.append(range)
+            } else {
+                newStart = min(newStart, range.start)
+                newEnd = max(newEnd, range.end)
+            }
+        }
+        merged.append((start: newStart, end: newEnd))
+        merged.sort { $0.start < $1.start }
+        sentRanges[fileName] = merged
+
+        files[index].transferredBytes = merged.reduce(0) { $0 + ($1.end - $1.start) }
+        currentFileName = fileName
+        refreshStats()
+    }
+
+    /// 安装会话正常结束即全部装完：随机读可能没请求每个字节
+    /// （填充区），收尾把进度补满，不停在 9x%。
+    public func markAllComplete() {
+        for index in files.indices {
+            files[index].transferredBytes = files[index].totalBytes
+        }
+        refreshStats()
+    }
+
+    /// 只把指定文件补满（部分完成时已传输的那些），
+    /// 未被 Switch 请求的文件保持原进度，不冒充装完。
+    public func markComplete(fileNames: Set<String>) {
+        for index in files.indices where fileNames.contains(files[index].name) {
+            files[index].transferredBytes = files[index].totalBytes
+        }
+        refreshStats()
+    }
+
+    public func applyChunk(fileName: String, bytesInChunk: UInt32) {
+        guard let index = files.firstIndex(where: { $0.name == fileName }) else { return }
+
+        let current = files[index].transferredBytes
+        let next = current + UInt64(bytesInChunk)
+        files[index].transferredBytes = min(next, files[index].totalBytes)
+        currentFileName = fileName
+
+        refreshStats()
+    }
+
+    private func refreshStats() {
+        // Update speed calculator
+        if speedCalculator == nil {
+            // 未显式 beginTransfer 的模式（DBIbackend 等 Switch
+            // 请求、MTP 等输密码）：首样本定基线，等待时间不
+            // 计入平均速度，首样本已传字节也不冒充瞬时速率。
+            let now = Date()
+            transferStartedAt = now
+            baselineTransferred = files.reduce(0) { $0 + $1.transferredBytes }
+            speedCalculator = SpeedCalculator(startTime: now,
+                                              baselineBytes: baselineTransferred)
+            speedCalculator?.addSample(totalBytes: baselineTransferred, at: now)
+        }
+
+        let totalTransferred = files.reduce(0) { $0 + $1.transferredBytes }
+        let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
+        let remaining = totalBytes > totalTransferred ? totalBytes - totalTransferred : 0
+
+        speedCalculator?.addSample(totalBytes: totalTransferred)
+        overallStats = speedCalculator?.currentStats(
+            totalBytes: totalTransferred,
+            remainingBytes: remaining
+        ) ?? .zero
+    }
+
+    /// Keeps the queued files but starts every one from 0% (used when retrying).
+    public func resetProgress() {
+        for index in files.indices {
+            files[index].transferredBytes = 0
+        }
+        currentFileName = nil
+        speedCalculator = nil
+        sentRanges.removeAll()
+        transferStartedAt = nil
+        baselineTransferred = 0
+        overallStats = .zero
+    }
+
+    public func clear() {
+        files.removeAll()
+        currentFileName = nil
+        speedCalculator = nil
+        sentRanges.removeAll()
+        transferStartedAt = nil
+        baselineTransferred = 0
+        overallStats = .zero
+    }
+}

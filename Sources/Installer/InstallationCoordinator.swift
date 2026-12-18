@@ -1,0 +1,542 @@
+import Foundation
+import Localization
+import DBIProtocol
+import USBTransport
+import MTPTransport
+import NativeMTPTransport
+import NetworkTransport
+
+/// Mediator: orchestrates USB connection, DBI protocol, and file serving.
+/// MainActor-isolated to safely drive @Observable state for SwiftUI.
+@Observable
+@MainActor
+public final class InstallationCoordinator {
+    public enum State: Sendable, Equatable {
+        case idle
+        case connecting
+        case connected
+        /// DBI session is open but the Switch hasn't requested data yet (user picking a game).
+        case waitingForSwitch
+        case transferring
+        case reconnecting(attempt: Int)
+        case complete
+        case error(String)
+
+        /// True while an install is in flight and the queue must not change under it.
+        public var isBusy: Bool {
+            switch self {
+            case .connecting, .connected, .waitingForSwitch, .transferring, .reconnecting: true
+            case .idle, .complete, .error: false
+            }
+        }
+    }
+
+    /// 顺序即界面顺序：MTP 第一、DBIbackend 第二、FTP 第三、Hekate USB 第四。
+    public enum TransportMode: String, Sendable, CaseIterable {
+        case mtp = "MTP"
+        case dbiBackend = "DBI Backend"
+        case network = "Network"
+        case hekateUSB = "Hekate USB"
+
+        /// 中文显示名（rawValue 保持英文，用于持久化设置）。
+        public var displayName: String {
+            switch self {
+            case .dbiBackend: "DBIbackend"
+            case .mtp: "MTP"
+            case .network: "FTP"
+            case .hekateUSB: "Hekate USB"
+            }
+        }
+    }
+
+    public private(set) var state: State = .idle
+    /// 已点取消、等传输收尾：界面立即显示「正在取消…」，
+    /// 一次点击就生效，不用连点确认有没有反应。
+    public private(set) var isCancelling = false
+    public var transportMode: TransportMode = .mtp
+    public var mtpInstallDestination: MTPInstallDestination?
+    public let progress = TransferProgress()
+    public private(set) var logs: [LogEntry] = []
+
+    private let transport: any TransportProtocol
+    private let mtpDevice: any MTPDeviceProtocol
+    private let mtpSession: any MTPSessionProtocol
+    private let fileServer = FileServer()
+    private let session: DBISession
+    private let sessionDelegateAdapter: SessionDelegateAdapter
+    private let reconnectPolicy: ReconnectPolicy
+    private let ftpClient: any FTPUploadClientProtocol
+    private var installTask: Task<Void, Never>?
+    /// 安装代次：迟到的进度/日志回调与已取消任务的收尾写入
+    /// 凭它识别作废，绝不污染下一轮安装。
+    private var installGeneration = 0
+    /// 日志上限，防长会话无限增长拖慢界面。
+    private static let maxLogEntries = 2000
+    private var queuedURLs: [URL] = []
+    /// 本轮启动时的模式快照：cancel 按它判断怎么通知对端，
+    /// 不读可能已被界面改掉的 transportMode。
+    private var runningMode: TransportMode?
+    /// FTP 本轮已成功上传的文件名：失败重试时跳过，不重传。
+    private var ftpCompletedFileNames: Set<String> = []
+    /// FTP 传输结束通知（true 成功）：取消/失败后 AppState
+    /// 失效已连接状态，要求确认 Switch 就绪后重新连接。
+    public var onNetworkTransferEnded: (@MainActor (Bool) -> Void)?
+    public var ftpAddress: String = ""
+    public private(set) var networkInfo: String?
+
+    public init(
+        transport: (any TransportProtocol)? = nil,
+        mtpDevice: (any MTPDeviceProtocol)? = nil,
+        mtpSession: (any MTPSessionProtocol)? = nil,
+        ftpClient: (any FTPUploadClientProtocol)? = nil,
+        reconnectPolicy: ReconnectPolicy = .default
+    ) {
+        self.transport = transport ?? USBTransport().withRetry()
+        self.mtpDevice = mtpDevice ?? MTPDevice()
+        self.mtpSession = mtpSession ?? PrivilegedMTPSession()
+        self.ftpClient = ftpClient ?? FTPUploadClient()
+        self.reconnectPolicy = reconnectPolicy
+        let adapter = SessionDelegateAdapter()
+        self.sessionDelegateAdapter = adapter
+        self.session = DBISession()
+        self.session.delegate = adapter
+    }
+
+    public func queueFiles(_ urls: [URL]) {
+        // 传输中队列不能变：FileServer/进度行被抽换会让在途会话错位
+        guard !state.isBusy else {
+            log(tr("正在传输，文件未加入队列。"), level: .warning)
+            return
+        }
+        if state == .complete {
+            removeAllQueued()
+            state = .idle
+        }
+
+        var added: [URL] = []
+        for url in urls {
+            let name = url.lastPathComponent
+            // FileServer keys by name, so a second file with the same name can't be served.
+            guard !queuedURLs.contains(where: { $0.lastPathComponent == name }) else {
+                log(trf("已跳过 {0}：已在队列中", name), level: .warning)
+                continue
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            queuedURLs.append(url)
+            fileServer.register(files: [url])
+            progress.register(name: name, totalBytes: size)
+            added.append(url)
+        }
+
+        if !added.isEmpty {
+            log(trf("已加入队列 {0} 个文件", added.count))
+        }
+    }
+
+    /// Empties the queue but keeps the Activity Log for diagnostics.
+    public func clearQueue() {
+        guard !state.isBusy else { return }
+        removeAllQueued()
+        state = .idle
+    }
+
+    public func startInstallation() {
+        switch state {
+        case .idle: break
+        case .error: progress.resetProgress()
+        default: return
+        }
+        guard fileServer.fileCount > 0 else {
+            log(tr("队列中没有文件"))
+            return
+        }
+        // 同步占位：状态立刻变 busy，任务真正跑起来之前
+        // 双击/重复调用也进不来（防双启动）。
+        installGeneration += 1
+        let generation = installGeneration
+        state = .connecting
+
+        sessionDelegateAdapter.onLog = { [weak self] message, level in
+            Task { @MainActor in
+                guard let self, generation == self.installGeneration else { return }
+                self.log(message, level: level)
+            }
+        }
+        sessionDelegateAdapter.onFileChunk = { [weak self] fileName, bytesInChunk, totalOffset in
+            Task { @MainActor in
+                guard let self, generation == self.installGeneration,
+                      self.state.isBusy else { return }
+                if self.state == .waitingForSwitch { self.state = .transferring }
+                // DBI 是随机读：Switch 先读尾部元数据，totalOffset
+                // 会直接跳到文件尾。按实际发送区间记唯一字节，
+                // 重复请求同一段不重复计数，进度/速度才真实。
+                let length = UInt64(bytesInChunk)
+                let offset = totalOffset >= length ? totalOffset - length : 0
+                self.progress.recordSentRange(
+                    fileName: fileName, offset: offset, length: length)
+            }
+        }
+
+        // 模式/地址在占位时快照，任务跑起来后外界改动不影响本轮
+        let mode = transportMode
+        runningMode = mode
+        sessionDelegateAdapter.resetChunkedFileNames()
+        session.clearAbort()
+        let address = ftpAddress
+        installTask = Task { [weak self] in
+            await self?.runInstallation(generation: generation, mode: mode,
+                                        ftpAddress: address)
+        }
+    }
+
+    public func cancel() {
+        guard let installTask, state.isBusy, !isCancelling else { return }
+        // 一次点击立即取消：界面当场变「正在取消…」+ 日志说明，
+        // 任务取消信号同时发出（USB 最迟 1 秒见标志、FTP 关 socket）。
+        // busy 保持到任务真正收尾，期间不能重启安装或切模式。
+        isCancelling = true
+        // DBIbackend 不立即取消任务：先让当前文件块发完，
+        // 下一条请求回零长度应答，DBI 短读报错退出安装
+        // （协议层通知）。立即取消任务会截断半块，DBI
+        // 死等剩余字节；USB reset 在 macOS 上系统自动
+        // 恢复配置，DBI 同样感知不到——两条老路真机
+        // 反复卡住，根因在此。其余模式立即取消。
+        if (runningMode ?? transportMode) != .dbiBackend {
+            installTask.cancel()
+        }
+        networkInfo = nil
+        log(tr("正在取消安装…"), level: .warning)
+        if (runningMode ?? transportMode) == .network {
+            // FTP 取消序列在 FTPUploadClient 内执行：ABOR +
+            // 强制重置数据/控制连接（RST），每步日志由它回报。
+            // 普通关 socket 是 FIN 正常结束，DBI 当文件传完
+            // 收尾卡安装界面（真机实测），绝不能退回普通断开。
+            log(tr("正在通知 Switch 中止 FTP 传输并强制断开连接…"),
+                level: .warning)
+        }
+        if (runningMode ?? transportMode) == .dbiBackend {
+            // 协议层中止：当前块发完，下一条请求回零长度
+            // 应答，DBI 短读报错退出。看门狗兜底：6 秒内
+            // 会话没结束（Switch 没发新请求/没退出），再
+            // 强制去配置+重置 USB 并取消任务，双保险。
+            log(tr("正在通知 Switch 中止安装（当前文件块发完即停）…"),
+                level: .warning)
+            session.requestAbort()
+            let transport = self.transport
+            let generation = installGeneration
+            let task = installTask
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard let self, generation == self.installGeneration,
+                      self.isCancelling else { return }
+                self.log(tr("Switch 未按协议退出，强制断开 USB 通知 DBI…"),
+                         level: .warning)
+                let notified = await transport.forceDisconnect()
+                task.cancel()
+                guard generation == self.installGeneration else { return }
+                if notified {
+                    self.log(tr("USB 已强制断开，已通知 Switch 端 DBI 退出等待。"),
+                             level: .warning)
+                } else {
+                    self.log(tr("USB 强制断开失败，未能确认通知 Switch；")
+                        + tr("若 DBI 仍卡住，请在 Switch 上按 B 退出或拔线重插。"),
+                             level: .error)
+                }
+            }
+        }
+    }
+
+    /// 取消并等任务收尾（断开 FTP/切模式解锁前用）。
+    public func cancelAndWait() async {
+        cancel()
+        await installTask?.value
+    }
+
+    /// 等当前安装任务收尾（无任务立即返回）。
+    public func waitForInstallToFinish() async {
+        await installTask?.value
+    }
+
+    public func reset() {
+        installTask?.cancel()
+        installGeneration += 1 // 旧任务收尾写入与迟到回调全部作废
+        isCancelling = false
+        state = .idle
+        removeAllQueued()
+        logs.removeAll()
+        networkInfo = nil
+    }
+
+    /// The queue lives in three places (URLs, progress rows, file server); change them together.
+    private func removeAllQueued() {
+        ftpCompletedFileNames = []
+        queuedURLs.removeAll()
+        progress.clear()
+        fileServer.removeAll()
+    }
+
+    // MARK: - Private
+
+    private func runInstallation(generation: Int, mode: TransportMode,
+                                 ftpAddress: String) async {
+        switch mode {
+        case .dbiBackend:
+            await runDBIBackendInstallation(generation: generation)
+        case .mtp:
+            await runMTPInstallation(generation: generation)
+        case .network:
+            await runNetworkInstallation(generation: generation,
+                                         ftpAddress: ftpAddress)
+        case .hekateUSB:
+            // Hekate USB 是本地 SD 卡文件管理，不走安装队列。
+            if generation == installGeneration { state = .idle }
+            log(tr("Hekate USB 模式直接管理 SD 卡文件，不用安装队列。"), level: .warning)
+        }
+        if generation == installGeneration {
+            installTask = nil
+            isCancelling = false
+        }
+    }
+
+    /// 只有当前代次能写状态；已取消/已 reset 的旧任务收尾不覆盖新状态。
+    private func setState(_ newState: State, generation: Int) {
+        guard generation == installGeneration else { return }
+        state = newState
+    }
+
+    /// 取消/完成收尾：自动清空队列，不用手动点「清空队列」。
+    /// 失败不走这里——队列保留供「重试安装」（FTP 还跳过已传文件）。
+    /// 原设计三处都留队列（取消免重拖、完成留进度、失败重试），
+    /// 真机反馈取消后手动清多余，改为取消/完成自动清。
+    private func finishClearingQueue(_ newState: State, generation: Int) {
+        guard generation == installGeneration else { return }
+        removeAllQueued()
+        state = newState
+    }
+
+    // MARK: - DBI Backend Path
+
+    private func runDBIBackendInstallation(generation: Int) async {
+        setState(.connecting, generation: generation)
+        log(tr("正在连接 Switch（DBIbackend）…"), level: .info)
+
+        do {
+            try await transport.connect()
+            try Task.checkCancellation()
+            setState(.connected, generation: generation)
+            log(tr("已连接 Switch"), level: .info)
+
+            try await runSessionWithReconnect(generation: generation)
+
+            // EXIT 只说明 Switch 结束了会话，不等于队列全装了：
+            // 按文件 chunk 记录判定，零 chunk 的文件报未安装，
+            // 全部有 chunk 才算完成，否则部分完成。
+            let queuedNames = queuedURLs.map(\.lastPathComponent)
+            let chunked = sessionDelegateAdapter.chunkedFileNames
+            let missing = queuedNames.filter { !chunked.contains($0) }
+            if missing.isEmpty {
+                progress.markAllComplete()
+                finishClearingQueue(.complete, generation: generation)
+                log(tr("安装完成！队列已自动清空。"), level: .info)
+            } else {
+                progress.markComplete(fileNames: chunked)
+                let done = queuedNames.count - missing.count
+                let message = trf("部分完成：{0}/{1} 个文件已传输；", done, queuedNames.count)
+                    + trf("未安装（Switch 未请求）：{0}。", missing.joined(separator: "、"))
+                    + tr("请在 Switch 上确认后重新安装未完成的文件。")
+                setState(.error(message), generation: generation)
+                log(message, level: .warning)
+            }
+        } catch is CancellationError {
+            finishClearingQueue(.idle, generation: generation)
+            log(tr("安装已取消，队列已自动清空。"), level: .warning)
+        } catch DBIError.abortedByUser {
+            // 协议中止已通知 DBI 报错退出；再强制断开 USB
+            // 让 gadget 彻底拆除，不留半开会话。
+            _ = await transport.forceDisconnect()
+            finishClearingQueue(.idle, generation: generation)
+            log(tr("安装已取消，已通知 Switch 中止，队列已自动清空。"),
+                level: .warning)
+        } catch {
+            setState(.error(error.localizedDescription), generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription), level: .error)
+        }
+
+        try? await transport.disconnect()
+    }
+
+    private func runSessionWithReconnect(generation: Int) async throws {
+        var reconnectAttempts = 0
+
+        while true {
+            do {
+                setState(.waitingForSwitch, generation: generation)
+                // 首次会话无限等用户选游戏；重连后 Switch 应很快
+                // 恢复请求，180 秒无任何命令判失败，不无限等待。
+                try await session.run(
+                    transport: transport, fileServer: fileServer,
+                    inactivityLimit: reconnectAttempts > 0
+                        ? .seconds(180) : nil)
+                return
+            } catch let error as USBError where error == .disconnected {
+                if Task.isCancelled { throw CancellationError() }
+                guard reconnectAttempts < reconnectPolicy.maxAttempts else {
+                    throw error
+                }
+
+                reconnectAttempts += 1
+                setState(.reconnecting(attempt: reconnectAttempts),
+                         generation: generation)
+                log(trf("连接已断开，正在重连（{0}/{1}）…", reconnectAttempts, reconnectPolicy.maxAttempts), level: .warning)
+
+                try? await transport.disconnect()
+
+                if reconnectPolicy.baseDelay > 0 {
+                    try await Task.sleep(for: .seconds(reconnectPolicy.baseDelay))
+                }
+
+                try await transport.connect()
+                log(tr("已重新连接 Switch，等待它恢复请求（长时间无响应将判失败）。"),
+                    level: .info)
+            }
+        }
+    }
+
+    // MARK: - MTP Path
+
+    private func runMTPInstallation(generation: Int) async {
+        setState(.connecting, generation: generation)
+        log(tr("正在连接 Switch（MTP）…"), level: .info)
+        log(tr("MTP 需要管理员权限才能从 macOS 手中接管 USB。"), level: .warning)
+
+        let files = queuedURLs.map { url -> PrivilegedMTPSession.FileToInstall in
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            return PrivilegedMTPSession.FileToInstall(path: url.path, name: url.lastPathComponent, size: size)
+        }
+
+        let mtpSess = mtpSession
+
+        do {
+            try await mtpSess.install(
+                files: files,
+                targetStorageID: mtpInstallDestination?.storageID,
+                onProgress: { [weak self] fileName, sent, total in
+                    Task { @MainActor in
+                        guard let self, generation == self.installGeneration,
+                              self.state.isBusy else { return }
+                        if self.state == .connecting { self.state = .transferring }
+                        self.progress.updateProgress(fileName: fileName, transferredBytes: sent)
+                    }
+                },
+                onLog: { [weak self] (message: String) in
+                    Task { @MainActor in
+                        guard let self, generation == self.installGeneration else { return }
+                        // 助手开始发文件即传输中，不再停在「连接中」
+                        if message.hasPrefix(tr("正在安装")),
+                           self.state == .connecting {
+                            self.state = .transferring
+                        }
+                        self.log("[MTP] \(message)", level: .debug)
+                    }
+                }
+            )
+
+            finishClearingQueue(.complete, generation: generation)
+            log(tr("安装完成！队列已自动清空。"), level: .info)
+        } catch is CancellationError {
+            finishClearingQueue(.idle, generation: generation)
+            log(tr("安装已取消，队列已自动清空。"), level: .warning)
+        } catch {
+            setState(.error(error.localizedDescription), generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription), level: .error)
+        }
+    }
+
+    // MARK: - Network Path
+
+    private func runNetworkInstallation(generation: Int, ftpAddress: String) async {
+        setState(.connecting, generation: generation)
+
+        guard let connection = FTPConnectionInfo.parse(ftpAddress) else {
+            setState(.error(tr("FTP 地址无效。请输入 Switch 的 IP:端口（例如 192.168.1.100:5000）")),
+                     generation: generation)
+            log(trf("FTP 地址无效：{0}", ftpAddress), level: .error)
+            return
+        }
+
+        log(trf("正在连接 Switch FTP（{0}）…", connection.displayString), level: .info)
+
+        do {
+            setState(.transferring, generation: generation)
+            // 上传开始就计时：平均速度 = 实际已发送字节 / 真实用时，
+            // 字节由原生 FTP 逐块 send() 计数，不靠百分比推算。
+            progress.beginTransfer()
+
+            for url in queuedURLs {
+                try Task.checkCancellation()
+                let fileName = url.lastPathComponent
+                // 重试跳过本轮已成功的文件，不重传已装好的。
+                if ftpCompletedFileNames.contains(fileName) {
+                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                    progress.updateProgress(fileName: fileName, transferredBytes: size)
+                    log(trf("{0} 本轮已上传成功，跳过。", fileName), level: .info)
+                    continue
+                }
+                let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+
+                try await ftpClient.upload(
+                    file: url,
+                    to: connection,
+                    onProgress: { [weak self] sentBytes in
+                        Task { @MainActor in
+                            guard let self, generation == self.installGeneration,
+                                  self.state.isBusy else { return }
+                            self.progress.updateProgress(
+                                fileName: fileName,
+                                transferredBytes: min(sentBytes, fileSize))
+                        }
+                    },
+                    onLog: { [weak self] (message: String) in
+                        Task { @MainActor in
+                            guard let self, generation == self.installGeneration else { return }
+                            self.log("[FTP] \(message)", level: .debug)
+                        }
+                    }
+                )
+
+                ftpCompletedFileNames.insert(fileName)
+                progress.updateProgress(fileName: fileName,
+                                        transferredBytes: fileSize)
+                log(trf("{0} 上传完成，以 Switch 显示为准。", fileName), level: .info)
+            }
+
+            finishClearingQueue(.complete, generation: generation)
+            log(tr("全部文件上传完成，以 Switch 显示为准。队列已自动清空。"), level: .info)
+            if generation == installGeneration {
+                onNetworkTransferEnded?(true)
+            }
+        } catch is CancellationError {
+            finishClearingQueue(.idle, generation: generation)
+            log(tr("FTP 传输已取消，队列已自动清空。已强制断开连接通知 Switch 端 DBI ")
+                + tr("退出安装。若 DBI 仍停在安装界面，请在 Switch 上按 B 退出。"),
+                level: .warning)
+            if generation == installGeneration {
+                onNetworkTransferEnded?(false)
+            }
+        } catch {
+            setState(.error(error.localizedDescription), generation: generation)
+            log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", error.localizedDescription)
+                + tr("请在 Switch 上确认 DBI 已退出安装界面后再重试。"), level: .error)
+            if generation == installGeneration {
+                onNetworkTransferEnded?(false)
+            }
+        }
+    }
+
+    public func log(_ message: String, level: LogLevel = .info) {
+        logs.append(LogEntry(message: message, level: level))
+        if logs.count > Self.maxLogEntries {
+            logs.removeFirst(logs.count - Self.maxLogEntries)
+        }
+    }
+}

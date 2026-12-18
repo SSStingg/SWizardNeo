@@ -1,0 +1,622 @@
+/*
+ * SWizardNeo 文件管理真机探针
+ *
+ * 目的：在真机上验证 DBI MTP 文件操作的未知数（见研究报告第 4 节清单），
+ * 决定文件管理功能形态。一次性程序，root 运行，每步独立记录 PASS/FAIL，
+ * 失败不中断后续能跑的步骤，最后打印汇总表。
+ *
+ * 只动探针自己建的文件/目录，绝不删已有内容：
+ *   - SD 根目录 swizard-probe.txt（及改名后的 swizard-probe-renamed.txt）
+ *   - SD 根目录 swizard-probe-dir/（仅当本次新建才删目录本身）
+ *   - atmosphere/contents/0100000000000000/cheats/swizard-probe-cheat.txt
+ *     （目录逐层建、逐层记账，只删本次新建的层级）
+ *   - SD 根目录 探针测试.txt
+ *
+ * 驱动分离与打开方式沿用 PrivilegedMTPSession 的已验证做法：
+ * libusb 分离内核驱动 -> LIBMTP_Open_Raw_Device_Uncached。
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <stdint.h>
+#include <stdarg.h>
+#include <time.h>
+#include <libusb-1.0/libusb.h>
+#include <libmtp.h>
+
+#define ROOT_PARENT 0xFFFFFFFFu
+#define MAX_STEPS 10
+
+static LIBMTP_mtpdevice_t *g_dev = NULL;
+static uint32_t g_sd_storage = 0;
+
+typedef struct {
+    const char *name;
+    int status; /* 1=PASS 0=FAIL -1=SKIP */
+    char detail[512];
+    double seconds;
+} StepResult;
+
+static StepResult g_results[MAX_STEPS];
+static int g_result_count = 0;
+
+static double now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec / 1e9;
+}
+
+static void record(const char *name, int status, double started, const char *fmt, ...) {
+    if (g_result_count >= MAX_STEPS) return;
+    StepResult *r = &g_results[g_result_count++];
+    r->name = name;
+    r->status = status;
+    r->seconds = now_sec() - started;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(r->detail, sizeof(r->detail), fmt, ap);
+    va_end(ap);
+    printf("[%s] %s（%.1f 秒）%s\n",
+           status == 1 ? "PASS" : (status == 0 ? "FAIL" : "SKIP"),
+           name, r->seconds, r->detail);
+    fflush(stdout);
+}
+
+/* 打印并清空 libmtp 错误栈，返回首条错误文本（静态缓冲） */
+static const char *dump_errorstack(const char *where) {
+    static char buf[512];
+    buf[0] = '\0';
+    LIBMTP_error_t *err = LIBMTP_Get_Errorstack(g_dev);
+    if (!err) {
+        snprintf(buf, sizeof(buf), "（无错误栈）");
+        return buf;
+    }
+    size_t used = 0;
+    for (LIBMTP_error_t *e = err; e; e = e->next) {
+        printf("    错误栈[%s] #%d: %s\n", where, (int)e->errornumber,
+               e->error_text ? e->error_text : "(null)");
+        if (used < sizeof(buf) - 1) {
+            int n = snprintf(buf + used, sizeof(buf) - used, "%s%s",
+                             used ? "; " : "",
+                             e->error_text ? e->error_text : "(null)");
+            if (n > 0) used += (size_t)n;
+        }
+    }
+    fflush(stdout);
+    LIBMTP_Clear_Errorstack(g_dev);
+    return buf;
+}
+
+static const char *access_name(uint16_t cap) {
+    switch (cap) {
+        case 0x0000: return "读写";
+        case 0x0001: return "只读（不可删）";
+        case 0x0002: return "只读（可删）";
+        default: return "未知";
+    }
+}
+
+/* 列一层目录，调用方负责逐条 LIBMTP_destroy_file_t。空目录与出错都返回 NULL。 */
+static LIBMTP_file_t *list_dir(uint32_t parent_id) {
+    return LIBMTP_Get_Files_And_Folders(g_dev, g_sd_storage, parent_id);
+}
+
+static void free_list(LIBMTP_file_t *list) {
+    while (list) {
+        LIBMTP_file_t *next = list->next;
+        LIBMTP_destroy_file_t(list);
+        list = next;
+    }
+}
+
+static int count_list(LIBMTP_file_t *list) {
+    int n = 0;
+    for (LIBMTP_file_t *f = list; f; f = f->next) n++;
+    return n;
+}
+
+/* 在一层列表里按名找条目（大小写不敏感，FAT 语义）。want_dir: 1=文件夹 0=文件 -1=任意 */
+static LIBMTP_file_t *find_entry(LIBMTP_file_t *list, const char *name, int want_dir) {
+    for (LIBMTP_file_t *f = list; f; f = f->next) {
+        if (!f->filename) continue;
+        int is_dir = (f->filetype == LIBMTP_FILETYPE_FOLDER);
+        if (want_dir >= 0 && is_dir != want_dir) continue;
+        if (strcasecmp(f->filename, name) == 0) return f;
+    }
+    return NULL;
+}
+
+static void print_entries(LIBMTP_file_t *list, int max_print) {
+    int shown = 0;
+    for (LIBMTP_file_t *f = list; f; f = f->next) {
+        if (shown >= max_print) {
+            printf("    …（其余 %d 条略）\n", count_list(list) - shown);
+            break;
+        }
+        printf("    %s %s  id=0x%08x parent=0x%08x size=%llu mtime=%lld\n",
+               f->filetype == LIBMTP_FILETYPE_FOLDER ? "[目录]" : "[文件]",
+               f->filename ? f->filename : "(无名)",
+               f->item_id, f->parent_id,
+               (unsigned long long)f->filesize,
+               (long long)f->modificationdate);
+        shown++;
+    }
+    fflush(stdout);
+}
+
+/* 逐层解析路径（相对 SD 根），成功返回末层目录 id，失败返回 0 */
+static uint32_t resolve_dir(const char *path) {
+    uint32_t parent = ROOT_PARENT;
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", path);
+    char *save = NULL;
+    for (char *tok = strtok_r(buf, "/", &save); tok; tok = strtok_r(NULL, "/", &save)) {
+        LIBMTP_file_t *list = list_dir(parent);
+        LIBMTP_file_t *hit = find_entry(list, tok, 1);
+        uint32_t id = hit ? hit->item_id : 0;
+        free_list(list);
+        if (!id) return 0;
+        parent = id;
+    }
+    return parent;
+}
+
+/* 写本地暂存文件，返回字节数，失败 -1 */
+static long write_local(const char *path, const char *content) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    size_t len = strlen(content);
+    size_t wrote = fwrite(content, 1, len, fp);
+    fclose(fp);
+    return wrote == len ? (long)len : -1;
+}
+
+/* 上传本地文件到 parent_id 下，remote_name 为设备上文件名。成功返回新 id，失败 0 */
+static uint32_t upload_file(const char *local_path, const char *remote_name,
+                            uint32_t parent_id, uint64_t size) {
+    LIBMTP_file_t *meta = LIBMTP_new_file_t();
+    meta->filename = strdup(remote_name);
+    meta->filesize = size;
+    meta->filetype = LIBMTP_FILETYPE_UNKNOWN;
+    meta->parent_id = parent_id;
+    meta->storage_id = g_sd_storage;
+    int ret = LIBMTP_Send_File_From_File(g_dev, local_path, meta, NULL, NULL);
+    uint32_t new_id = (ret == 0) ? meta->item_id : 0;
+    LIBMTP_destroy_file_t(meta);
+    return new_id;
+}
+
+/* 回查 parent 下同名文件存在且大小相符，成功返回其 id */
+static uint32_t verify_file(uint32_t parent_id, const char *name, uint64_t expect_size) {
+    LIBMTP_file_t *list = list_dir(parent_id);
+    LIBMTP_file_t *hit = find_entry(list, name, 0);
+    uint32_t id = 0;
+    if (hit && hit->filesize == expect_size) id = hit->item_id;
+    else if (hit) printf("    回查大小不符：%s 期望 %llu 实际 %llu\n", name,
+                         (unsigned long long)expect_size,
+                         (unsigned long long)hit->filesize);
+    free_list(list);
+    return id;
+}
+
+static int delete_id(uint32_t id, const char *what) {
+    if (!id) return 0;
+    int ret = LIBMTP_Delete_Object(g_dev, id);
+    if (ret != 0) {
+        printf("    删除失败 %s (id=0x%08x)\n", what, id);
+        dump_errorstack("delete");
+        return 0;
+    }
+    printf("    已删除 %s\n", what);
+    fflush(stdout);
+    return 1;
+}
+
+int main(void) {
+    printf("=== SWizardNeo MTP 文件管理探针 ===\n");
+    printf("前置：Lite 已开 DBI -> Run MTP responder，USB 线连 Mac，SWizardNeo/OpenMTP 已关闭。\n\n");
+    fflush(stdout);
+
+    /* ---- 打开设备：沿用 PrivilegedMTPSession 已验证做法 ---- */
+    libusb_context *usb_ctx = NULL;
+    if (libusb_init(&usb_ctx) == 0) {
+        libusb_device_handle *h = libusb_open_device_with_vid_pid(usb_ctx, 0x057E, 0x201D);
+        if (h) {
+            libusb_set_auto_detach_kernel_driver(h, 1);
+            int dr = libusb_detach_kernel_driver(h, 0);
+            printf("内核驱动分离返回：%d\n", dr);
+            libusb_close(h);
+        } else {
+            printf("libusb 未找到 Switch（057E:201D），继续尝试 libmtp 枚举\n");
+        }
+        libusb_exit(usb_ctx);
+    }
+    fflush(stdout);
+
+    LIBMTP_Init();
+    LIBMTP_raw_device_t *rawdevs = NULL;
+    int numdevs = 0;
+    LIBMTP_error_number_t err = LIBMTP_Detect_Raw_Devices(&rawdevs, &numdevs);
+    if (err != LIBMTP_ERROR_NONE || numdevs == 0) {
+        printf("[FAIL] 未找到 MTP 设备（err=%d, numdevs=%d）。确认 DBI 在 Run MTP responder、线是数据线、没有别的软件占设备。\n",
+               (int)err, numdevs);
+        return 1;
+    }
+    int pick = 0;
+    for (int i = 0; i < numdevs; i++) {
+        printf("枚举到 MTP 设备 %d：%s %s (VID=%04x PID=%04x)\n", i,
+               rawdevs[i].device_entry.vendor ? rawdevs[i].device_entry.vendor : "?",
+               rawdevs[i].device_entry.product ? rawdevs[i].device_entry.product : "?",
+               rawdevs[i].device_entry.vendor_id, rawdevs[i].device_entry.product_id);
+        if (rawdevs[i].device_entry.vendor_id == 0x057E &&
+            rawdevs[i].device_entry.product_id == 0x201D) pick = i;
+    }
+    fflush(stdout);
+    g_dev = LIBMTP_Open_Raw_Device_Uncached(&rawdevs[pick]);
+    free(rawdevs);
+    if (!g_dev) {
+        printf("[FAIL] LIBMTP_Open_Raw_Device_Uncached 打开设备失败。\n");
+        return 1;
+    }
+    printf("设备已打开。\n\n");
+    fflush(stdout);
+
+    /* ---- a. 列全部存储 ---- */
+    double t = now_sec();
+    int a_ok = 0;
+    if (LIBMTP_Get_Storage(g_dev, LIBMTP_STORAGE_SORTBY_NOTSORTED) != 0) {
+        record("a. 列全部存储", 0, t, "LIBMTP_Get_Storage 失败：%s", dump_errorstack("get_storage"));
+    } else {
+        int n = 0;
+        for (LIBMTP_devicestorage_t *s = g_dev->storage; s; s = s->next) {
+            const char *desc = s->StorageDescription ? s->StorageDescription : "(无描述)";
+            printf("  存储 id=0x%08x 名称=%s 读写=%s(0x%04x) 容量=%.2f GB 剩余=%.2f GB 卷标=%s\n",
+                   s->id, desc, access_name(s->AccessCapability), s->AccessCapability,
+                   s->MaxCapacity / 1e9, s->FreeSpaceInBytes / 1e9,
+                   s->VolumeIdentifier ? s->VolumeIdentifier : "(无)");
+            n++;
+            if (strncmp(desc, "1:", 2) == 0) g_sd_storage = s->id;
+        }
+        fflush(stdout);
+        a_ok = (n > 0 && g_sd_storage != 0);
+        record("a. 列全部存储", a_ok, t, "共 %d 个存储，1: SD Card id=0x%08x%s",
+               n, g_sd_storage, g_sd_storage ? "" : "（没找到 1: 前缀，后续步骤跳过）");
+    }
+    if (!g_sd_storage) goto summary;
+
+    /* ---- b. 列 SD 根目录 ---- */
+    t = now_sec();
+    {
+        LIBMTP_file_t *list = list_dir(ROOT_PARENT);
+        int n = count_list(list);
+        print_entries(list, 60);
+        int mtime_nonzero = 0;
+        for (LIBMTP_file_t *f = list; f; f = f->next)
+            if (f->modificationdate != 0) mtime_nonzero++;
+        free_list(list);
+        record("b. 列 SD 根目录", n > 0, t, "根目录 %d 条，mtime 非零 %d 条%s",
+               n, mtime_nonzero, n == 0 ? "（空或出错，看错误栈）" : "");
+        if (n == 0) dump_errorstack("list_root");
+    }
+
+    /* ---- c. 列 atmosphere/contents ---- */
+    t = now_sec();
+    uint32_t contents_id = resolve_dir("atmosphere/contents");
+    if (!contents_id) {
+        record("c. 列 atmosphere/contents", 0, t, "逐层解析失败（目录不存在或列举失败）");
+        dump_errorstack("resolve_contents");
+    } else {
+        LIBMTP_file_t *list = list_dir(contents_id);
+        int n = count_list(list);
+        print_entries(list, 20);
+        free_list(list);
+        record("c. 列 atmosphere/contents", 1, t, "contents id=0x%08x，共 %d 条", contents_id, n);
+    }
+
+    /* ---- d. 上传 txt 到 SD 根目录并回查 ---- */
+    t = now_sec();
+    const char *local_src = "/tmp/swizard_probe_src.txt";
+    const char *content_v1 = "SWizardNeo MTP probe v1\n";
+    long size_v1 = write_local(local_src, content_v1);
+    uint32_t root_file_id = 0;
+    if (size_v1 < 0) {
+        record("d. 上传 txt 到 SD 根目录", 0, t, "写本地暂存文件失败，后续上传类步骤跳过");
+        goto summary;
+    } else {
+        root_file_id = upload_file(local_src, "swizard-probe.txt", ROOT_PARENT, (uint64_t)size_v1);
+        if (!root_file_id) {
+            record("d. 上传 txt 到 SD 根目录", 0, t, "Send_File 失败：%s", dump_errorstack("upload_root"));
+        } else {
+            uint32_t found = verify_file(ROOT_PARENT, "swizard-probe.txt", (uint64_t)size_v1);
+            if (found) root_file_id = found;
+            record("d. 上传 txt 到 SD 根目录", found != 0, t,
+                   "上传 id=0x%08x，回查%s", root_file_id, found ? "存在且大小相符" : "没找到或大小不符");
+        }
+    }
+
+    /* ---- e. 新建文件夹再往里上传（命门） ---- */
+    t = now_sec();
+    uint32_t probe_dir_id = 0;
+    int probe_dir_created = 0;
+    uint32_t probe_dir_file_id = 0;
+    {
+        LIBMTP_file_t *root = list_dir(ROOT_PARENT);
+        LIBMTP_file_t *existing = find_entry(root, "swizard-probe-dir", 1);
+        if (existing) probe_dir_id = existing->item_id;
+        free_list(root);
+        if (probe_dir_id) {
+            printf("  swizard-probe-dir 已存在（上次残留？）id=0x%08x，本次不删目录本身\n", probe_dir_id);
+        } else {
+            char name[] = "swizard-probe-dir";
+            probe_dir_id = LIBMTP_Create_Folder(g_dev, name, ROOT_PARENT, g_sd_storage);
+            if (probe_dir_id) probe_dir_created = 1;
+            else dump_errorstack("mkdir_probe_dir");
+        }
+        if (!probe_dir_id) {
+            record("e. 新建文件夹并往里上传（命门）", 0, t, "Create_Folder 失败，见错误栈");
+        } else {
+            /* 第一次：建完立即上传，不做任何刷新 */
+            probe_dir_file_id = upload_file(local_src, "inside.txt", probe_dir_id, (uint64_t)size_v1);
+            if (probe_dir_file_id) {
+                uint32_t found = verify_file(probe_dir_id, "inside.txt", (uint64_t)size_v1);
+                record("e. 新建文件夹并往里上传（命门）", found != 0, t,
+                       "建完立即上传成功（目录%s），回查%s",
+                       probe_dir_created ? "本次新建" : "已存在",
+                       found ? "存在" : "没找到");
+            } else {
+                printf("  建完立即上传被拒，错误栈如下，接着试刷新后重试：\n");
+                const char *e1 = dump_errorstack("upload_new_dir_immediate");
+                char first_err[512];
+                snprintf(first_err, sizeof(first_err), "%s", e1);
+                /* 刷新：列父目录 + 列新目录，再重试 */
+                LIBMTP_file_t *r = list_dir(ROOT_PARENT);
+                LIBMTP_file_t *again = find_entry(r, "swizard-probe-dir", 1);
+                if (again) probe_dir_id = again->item_id;
+                free_list(r);
+                LIBMTP_file_t *inner = list_dir(probe_dir_id);
+                free_list(inner);
+                probe_dir_file_id = upload_file(local_src, "inside.txt", probe_dir_id, (uint64_t)size_v1);
+                if (probe_dir_file_id) {
+                    uint32_t found = verify_file(probe_dir_id, "inside.txt", (uint64_t)size_v1);
+                    record("e. 新建文件夹并往里上传（命门）", found != 0, t,
+                           "立即上传被拒（%s），列父目录+列新目录刷新后重试成功，回查%s",
+                           first_err, found ? "存在" : "没找到");
+                } else {
+                    record("e. 新建文件夹并往里上传（命门）", 0, t,
+                           "立即上传被拒（%s），刷新后重试仍失败：%s",
+                           first_err, dump_errorstack("upload_new_dir_retry"));
+                }
+            }
+        }
+    }
+
+    /* ---- f. 金手指路径全链路 ---- */
+    t = now_sec();
+    /* 逐层记账：只删本次新建的层级。层级顺序 atmosphere / contents / TID / cheats */
+    const char *cheat_layers[4] = {"atmosphere", "contents", "0100000000000000", "cheats"};
+    uint32_t cheat_layer_ids[4] = {0, 0, 0, 0};
+    int cheat_layer_created[4] = {0, 0, 0, 0};
+    uint32_t cheat_file_id = 0;
+    {
+        uint32_t parent = ROOT_PARENT;
+        int ok = 1;
+        for (int i = 0; i < 4 && ok; i++) {
+            LIBMTP_file_t *list = list_dir(parent);
+            LIBMTP_file_t *hit = find_entry(list, cheat_layers[i], 1);
+            if (hit) {
+                cheat_layer_ids[i] = hit->item_id;
+                printf("  层级已存在：%s id=0x%08x\n", cheat_layers[i], hit->item_id);
+            }
+            free_list(list);
+            if (!cheat_layer_ids[i]) {
+                char name[64];
+                snprintf(name, sizeof(name), "%s", cheat_layers[i]);
+                cheat_layer_ids[i] = LIBMTP_Create_Folder(g_dev, name, parent, g_sd_storage);
+                if (cheat_layer_ids[i]) {
+                    cheat_layer_created[i] = 1;
+                    printf("  层级新建：%s id=0x%08x\n", cheat_layers[i], cheat_layer_ids[i]);
+                    /* 新建后列一遍父目录刷新映射，再往下走 */
+                    LIBMTP_file_t *refresh = list_dir(parent);
+                    free_list(refresh);
+                } else {
+                    printf("  层级新建失败：%s\n", cheat_layers[i]);
+                    dump_errorstack("mkdir_cheat_layer");
+                    ok = 0;
+                }
+            }
+            parent = cheat_layer_ids[i];
+        }
+        fflush(stdout);
+        if (!ok) {
+            record("f. 金手指路径全链路", 0, t, "逐层建目录失败，见上方日志");
+        } else {
+            cheat_file_id = upload_file(local_src, "swizard-probe-cheat.txt",
+                                        cheat_layer_ids[3], (uint64_t)size_v1);
+            if (!cheat_file_id) {
+                /* 刷新 cheats 目录后重试一次 */
+                printf("  金手指 txt 首次上传被拒，刷新后重试：\n");
+                dump_errorstack("upload_cheat_first");
+                LIBMTP_file_t *refresh = list_dir(cheat_layer_ids[3]);
+                free_list(refresh);
+                cheat_file_id = upload_file(local_src, "swizard-probe-cheat.txt",
+                                            cheat_layer_ids[3], (uint64_t)size_v1);
+            }
+            if (!cheat_file_id) {
+                record("f. 金手指路径全链路", 0, t, "cheats 目录上传失败：%s",
+                       dump_errorstack("upload_cheat"));
+            } else {
+                uint32_t found = verify_file(cheat_layer_ids[3], "swizard-probe-cheat.txt",
+                                             (uint64_t)size_v1);
+                if (found) cheat_file_id = found;
+                record("f. 金手指路径全链路", found != 0, t,
+                       "atmosphere/contents/0100000000000000/cheats 上传%s，回查%s（新建层级 %d 层）",
+                       "成功", found ? "存在" : "没找到",
+                       cheat_layer_created[0] + cheat_layer_created[1] +
+                       cheat_layer_created[2] + cheat_layer_created[3]);
+            }
+        }
+    }
+
+    /* ---- g. 同名覆盖：先试直接覆盖（预期被拒），再先删再发 ---- */
+    t = now_sec();
+    {
+        const char *content_v2 = "SWizardNeo MTP probe v2, longer content for overwrite check\n";
+        long size_v2 = write_local(local_src, content_v2);
+        if (!root_file_id) {
+            record("g. 同名覆盖（先删再发）", -1, t, "d 步没成功，跳过");
+        } else if (size_v2 < 0) {
+            record("g. 同名覆盖（先删再发）", 0, t, "写本地暂存文件失败");
+        } else {
+            uint32_t direct = upload_file(local_src, "swizard-probe.txt",
+                                          ROOT_PARENT, (uint64_t)size_v2);
+            char direct_note[256];
+            if (direct) {
+                snprintf(direct_note, sizeof(direct_note), "直接同名覆盖竟然成功（id=0x%08x）", direct);
+                root_file_id = direct;
+            } else {
+                snprintf(direct_note, sizeof(direct_note), "直接同名覆盖被拒（预期）：%s",
+                         dump_errorstack("overwrite_direct"));
+            }
+            printf("  %s\n", direct_note);
+            /* 先删再发 */
+            LIBMTP_file_t *root = list_dir(ROOT_PARENT);
+            LIBMTP_file_t *cur = find_entry(root, "swizard-probe.txt", 0);
+            uint32_t cur_id = cur ? cur->item_id : root_file_id;
+            free_list(root);
+            int deleted = delete_id(cur_id, "swizard-probe.txt（覆盖前删除）");
+            uint32_t resent = 0;
+            if (deleted) {
+                resent = upload_file(local_src, "swizard-probe.txt",
+                                     ROOT_PARENT, (uint64_t)size_v2);
+                if (!resent) dump_errorstack("overwrite_resend");
+            }
+            uint32_t found = resent ? verify_file(ROOT_PARENT, "swizard-probe.txt",
+                                                  (uint64_t)size_v2) : 0;
+            if (found) root_file_id = found;
+            else if (resent) root_file_id = resent;
+            record("g. 同名覆盖（先删再发）", found != 0, t,
+                   "%s；先删再发%s，回查新大小 %ld %s",
+                   direct_note, resent ? "成功" : "失败", size_v2,
+                   found ? "相符" : "不符/没找到");
+        }
+    }
+
+    /* ---- h. rename 试探 ---- */
+    t = now_sec();
+    int renamed = 0;
+    {
+        if (!root_file_id) {
+            record("h. rename 试探", -1, t, "没有可改名的探针文件，跳过");
+        } else {
+            char newname[] = "swizard-probe-renamed.txt";
+            int ret = LIBMTP_Set_Object_Filename(g_dev, root_file_id, newname);
+            if (ret != 0) {
+                record("h. rename 试探", 0, t, "Set_Object_Filename 返回 %d：%s",
+                       ret, dump_errorstack("rename"));
+            } else {
+                LIBMTP_file_t *root = list_dir(ROOT_PARENT);
+                LIBMTP_file_t *hit = find_entry(root, "swizard-probe-renamed.txt", 0);
+                renamed = hit != NULL;
+                if (hit) root_file_id = hit->item_id;
+                free_list(root);
+                record("h. rename 试探", renamed, t, "改名返回成功，回列%s",
+                       renamed ? "见到新名" : "没见到新名");
+                if (renamed) {
+                    char back[] = "swizard-probe.txt";
+                    int ret2 = LIBMTP_Set_Object_Filename(g_dev, root_file_id, back);
+                    printf("  改回原名返回：%d\n", ret2);
+                    if (ret2 == 0) renamed = 0;
+                    else dump_errorstack("rename_back");
+                    fflush(stdout);
+                }
+            }
+        }
+    }
+
+    /* ---- i. 清理探针自己建的东西 ---- */
+    t = now_sec();
+    {
+        int cleaned = 0, attempted = 0;
+        /* f 的测试 txt 与新建层级（深到浅） */
+        if (cheat_file_id) { attempted++; cleaned += delete_id(cheat_file_id, "cheats/swizard-probe-cheat.txt"); }
+        else if (cheat_layer_ids[3]) {
+            /* 上传失败但文件可能已落地，按名回查清理 */
+            LIBMTP_file_t *cl = list_dir(cheat_layer_ids[3]);
+            LIBMTP_file_t *residue_file = find_entry(cl, "swizard-probe-cheat.txt", 0);
+            uint32_t rid = residue_file ? residue_file->item_id : 0;
+            free_list(cl);
+            if (rid) { attempted++; cleaned += delete_id(rid, "cheats/swizard-probe-cheat.txt（残留）"); }
+        }
+        for (int i = 3; i >= 0; i--) {
+            if (cheat_layer_created[i] && cheat_layer_ids[i]) {
+                attempted++;
+                char what[128];
+                snprintf(what, sizeof(what), "金手指测试目录层级 %s", cheat_layers[i]);
+                cleaned += delete_id(cheat_layer_ids[i], what);
+            }
+        }
+        /* e 的 inside.txt 与目录（目录仅本次新建才删） */
+        if (probe_dir_file_id) { attempted++; cleaned += delete_id(probe_dir_file_id, "swizard-probe-dir/inside.txt"); }
+        if (probe_dir_created && probe_dir_id) {
+            attempted++;
+            cleaned += delete_id(probe_dir_id, "swizard-probe-dir");
+        }
+        /* d/g/h 的根目录文件（改名没改回时按新名删） */
+        if (root_file_id) {
+            attempted++;
+            cleaned += delete_id(root_file_id, renamed ? "swizard-probe-renamed.txt" : "swizard-probe.txt");
+        }
+        /* 回查根目录无残留 */
+        LIBMTP_file_t *root = list_dir(ROOT_PARENT);
+        int residue = 0;
+        if (find_entry(root, "swizard-probe.txt", -1)) residue++;
+        if (find_entry(root, "swizard-probe-renamed.txt", -1)) residue++;
+        if (probe_dir_created && find_entry(root, "swizard-probe-dir", -1)) residue++;
+        free_list(root);
+        record("i. 清理探针文件与目录", attempted == cleaned && residue == 0, t,
+               "删除 %d/%d，根目录残留 %d 项", cleaned, attempted, residue);
+    }
+
+    /* ---- j. 中文文件名全链路 ---- */
+    t = now_sec();
+    {
+        long size = write_local(local_src, content_v1);
+        const char *zh_name = "探针测试.txt";
+        uint32_t id = upload_file(local_src, zh_name, ROOT_PARENT, (uint64_t)size);
+        if (!id) {
+            record("j. 中文文件名上传/列出/删除", 0, t, "中文名上传失败：%s",
+                   dump_errorstack("upload_zh"));
+        } else {
+            LIBMTP_file_t *root = list_dir(ROOT_PARENT);
+            LIBMTP_file_t *hit = find_entry(root, zh_name, 0);
+            int listed = hit != NULL;
+            if (hit) id = hit->item_id;
+            free_list(root);
+            int deleted = delete_id(id, "探针测试.txt");
+            record("j. 中文文件名上传/列出/删除", listed && deleted, t,
+                   "上传成功，回列%s，删除%s",
+                   listed ? "见到中文名" : "没见到（乱码或被改名）",
+                   deleted ? "成功" : "失败");
+        }
+    }
+
+summary:
+    printf("\n=== 汇总 ===\n");
+    int pass = 0, fail = 0, skip = 0;
+    for (int i = 0; i < g_result_count; i++) {
+        StepResult *r = &g_results[i];
+        printf("[%s] %s（%.1f 秒）%s\n",
+               r->status == 1 ? "PASS" : (r->status == 0 ? "FAIL" : "SKIP"),
+               r->name, r->seconds, r->detail);
+        if (r->status == 1) pass++;
+        else if (r->status == 0) fail++;
+        else skip++;
+    }
+    printf("合计：PASS %d，FAIL %d，SKIP %d\n", pass, fail, skip);
+    printf("把以上全部输出截图或复制回传。\n");
+    fflush(stdout);
+
+    LIBMTP_Release_Device(g_dev);
+    return fail > 0 ? 2 : 0;
+}

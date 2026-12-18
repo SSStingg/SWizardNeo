@@ -1,0 +1,123 @@
+<!-- SWizardNeo: macOS Nintendo Switch file transfer and game installer with MTP file manager, DBIbackend USB install, FTP wireless install and Hekate USB one-click Atmosphere pack upgrade. Keywords: macOS, Nintendo Switch, file transfer, MTP, DBI, DBIbackend, FTP, Hekate, Atmosphere, NSP, NSZ, XCI, XCZ, Apple Silicon. -->
+
+<div align="center">
+  <img src="Assets/logo.png" width="120" alt="SWizardNeo logo" />
+  <h1>SWizardNeo</h1>
+  <p><b>macOS 上 Nintendo Switch 传文件、装游戏一站式工具——MTP、DBIbackend、FTP、Hekate USB 四模式合一。</b></p>
+</div>
+
+[English](README.md) · [简体中文](README.zh-Hans.md) · [繁體中文](README.zh-Hant.md) · [日本語](README.ja.md) · [한국어](README.ko.md) · [Français](README.fr.md) · [Español](README.es.md) · [हिन्दी](README.hi.md) · [العربية](README.ar.md) · [Deutsch](README.de.md) · [Italiano](README.it.md) · [Português](README.pt.md) · [Nederlands](README.nl.md) · [Русский](README.ru.md)
+
+## 功能亮点
+
+- **四种连接模式**合一，总有一种能用
+- 拖放 `.nsp` / `.nsz` / `.xci` / `.xcz`，安装队列可重试
+- 实时传输速度与剩余时间
+- 取消干净，Switch 不会卡在等待
+- 设备信息：型号、固件、大气层与 hekate 版本、存储用量
+
+![Device info](docs/screenshots/device-info.png)
+
+## 四种传输模式
+
+### MTP — 全分区文件管理
+
+浏览 DBI 全部存储分区（SD 卡、机身内存、已安装游戏、存档、相册、卡带）：上传、下载、改名、删除、新建文件夹。把游戏拖到 **5 / 6 安装入口**即安装。Apple Silicon + macOS Tahoe 上其他 MTP 工具失效时它能用；每次连接输一次管理员密码。
+
+- Switch 上: DBI → **Run MTP responder**
+
+![MTP](docs/screenshots/mtp.png)
+
+### DBIbackend — USB 装游戏最快
+
+拖入游戏，USB 直接安装，带队列、重试与断线重连。不用管理员密码。
+
+- Switch 上: DBI → **Run DBI backend**
+
+![DBIbackend](docs/screenshots/dbibackend.png)
+
+### FTP — 无线装游戏
+
+Wi-Fi 无线安装，不用插线。多台 Switch 可存设备档案（名称+地址），下拉选择即可。
+
+- Switch 上: DBI → **Start FTP**
+
+<!-- Screenshot placeholder: docs/screenshots/ftp.png -->
+<!-- ![ftp](docs/screenshots/ftp.png) -->
+
+_截图待补。_
+
+### Hekate USB — 一键升级整合包
+
+SD 卡挂成 U 盘：不用拔卡管理文件，或一键升级大气层整合包（先预览再确认）——保留 `switch`、`Nintendo`、`emuMMC` 不动，金手指合并保留。整合包文件夹须含 `atmosphere` 与 `bootloader`。完事安全弹出，不用管理员密码。
+
+- Switch 上: hekate → **Tools → USB Mass Storage → SD Card**
+
+![Hekate USB](docs/screenshots/hekate-usb.png)
+
+![One-click upgrade](docs/screenshots/upgrade.png)
+
+## 多语言
+
+14 种语言，自动识别 Mac 系统语言，右上角可切换（阿拉伯语 RTL）：
+
+English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français · Español · हिन्दी · العربية (RTL) · Deutsch · Italiano · Português · Nederlands · Русский
+
+![Languages](docs/screenshots/languages.png)
+
+## 构建与安装
+
+需要 macOS 15 或更高（Apple Silicon）、Xcode 与 Homebrew 依赖。
+
+克隆仓库、安装依赖，然后构建：
+
+```bash
+git clone https://github.com/SSStingg/SWizardNeo.git
+cd SWizardNeo
+brew install libusb libmtp pkg-config
+./Build-SWizardNeo.command
+```
+
+脚本会构建应用、安装到 `/Applications` 并启动。
+
+- 首次 FTP 连接 macOS 会询问本地网络权限，点允许。
+- 若 macOS 拦截下载版首次启动，运行 `xattr -dr com.apple.quarantine /Applications/SWizardNeo.app`（自己构建安装的，脚本已自动清除隔离属性）。
+
+### 常见问题（全新 Mac）
+
+- **`brew: command not found`**——还没装 Homebrew 本身。先装它，再加载到终端：
+  ```bash
+  /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+  echo 'eval "$(/opt/homebrew/bin/brew shellenv)"' >> ~/.zprofile
+  eval "$(/opt/homebrew/bin/brew shellenv)"
+  ```
+- **`git` 提示安装开发者工具，或报 `invalid developer directory` / 许可协议错误**——从 App Store 装 **Xcode**（只装 Command Line Tools 不够：构建脚本和 MTP 模式都用 `/Applications/Xcode.app`），打开一次后运行：
+  ```bash
+  sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+  sudo xcodebuild -license accept
+  xcodebuild -runFirstLaunch
+  ```
+  若 `swift build` 报 Swift tools 版本问题，在 App Store 更新 Xcode（需要 Xcode 16 或更高）。
+- **`libmtp.h` / `libusb.h` file not found**——依赖没装，或 Homebrew 不是 Apple Silicon 原生版（MTP 模式找的是 `/opt/homebrew`）。确认 `which brew` 输出 `/opt/homebrew/bin/brew`、`uname -m` 输出 `arm64`（终端没开 Rosetta），然后：
+  ```bash
+  brew install libusb libmtp pkg-config
+  pkg-config --modversion libusb-1.0 libmtp
+  ```
+- **运行构建脚本报 `Permission denied`**（比如下载的是 zip 包）：
+  ```bash
+  chmod +x Build-SWizardNeo.command scripts/build-app.sh scripts/bundle-dylibs.sh
+  ```
+- **构建失败但看不到错误**——脚本是静默构建，手动跑一遍看真错误：
+  ```bash
+  DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build -c release 2>&1 | grep -E 'error:' | head -30
+  ```
+- **装到 `/Applications` 失败**——先退出正在运行的 SWizardNeo，并用管理员账号构建。不要用 `sudo ./Build-SWizardNeo.command`（构建文件变 root 所有，后续构建会坏）。
+- **FTP 连不上且没弹权限窗**——手动放行：系统设置 → 隐私与安全性 → 本地网络 → 打开 SWizardNeo。
+
+## 致谢
+
+特别感谢上游项目 [Flagrare/swizard](https://github.com/Flagrare/swizard) 及原作者 **Flagrare**，SWizardNeo 是在其基础上修改，谢谢！维护者 **SSStingg**。
+
+## 协议
+
+[MIT License](LICENSE)

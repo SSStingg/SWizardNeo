@@ -1,0 +1,653 @@
+import Foundation
+import Localization
+import AppKit
+import os
+import Installer
+import USBTransport
+import NativeMTPTransport
+import NetworkTransport
+import DBIProtocol
+
+protocol PreferencesStore {
+    func bool(forKey defaultName: String) -> Bool
+    func set(_ value: Bool, forKey defaultName: String)
+    func string(forKey defaultName: String) -> String?
+    func setString(_ value: String, forKey defaultName: String)
+    func data(forKey defaultName: String) -> Data?
+    func setData(_ value: Data, forKey defaultName: String)
+}
+
+extension UserDefaults: PreferencesStore {
+    func setString(_ value: String, forKey defaultName: String) {
+        set(value, forKey: defaultName)
+    }
+
+    func setData(_ value: Data, forKey defaultName: String) {
+        set(value, forKey: defaultName)
+    }
+}
+
+/// FTP 设备档案：一台 Switch 一个名字 + 地址，下拉选择免重复输入。
+struct FTPProfile: Codable, Identifiable, Equatable {
+    var id: UUID
+    var name: String
+    var address: String
+
+    init(id: UUID = UUID(), name: String, address: String) {
+        self.id = id
+        self.name = name
+        self.address = address
+    }
+}
+
+/// Top-level observable state for the app.
+@Observable
+@MainActor
+final class AppState {
+    private static let installHelpDismissedKey = "swizard.installHelp.dismissed"
+    private static let lastFTPAddressKey = "swizard.ftp.lastAddress"
+    private static let ftpProfilesKey = "swizard.ftp.profiles"
+    private static let selectedFTPProfileKey = "swizard.ftp.selectedProfileID"
+
+    /// FTP 设备档案列表与当前选中项（持久化，下次打开自动选中）。
+    private(set) var ftpProfiles: [FTPProfile] = []
+    private(set) var selectedFTPProfileID: UUID?
+
+    var selectedFTPProfile: FTPProfile? {
+        ftpProfiles.first { $0.id == selectedFTPProfileID }
+    }
+
+    let coordinator: InstallationCoordinator
+    let fileManager: MTPFileManagerState
+    let hekateUSB: HekateUSBState
+    /// GitHub 新版检测与一键更新（启动时静默检查）。
+    let appUpdate: AppUpdateState
+
+    /// 传输中切换页面/模式被拦截时暂存的目标，弹窗确认后才执行。
+    enum PendingSwitch: Equatable {
+        case transportMode(InstallationCoordinator.TransportMode)
+    }
+    private(set) var pendingSwitch: PendingSwitch?
+    /// 已确认切换、正在等当前任务收尾（弹窗按钮禁用，防重复确认）。
+    private(set) var isSwitchingMode = false
+    /// 模式切换 suspend/resume 串行代次：快速来回切时旧任务作废。
+    private var modeTransitionGeneration = 0
+    private var modeTransitionTask: Task<Void, Never>?
+    /// 安装启动占位：suspend 等待期间双击不重复启动。
+    private var isStartingInstallation = false
+    let deviceMonitor: USBDeviceMonitor
+    var isDeviceConnected = false
+    var showInstallHelp: Bool
+    var diagnosticsExportStatusMessage: String?
+    private var monitorTask: Task<Void, Never>?
+    private let preferences: PreferencesStore
+    private let ftpProbe: any FTPReachabilityProbing
+    private let appVersionProvider: any AppVersionProviding
+    private let diagnosticsExportRunner: any DiagnosticsExportRunning
+
+    /// Shared flag for device mutex — set by coordinator state changes.
+    private let _isTransferActive = TransferActiveFlag()
+
+    init(
+        preferences: PreferencesStore = UserDefaults.standard,
+        appVersionProvider: any AppVersionProviding = DefaultAppVersionProvider(),
+        diagnosticsExportRunner: (any DiagnosticsExportRunning)? = nil,
+        coordinator: InstallationCoordinator? = nil,
+        fileDaemon: (any MTPFileDaemonProtocol)? = nil,
+        ftpProbe: any FTPReachabilityProbing = NWFTPReachabilityProbe()
+    ) {
+        let flag = _isTransferActive
+        let resolvedCoordinator = coordinator ?? InstallationCoordinator()
+        self.coordinator = resolvedCoordinator
+        self.fileManager = MTPFileManagerState(
+            daemon: fileDaemon ?? PrivilegedMTPDaemonClient(),
+            preferences: preferences,
+            logHandler: { message, level in
+            Task { @MainActor in resolvedCoordinator.log(message, level: level) }
+        })
+        self.hekateUSB = HekateUSBState(
+            preferences: preferences,
+            logHandler: { message, level in
+            Task { @MainActor in resolvedCoordinator.log(message, level: level) }
+        })
+        self.preferences = preferences
+        self.ftpProbe = ftpProbe
+        self.appVersionProvider = appVersionProvider
+        self.appUpdate = AppUpdateState(
+            currentVersion: SemanticVersion.parseLoose(
+                appVersionProvider.displayVersion) ?? AppVersionInfo.semantic)
+        if let diagnosticsExportRunner {
+            self.diagnosticsExportRunner = diagnosticsExportRunner
+        } else {
+            self.diagnosticsExportRunner = DiagnosticsExportUseCase(
+                formatter: PlainTextDiagnosticsFormatter(),
+                exporter: SavePanelDiagnosticsExporter()
+            )
+        }
+        self.deviceMonitor = USBDeviceMonitor { flag.value }
+        self.showInstallHelp = !preferences.bool(forKey: Self.installHelpDismissedKey)
+
+        // 恢复 FTP 设备档案；没有档案时把旧的单地址迁移成一个档案
+        if let data = preferences.data(forKey: Self.ftpProfilesKey),
+           let profiles = try? JSONDecoder().decode([FTPProfile].self, from: data) {
+            self.ftpProfiles = profiles
+        }
+        if let selectedID = preferences.string(forKey: Self.selectedFTPProfileKey),
+           let uuid = UUID(uuidString: selectedID),
+           self.ftpProfiles.contains(where: { $0.id == uuid }) {
+            self.selectedFTPProfileID = uuid
+        }
+        if self.ftpProfiles.isEmpty,
+           let lastAddress = preferences.string(forKey: Self.lastFTPAddressKey),
+           !lastAddress.trimmingCharacters(in: .whitespaces).isEmpty {
+            let migrated = FTPProfile(name: "Switch", address: lastAddress)
+            self.ftpProfiles = [migrated]
+            self.selectedFTPProfileID = migrated.id
+            persistFTPProfiles()
+        }
+        if let selected = self.selectedFTPProfile {
+            self.coordinator.ftpAddress = selected.address
+        } else if let lastAddress = preferences.string(forKey: Self.lastFTPAddressKey) {
+            self.coordinator.ftpAddress = lastAddress
+        }
+
+        // 每次打开默认 MTP 模式，不恢复上次模式。
+        self.coordinator.transportMode = .mtp
+
+        // FTP 取消/失败后失效已连接状态：取消已用 ABOR +
+        // 强制重置连接通知 DBI 退出安装，但旧连接已断，
+        // 解锁地址前仍须点连接探活确认就绪，不能留着假
+        // 「已就绪」直接再传。
+        wireNetworkTransferEndedCallback()
+    }
+
+    private func wireNetworkTransferEndedCallback() {
+        coordinator.onNetworkTransferEnded = { [weak self] success in
+            guard let self, !success else { return }
+            ftpProbeGeneration += 1
+            ftpProbeTask?.cancel()
+            isFTPProbing = false
+            ftpAddressValidated = false
+            isDeviceConnected = false
+            ftpValidationError = tr("传输已结束但连接状态已失效：请在 Switch 上确认 DBI 已退出安装界面，再点「连接」重新确认就绪。")
+            coordinator.log(tr("[FTP] 已失效连接状态：请在 Switch 上确认 DBI 已退出安装界面，再点「连接」重新确认就绪。"),
+                            level: .warning)
+        }
+    }
+
+    /// 传输拦截弹窗：确认切换（断开当前传输）或留在原页。
+    /// 取消后等任务短时收尾再真正切换，不挂起：超时也切换，
+    /// 后续 suspend 串行代次会兜底，不与旧任务打架。
+    func confirmPendingSwitch() {
+        guard let pending = pendingSwitch, !isSwitchingMode else { return }
+        isSwitchingMode = true
+        fileManager.cancelCurrentOperation()
+        hekateUSB.cancelCurrentOperation()
+        Task { [weak self] in
+            guard let self else { return }
+            await fileManager.waitForOperationToFinish(timeout: .seconds(10))
+            // hekate 传输取消后同样等它收尾（轮询，上限 10 秒）
+            var waited = 0
+            while hekateUSB.isTransferring, waited < 200 {
+                try? await Task.sleep(for: .milliseconds(50))
+                waited += 1
+            }
+            // 等待期间用户可能改了目标，以最新 pendingSwitch 为准
+            let target = pendingSwitch ?? pending
+            pendingSwitch = nil
+            isSwitchingMode = false
+            switch target {
+            case .transportMode(let mode):
+                applyTransportMode(mode)
+            }
+        }
+    }
+
+    func cancelPendingSwitch() {
+        if isSwitchingMode { return } // 已确认切换，等收尾中不能反悔
+        pendingSwitch = nil
+    }
+
+    /// 安装入口：守护进程占着设备时先释放，再走原安装路径（安装路径零改动）。
+    func startInstallation() {
+        // 同步占位防双启动：suspend 等待期间重复点击直接忽略，
+        // coordinator 内部还有状态占位双保险。
+        guard !isStartingInstallation, !coordinator.state.isBusy else { return }
+        isStartingInstallation = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { isStartingInstallation = false }
+            if coordinator.transportMode != .network {
+                // 与模式切换的 suspend/resume 同一条串行链，
+                // 不与在途 resume 并发抢设备。
+                modeTransitionGeneration += 1
+                let previous = modeTransitionTask
+                let suspendTask = Task { [weak self] in
+                    await previous?.value
+                    await self?.fileManager.suspendForInstall()
+                }
+                modeTransitionTask = suspendTask
+                await suspendTask.value
+            }
+            coordinator.startInstallation()
+        }
+    }
+
+    /// connecting/connected 也算 busy：模式卡/分段控件统一禁用。
+    var isTransferActive: Bool {
+        coordinator.state.isBusy
+    }
+
+    var canClearQueue: Bool {
+        !coordinator.progress.files.isEmpty && !coordinator.state.isBusy
+    }
+
+    var appVersionDisplay: String {
+        let version = appVersionProvider.displayVersion
+        guard shouldPrefixVersion(version) else { return version }
+        return "v\(version)"
+    }
+
+    private func shouldPrefixVersion(_ version: String) -> Bool {
+        guard let first = version.first else { return false }
+        return first.isNumber
+    }
+
+    /// Help text depends on the selected mode.
+    var installHelpText: String {
+        switch coordinator.transportMode {
+        case .dbiBackend:
+            tr("在 Switch 上打开 DBI，选择「Run DBI backend」后再连接 USB。")
+        case .mtp:
+            tr("在 Switch 上打开 DBI → 启动 MTP 连接（Run MTP responder）。SWizardNeo 会要求输入一次管理员密码，以便从 macOS 手中接管 USB。")
+        case .network:
+            tr("在 Switch 上：DBI → 启动 FTP 服务（Start FTP）→ 安装到 SD 卡（Install on SD Card）。输入 Switch 上显示的 IP:端口。")
+        case .hekateUSB:
+            tr("Switch 进 hekate → Tools → USB Mass Storage → SD Card，插 USB 线连电脑。在 hekate 下连接，升级大气层整合包使用，不用拔卡、不用输管理员密码。")
+        }
+    }
+
+    func startMonitoring() {
+        monitorTask?.cancel()
+        monitorTask = Task {
+            // Poll for device based on current transport mode
+            var wasConnected = false
+            while !Task.isCancelled {
+                let found: Bool
+                switch coordinator.transportMode {
+                case .dbiBackend:
+                    // Use USBDeviceMonitor's underlying check (libusb, PID 0x3000)
+                    found = USBDeviceScanner.isDevicePresent(
+                        vendorID: NintendoSwitchUSB.vendorID,
+                        productID: NintendoSwitchUSB.backendProductID)
+                case .mtp:
+                    // Scan for MTP PID (0x201D)
+                    found = USBDeviceScanner.isDevicePresent(
+                        vendorID: NintendoSwitchUSB.vendorID,
+                        productID: NintendoSwitchUSB.mtpProductID)
+                case .network:
+                    // Network mode: "已连接" when user validated FTP address
+                    found = ftpAddressValidated
+                case .hekateUSB:
+                    // SD 卡卷已挂载即已连接
+                    found = hekateUSB.isConnected
+                }
+
+                if found != wasConnected {
+                    isDeviceConnected = found
+                    wasConnected = found
+                }
+
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+
+    func stopMonitoring() {
+        monitorTask?.cancel()
+        monitorTask = nil
+    }
+
+    func updateTransferFlag() {
+        _isTransferActive.value = isTransferActive
+    }
+
+    func dismissInstallHelp() {
+        showInstallHelp = false
+        preferences.set(true, forKey: Self.installHelpDismissedKey)
+    }
+
+    // MARK: - Copy Logs
+
+    /// Formats all activity log entries as a string and copies to clipboard.
+    @discardableResult
+    func copyLogsToString() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+
+        let text = coordinator.logs.map { entry in
+            let level = "[\(entry.level.displayName)]"
+            let time = formatter.string(from: entry.timestamp)
+            return "\(time) \(level) \(entry.message)"
+        }.joined(separator: "\n")
+
+        return text
+    }
+
+    func copyLogsToClipboard() {
+        let text = copyLogsToString()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    func exportDiagnosticsLogs() {
+        let request = DiagnosticsExportRequest(
+            appVersion: appVersionProvider.displayVersion,
+            transportMode: coordinator.transportMode.displayName,
+            installationState: coordinator.state.diagnosticsLabel
+        )
+
+        do {
+            let exportedURL = try diagnosticsExportRunner.export(request: request, entries: coordinator.logs)
+            if let exportedURL {
+                diagnosticsExportStatusMessage = trf("诊断日志已导出到 {0}。", exportedURL.lastPathComponent)
+            } else {
+                diagnosticsExportStatusMessage = tr("诊断日志导出已取消。")
+            }
+        } catch {
+            diagnosticsExportStatusMessage = trf("导出诊断日志失败：{0}", error.localizedDescription)
+        }
+    }
+
+    // MARK: - FTP Address Validation
+
+    var ftpValidationError: String?
+    var ftpAddressValidated: Bool = false
+    /// FTP 已连接：地址框与档案下拉锁定，按钮变「断开」，
+    /// 断开后才能改地址/选档案/加新连接。
+    var isFTPConnected: Bool { ftpAddressValidated }
+    /// 传输中断开 FTP 的拦截确认弹窗。
+    var showFTPDisconnectConfirm = false
+    /// 正在真连探测中（首次会等 macOS 本地网络权限弹窗）。
+    private(set) var isFTPProbing = false
+    /// 断开确认后等传输收尾中（按钮显示「正在断开…」，地址仍锁定）。
+    private(set) var isFTPDisconnecting = false
+    private var ftpProbeTask: Task<Void, Never>?
+    private var ftpProbeGeneration = 0
+
+    /// 点「连接」/进 FTP 页/选档案时调用：先查格式，再真连一次 TCP 探测。
+    /// 这样 macOS 本地网络权限弹窗在连接阶段就出现，不等首次传输失败；
+    /// 「已就绪」也只在真连上后才显示。
+    /// forceReprobe：进 FTP 页时即使已连接也复探一次，
+    /// Switch 已关 FTP 时及时发现，不留假「已就绪」。
+    func validateFTPAddress(forceReprobe: Bool = false) {
+        if isFTPConnected, !forceReprobe { return }
+        if isFTPDisconnecting { return }
+        let address = coordinator.ftpAddress.trimmingCharacters(in: .whitespaces)
+
+        if address.isEmpty {
+            ftpValidationError = tr("请输入 Switch 上显示的 IP 地址")
+            ftpAddressValidated = false
+            return
+        }
+
+        guard let connection = FTPConnectionInfo.parse(address) else {
+            ftpValidationError = tr("格式无效。请用 IP:端口（例如 192.168.1.100:5000）")
+            ftpAddressValidated = false
+            return
+        }
+
+        ftpProbeTask?.cancel()
+        ftpProbeGeneration += 1
+        let generation = ftpProbeGeneration
+        isFTPProbing = true
+        ftpValidationError = nil
+        // 复探期间保持已连接锁定，探失败再解锁；首次连接则未就绪
+        if !forceReprobe { ftpAddressValidated = false }
+        coordinator.log(trf("[FTP] 正在连接 {0}…", connection.displayString), level: .info)
+
+        ftpProbeTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await ftpProbe.probe(connection)
+            // 探测期间地址又被改/重新连接：旧结果作废
+            guard generation == ftpProbeGeneration, !Task.isCancelled else { return }
+            isFTPProbing = false
+            switch result {
+            case .reachable:
+                ftpValidationError = nil
+                ftpAddressValidated = true
+                preferences.setString(address, forKey: Self.lastFTPAddressKey)
+                coordinator.log(trf("[FTP] 已连接 {0}，可通过 FTP 安装。", connection.displayString), level: .info)
+                // 手改了地址再连接成功：同步回当前档案，下次选中就是新地址
+                if let selected = selectedFTPProfile, selected.address != address,
+                   let index = ftpProfiles.firstIndex(where: { $0.id == selected.id }) {
+                    ftpProfiles[index].address = address
+                    persistFTPProfiles()
+                }
+            case .unreachable(let message):
+                ftpAddressValidated = false
+                ftpValidationError = message
+                coordinator.log("[FTP] \(message)", level: .error)
+            }
+        }
+    }
+
+    /// 取消进行中的连接探测（探测本身可取消，结果凭代次作废）。
+    func cancelFTPProbe() {
+        guard isFTPProbing else { return }
+        ftpProbeGeneration += 1
+        ftpProbeTask?.cancel()
+        ftpProbeTask = nil
+        isFTPProbing = false
+        if !ftpAddressValidated {
+            ftpValidationError = nil
+            coordinator.log(tr("[FTP] 已取消连接。"), level: .info)
+        }
+    }
+
+    /// 断开 FTP：传输中先弹窗拦截确认（会断开传输），
+    /// 否则直接断开并解锁地址框与档案下拉。
+    func requestDisconnectFTP() {
+        guard isFTPConnected, !isFTPDisconnecting else { return }
+        if coordinator.state.isBusy {
+            showFTPDisconnectConfirm = true
+        } else {
+            disconnectFTP()
+        }
+    }
+
+    func confirmDisconnectFTP() {
+        showFTPDisconnectConfirm = false
+        guard !isFTPDisconnecting else { return }
+        isFTPDisconnecting = true
+        // 等传输真正收尾（FTP 连接断开并退出）再解锁，
+        // 否则新连接/新传输会与还没退出的旧传输打架。
+        Task { [weak self] in
+            guard let self else { return }
+            await coordinator.cancelAndWait()
+            isFTPDisconnecting = false
+            disconnectFTP()
+        }
+    }
+
+    func cancelDisconnectFTP() {
+        showFTPDisconnectConfirm = false
+    }
+
+    private func disconnectFTP() {
+        ftpProbeGeneration += 1
+        ftpProbeTask?.cancel()
+        isFTPProbing = false
+        ftpAddressValidated = false
+        ftpValidationError = nil
+        isDeviceConnected = false
+        coordinator.log(tr("[FTP] 已断开连接。"), level: .info)
+    }
+
+    /// 地址被手动编辑：之前的校验结果作废，进行中的探测结果也不再采信。
+    func ftpAddressEdited() {
+        if isFTPConnected { return }
+        ftpProbeGeneration += 1
+        ftpProbeTask?.cancel()
+        isFTPProbing = false
+        ftpAddressValidated = false
+        ftpValidationError = nil
+    }
+
+    // MARK: - FTP 设备档案
+
+    private func persistFTPProfiles() {
+        if let data = try? JSONEncoder().encode(ftpProfiles) {
+            preferences.setData(data, forKey: Self.ftpProfilesKey)
+        }
+        preferences.setString(selectedFTPProfileID?.uuidString ?? "",
+                              forKey: Self.selectedFTPProfileKey)
+    }
+
+    /// 下拉选中档案：自动填地址并记住，下次打开还是它。
+    func selectFTPProfile(_ profile: FTPProfile) {
+        if isFTPConnected { return }
+        selectedFTPProfileID = profile.id
+        coordinator.ftpAddress = profile.address
+        ftpAddressEdited()
+        preferences.setString(profile.address, forKey: Self.lastFTPAddressKey)
+        persistFTPProfiles()
+        validateFTPAddress()
+    }
+
+    /// 把当前输入的地址保存为档案。同名档案已存在时更新它的地址。
+    /// 返回 nil 表示成功，否则是给弹窗显示的错误。
+    @discardableResult
+    func saveCurrentFTPProfile(name rawName: String) -> String? {
+        if isFTPConnected { return tr("已连接，先断开再保存档案") }
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        let address = coordinator.ftpAddress.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return tr("请输入设备名称") }
+        if address.isEmpty { return tr("先输入 FTP 地址再保存") }
+        guard FTPConnectionInfo.parse(address) != nil else {
+            return tr("地址格式无效。请用 IP:端口（例如 192.168.1.100:5000）")
+        }
+        if let index = ftpProfiles.firstIndex(where: { $0.name == name }) {
+            ftpProfiles[index].address = address
+            selectFTPProfile(ftpProfiles[index])
+        } else {
+            let profile = FTPProfile(name: name, address: address)
+            ftpProfiles.append(profile)
+            selectFTPProfile(profile)
+        }
+        return nil
+    }
+
+    /// 档案改名。返回 nil 表示成功，否则是给弹窗显示的错误。
+    @discardableResult
+    func renameFTPProfile(_ profile: FTPProfile, to rawName: String) -> String? {
+        if isFTPConnected { return tr("已连接，先断开再改名") }
+        let name = rawName.trimmingCharacters(in: .whitespaces)
+        if name.isEmpty { return tr("请输入设备名称") }
+        if ftpProfiles.contains(where: { $0.id != profile.id && $0.name == name }) {
+            return trf("已有同名档案「{0}」", name)
+        }
+        guard let index = ftpProfiles.firstIndex(where: { $0.id == profile.id }) else {
+            return tr("档案已不存在")
+        }
+        ftpProfiles[index].name = name
+        persistFTPProfiles()
+        return nil
+    }
+
+    /// 删除档案。删的是当前选中时自动切到剩余第一个，没有剩余则保留地址文本。
+    func deleteFTPProfile(_ profile: FTPProfile) {
+        if isFTPConnected { return }
+        ftpProfiles.removeAll { $0.id == profile.id }
+        if selectedFTPProfileID == profile.id {
+            if let first = ftpProfiles.first {
+                selectFTPProfile(first)
+                return
+            }
+            selectedFTPProfileID = nil
+        }
+        persistFTPProfiles()
+    }
+
+    /// Change transport mode（不持久化，下次打开仍默认 MTP）。
+    /// 离开 MTP（去 DBIbackend/网络）时释放守护进程占着的设备，不挡安装。
+    func setTransportMode(_ mode: InstallationCoordinator.TransportMode) {
+        guard mode != coordinator.transportMode else { return }
+        // 安装 busy（含 connecting/connected）时模式锁定，
+        // 与界面禁用口径统一；先取消安装再切。
+        guard !coordinator.state.isBusy else { return }
+        if isSwitchingMode {
+            // 收尾等待中改目标：更新待切换目标，不另起一轮
+            pendingSwitch = .transportMode(mode)
+            return
+        }
+        if mode != .mtp, fileManager.isTransferring {
+            pendingSwitch = .transportMode(mode)
+            return
+        }
+        if mode != .hekateUSB, hekateUSB.isTransferring {
+            pendingSwitch = .transportMode(mode)
+            return
+        }
+        applyTransportMode(mode)
+    }
+
+    private func applyTransportMode(_ mode: InstallationCoordinator.TransportMode) {
+        coordinator.transportMode = mode
+        if mode == .network {
+            // 进 FTP 页就真连探测（已连接也复探）：本地网络权限弹窗
+            // 在连接阶段出现，不等首次传输失败。地址为空时不触发。
+            if !coordinator.ftpAddress.trimmingCharacters(in: .whitespaces).isEmpty {
+                validateFTPAddress(forceReprobe: true)
+            }
+        } else if isFTPProbing {
+            cancelFTPProbe()
+        }
+        // suspend/resume 串行 + 代次：快速来回切模式时，
+        // 旧的 suspend 不许在 resume 之后才执行把设备又释放掉。
+        modeTransitionGeneration += 1
+        let generation = modeTransitionGeneration
+        let previous = modeTransitionTask
+        modeTransitionTask = Task { [weak self] in
+            await previous?.value
+            guard let self, generation == modeTransitionGeneration else { return }
+            if mode != .mtp {
+                await fileManager.suspendForInstall()
+            } else {
+                await fileManager.resumeIfSuspended()
+            }
+        }
+        if mode == .hekateUSB {
+            hekateUSB.startMonitoring()
+        } else {
+            hekateUSB.stopMonitoring()
+        }
+    }
+
+}
+
+private extension InstallationCoordinator.State {
+    var diagnosticsLabel: String {
+        switch self {
+        case .idle: tr("空闲")
+        case .connecting: tr("连接中")
+        case .connected: tr("已连接")
+        case .waitingForSwitch: tr("等待 Switch")
+        case .transferring: tr("传输中")
+        case .reconnecting(let attempt): trf("重连中（{0}）", attempt)
+        case .complete: tr("已完成")
+        case .error(let message): trf("错误（{0}）", message)
+        }
+    }
+}
+
+/// Thread-safe flag bridging @MainActor state to background polling.
+/// Uses os_unfair_lock for safe concurrent read/write.
+final class TransferActiveFlag: Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: false)
+
+    var value: Bool {
+        get { lock.withLock { $0 } }
+        set { lock.withLock { $0 = newValue } }
+    }
+}

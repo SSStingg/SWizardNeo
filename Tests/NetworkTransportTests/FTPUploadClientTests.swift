@@ -1,0 +1,307 @@
+import XCTest
+@testable import NetworkTransport
+
+final class FTPUploadClientTests: XCTestCase {
+
+    func testMockClientRecordsUpload() async throws {
+        let mock = MockFTPUploadClient()
+        let connection = FTPConnectionInfo(host: "192.168.1.100", port: 5000)
+        let file = URL(fileURLWithPath: "/tmp/game.nsp")
+
+        try await mock.upload(file: file, to: connection, onProgress: { _ in }, onLog: { _ in })
+        XCTAssertEqual(mock.uploadedFiles.count, 1)
+        XCTAssertEqual(mock.uploadedFiles[0].lastPathComponent, "game.nsp")
+    }
+
+    /// 进度回报实际字节数单调递增、封顶文件大小，
+    /// 百分比由字节导出必然自洽（旧 curl 百分比推算已弃用）。
+    func testMockClientReportsByteProgress() async throws {
+        let mock = MockFTPUploadClient()
+        let connection = FTPConnectionInfo(host: "192.168.1.100", port: 5000)
+        let file = URL(fileURLWithPath: "/tmp/game.nsp")
+
+        let collector = ProgressCollector()
+        try await mock.upload(file: file, to: connection, onProgress: { bytes in
+            collector.add(bytes)
+        }, onLog: { _ in })
+        XCTAssertEqual(collector.values, [0, 500, 1000])
+    }
+
+    func testUploadURLPercentEncodesFilename() {
+        let connection = FTPConnectionInfo(host: "192.168.1.100", port: 5000)
+        let url = connection.uploadURL(for: "game [v0].nsz")
+        XCTAssertFalse(url.contains(" "))
+        XCTAssertFalse(url.contains("["))
+        XCTAssertTrue(url.contains("%20"))
+    }
+}
+
+private final class ProgressCollector: @unchecked Sendable {
+    private(set) var values: [UInt64] = []
+    func add(_ v: UInt64) { values.append(v) }
+}
+
+/// Mock FTP client for tests — no network, records calls.
+final class MockFTPUploadClient: FTPUploadClientProtocol, @unchecked Sendable {
+    var uploadedFiles: [URL] = []
+    var shouldFail = false
+
+    func upload(
+        file: URL,
+        to connection: FTPConnectionInfo,
+        onProgress: @escaping @Sendable (UInt64) -> Void,
+        onLog: @escaping @Sendable (String) -> Void
+    ) async throws {
+        if shouldFail { throw FTPUploadError.connectionFailed("Mock failure") }
+        uploadedFiles.append(file)
+        onProgress(0)
+        onProgress(500)
+        onProgress(1000)
+    }
+}
+
+// MARK: - 取消通知回归：ABOR + 强制重置连接
+//
+// 真机回归：FTP 传 3% 取消，普通 shutdown/close 发 FIN，
+// DBI 把数据通道 EOF 当文件传完，截断包收尾卡安装界面。
+// 取消必须先发 ABOR，再 SO_LINGER=0 强制重置连接发 RST。
+// 本测试起本地假 FTP 服务器：断言收到 ABOR，且数据连接是
+// 异常重置（ECONNRESET）而非正常 EOF。退回普通断开必挂。
+#if canImport(Darwin)
+import Darwin
+
+extension FTPUploadClientTests {
+
+    func testCancelSendsAbortAndResetsDataConnection() async throws {
+        let server = FakeFTPServer()
+        let port = try server.start()
+        defer { server.stop() }
+
+        // 30MB 临时文件，服务器慢读，确保取消时传输进行中。
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_cancel_\(UUID().uuidString).nsp")
+        try Data(count: 30 * 1024 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let progress = LockedCollector<UInt64>()
+        let logs = LockedCollector<String>()
+        let client = FTPUploadClient()
+        let task = Task {
+            try await client.upload(
+                file: file,
+                to: FTPConnectionInfo(host: "127.0.0.1", port: port),
+                onProgress: { progress.add($0) },
+                onLog: { logs.add($0) })
+        }
+
+        // 等传输真正开始（已有实际发送字节）再取消。
+        let started = await waitUntil(timeout: 10) {
+            progress.values.contains(where: { $0 > 0 })
+        }
+        XCTAssertTrue(started, "传输未开始，无法测取消")
+
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("取消后上传不应成功")
+        } catch is CancellationError {
+            // 预期
+        }
+
+        let gotAbort = await waitUntil(timeout: 5) {
+            server.commands.contains("ABOR")
+        }
+        XCTAssertTrue(gotAbort, "取消必须先发 ABOR 通知 Switch，实际命令：\(server.commands)")
+
+        let reset = await waitUntil(timeout: 5) { server.dataResult != nil }
+        XCTAssertTrue(reset, "数据连接未终止")
+        XCTAssertEqual(server.dataResult, "reset",
+                       "数据连接必须是强制重置（RST），正常 EOF 会让 DBI 卡安装界面")
+
+        XCTAssertTrue(logs.values.contains(where: { $0.contains("ABOR") }))
+        XCTAssertTrue(logs.values.contains(where: { $0.contains("已通知 Switch") }))
+    }
+
+    private func waitUntil(timeout: TimeInterval,
+                           _ condition: @escaping () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return condition()
+    }
+}
+
+private final class LockedCollector<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [T] = []
+    var values: [T] { lock.withLock { storage } }
+    func add(_ value: T) { lock.withLock { storage.append(value) } }
+}
+
+/// 本地假 FTP 服务器：控制连接应答登录/PASV/STOR 并记录命令，
+/// 数据连接慢读并记录终止方式（reset / eof）。
+private final class FakeFTPServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedCommands: [String] = []
+    private var recordedDataResult: String?
+    private var stopped = false
+    private var controlListener: Int32 = -1
+    private var dataListener: Int32 = -1
+    private var dataPort: UInt16 = 0
+
+    var commands: [String] { lock.withLock { recordedCommands } }
+    var dataResult: String? { lock.withLock { recordedDataResult } }
+    private var isStopped: Bool { lock.withLock { stopped } }
+
+    func start() throws -> UInt16 {
+        let control = try Self.makeListener()
+        let data = try Self.makeListener()
+        controlListener = control.fd
+        dataListener = data.fd
+        dataPort = data.port
+        DispatchQueue.global().async { [weak self] in self?.runData() }
+        DispatchQueue.global().async { [weak self] in self?.runControl() }
+        return control.port
+    }
+
+    func stop() {
+        lock.withLock { stopped = true }
+        if controlListener >= 0 { close(controlListener) }
+        if dataListener >= 0 { close(dataListener) }
+    }
+
+    private func runControl() {
+        guard let conn = acceptLoop(controlListener) else { return }
+        defer { close(conn) }
+        Self.sendLine(conn, "220 Fake FTP ready")
+        var buffer = Data()
+        while !isStopped {
+            guard let line = Self.readLine(conn, buffer: &buffer) else { return }
+            let command = line.split(separator: " ").first.map(String.init) ?? line
+            lock.withLock { recordedCommands.append(command) }
+            switch command {
+            case "USER": Self.sendLine(conn, "331 Password required")
+            case "PASS": Self.sendLine(conn, "230 Logged in")
+            case "TYPE": Self.sendLine(conn, "200 Type set")
+            case "PASV":
+                Self.sendLine(conn, "227 Entering Passive Mode "
+                    + "(127,0,0,1,\(dataPort / 256),\(dataPort % 256)).")
+            case "STOR": Self.sendLine(conn, "150 Opening data connection")
+            case "QUIT": Self.sendLine(conn, "221 Bye"); return
+            default: break // ABOR 只记录，不应答（客户端不等应答）
+            }
+        }
+    }
+
+    private func runData() {
+        guard let conn = acceptLoop(dataListener) else { return }
+        defer { close(conn) }
+        var rcvBuffer: Int32 = 4096
+        setsockopt(conn, SOL_SOCKET, SO_RCVBUF,
+                   &rcvBuffer, socklen_t(MemoryLayout<Int32>.size))
+        Self.setRecvTimeout(conn, seconds: 1)
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while !isStopped {
+            let received = recv(conn, &chunk, chunk.count, 0)
+            if received > 0 {
+                // 慢读制造传输进行中状态。
+                Thread.sleep(forTimeInterval: 0.02)
+            } else if received == 0 {
+                lock.withLock { recordedDataResult = "eof" }
+                return
+            } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                continue
+            } else {
+                lock.withLock {
+                    recordedDataResult = errno == ECONNRESET ? "reset" : "error \(errno)"
+                }
+                return
+            }
+        }
+    }
+
+    private func acceptLoop(_ listener: Int32) -> Int32? {
+        while !isStopped {
+            var pfd = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 200) > 0 {
+                let conn = accept(listener, nil, nil)
+                if conn >= 0 {
+                    var noSigpipe: Int32 = 1
+                    setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE,
+                               &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
+                    Self.setRecvTimeout(conn, seconds: 1)
+                    return conn
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func makeListener() throws -> (fd: Int32, port: UInt16) {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw FTPUploadError.connectionFailed("socket 失败") }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bound == 0, listen(fd, 1) == 0 else {
+            close(fd)
+            throw FTPUploadError.connectionFailed("bind/listen 失败")
+        }
+        var actual = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        withUnsafeMutablePointer(to: &actual) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = getsockname(fd, $0, &length)
+            }
+        }
+        return (fd, UInt16(bigEndian: actual.sin_port))
+    }
+
+    private static func setRecvTimeout(_ fd: Int32, seconds: Int) {
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
+                   &timeout, socklen_t(MemoryLayout<timeval>.size))
+    }
+
+    private static func sendLine(_ fd: Int32, _ line: String) {
+        let bytes = Array((line + "\r\n").utf8)
+        _ = bytes.withUnsafeBufferPointer { buffer in
+            send(fd, buffer.baseAddress.map { UnsafeRawPointer($0) }, bytes.count, 0)
+        }
+    }
+
+    private static func readLine(_ fd: Int32, buffer: inout Data) -> String? {
+        while true {
+            if let newline = buffer.firstIndex(of: 0x0A) {
+                let lineData = buffer[..<newline]
+                buffer.removeSubrange(...newline)
+                var line = String(decoding: lineData, as: UTF8.self)
+                if line.hasSuffix("\r") { line.removeLast() }
+                return line
+            }
+            var chunk = [UInt8](repeating: 0, count: 4096)
+            let received = recv(fd, &chunk, chunk.count, 0)
+            if received > 0 {
+                buffer.append(contentsOf: chunk[..<received])
+            } else if received < 0
+                        && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue
+            } else {
+                return nil
+            }
+        }
+    }
+}
+#endif

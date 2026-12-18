@@ -1,0 +1,192 @@
+import Foundation
+import Observation
+
+/// 支持的界面语言。简体中文为源语言，文案表以简体原文为 key。
+public enum AppLanguage: String, CaseIterable, Sendable {
+    case zhHans = "zh-Hans"
+    case zhHant = "zh-Hant"
+    case en, ja, ko, fr, es, hi, ar, de, it, pt, nl, ru
+
+    /// 语言选择菜单里显示的母语名（不随界面语言变化）。
+    public var nativeName: String {
+        switch self {
+        case .zhHans: "简体中文"
+        case .zhHant: "繁體中文"
+        case .en: "English"
+        case .ja: "日本語"
+        case .ko: "한국어"
+        case .fr: "Français"
+        case .es: "Español"
+        case .hi: "हिन्दी"
+        case .ar: "العربية"
+        case .de: "Deutsch"
+        case .it: "Italiano"
+        case .pt: "Português"
+        case .nl: "Nederlands"
+        case .ru: "Русский"
+        }
+    }
+
+    public var isRightToLeft: Bool { self == .ar }
+
+    /// 按系统偏好语言列表匹配，匹配不到回英文。
+    public static func systemDefault(preferred: [String] = Locale.preferredLanguages) -> AppLanguage {
+        for tag in preferred {
+            let lower = tag.lowercased()
+            if lower.hasPrefix("zh") {
+                if lower.contains("hant") || lower.contains("-tw") || lower.contains("-hk") || lower.contains("-mo") {
+                    return .zhHant
+                }
+                return .zhHans
+            }
+            let code = String(lower.prefix(2))
+            if let match = AppLanguage(rawValue: code) { return match }
+        }
+        return .en
+    }
+
+    var table: [String: String] {
+        switch self {
+        case .zhHans: [:]
+        case .zhHant: L10nTable.zhHant
+        case .en: L10nTable.en
+        case .ja: L10nTable.ja
+        case .ko: L10nTable.ko
+        case .fr: L10nTable.fr
+        case .es: L10nTable.es
+        case .hi: L10nTable.hi
+        case .ar: L10nTable.ar
+        case .de: L10nTable.de
+        case .it: L10nTable.it
+        case .pt: L10nTable.pt
+        case .nl: L10nTable.nl
+        case .ru: L10nTable.ru
+        }
+    }
+}
+
+/// 当前语言的唯一状态源。切换即时生效并存偏好；
+/// nil 表示跟随系统。
+@MainActor
+@Observable
+public final class LanguageStore {
+    public static let shared = LanguageStore()
+    private static let defaultsKey = "swizard.language"
+
+    public var selection: AppLanguage? {
+        didSet {
+            if let selection {
+                UserDefaults.standard.set(selection.rawValue, forKey: Self.defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Self.defaultsKey)
+            }
+            L10n.setCurrent(current)
+            NotificationCenter.default.post(name: .swizardLanguageChanged, object: nil)
+        }
+    }
+
+    public var current: AppLanguage { selection ?? .systemDefault() }
+
+    private init() {
+        if let raw = UserDefaults.standard.string(forKey: Self.defaultsKey) {
+            selection = AppLanguage(rawValue: raw)
+        } else {
+            selection = nil
+        }
+        L10n.setCurrent(current)
+    }
+}
+
+public extension Notification.Name {
+    static let swizardLanguageChanged = Notification.Name("swizard.languageChanged")
+}
+
+/// 非主线程也能读的当前语言快照（日志/错误在后台生成）。
+/// LanguageStore 在主线程切换时同步更新。
+public enum L10n {
+    private static let lock = NSLock()
+    private nonisolated(unsafe) static var cached: AppLanguage = .zhHans
+
+    public static var current: AppLanguage {
+        lock.lock(); defer { lock.unlock() }
+        return cached
+    }
+
+    public static func setCurrent(_ language: AppLanguage) {
+        lock.lock(); cached = language; lock.unlock()
+    }
+
+    public static func translate(_ zh: String, language: AppLanguage) -> String {
+        if language == .zhHans { return zh }
+        return language.table[zh] ?? zh
+    }
+
+    /// 守护进程等外部返回的中文消息：先精确匹配，再按 {0} 模板匹配。
+    public static func translateDynamic(_ message: String, language: AppLanguage) -> String {
+        if language == .zhHans { return message }
+        let table = language.table
+        if let exact = table[message] { return exact }
+        for (key, value) in table where key.contains("{") {
+            if let args = matchTemplate(key, message) {
+                var result = value
+                for (index, arg) in args.enumerated() {
+                    result = result.replacingOccurrences(of: "{\(index)}", with: arg)
+                }
+                return result
+            }
+        }
+        return message
+    }
+
+    static func matchTemplate(_ template: String, _ message: String) -> [String]? {
+        // 把模板按 {n} 切开，逐段锚定匹配。
+        var parts: [String] = []
+        var rest = Substring(template)
+        while let open = rest.firstIndex(of: "{"),
+              let close = rest[open...].firstIndex(of: "}") {
+            parts.append(String(rest[..<open]))
+            rest = rest[rest.index(after: close)...]
+        }
+        parts.append(String(rest))
+        guard parts.count > 1 else { return nil }
+        var args: [String] = []
+        var cursor = Substring(message)
+        for (index, part) in parts.enumerated() {
+            if index == 0 {
+                guard cursor.hasPrefix(part) else { return nil }
+                cursor = cursor.dropFirst(part.count)
+            } else if index == parts.count - 1 {
+                if part.isEmpty {
+                    args.append(String(cursor)); cursor = ""
+                } else {
+                    guard cursor.hasSuffix(part) else { return nil }
+                    args.append(String(cursor.dropLast(part.count))); cursor = ""
+                }
+            } else {
+                guard let range = cursor.range(of: part), !part.isEmpty else { return nil }
+                args.append(String(cursor[..<range.lowerBound]))
+                cursor = cursor[range.upperBound...]
+            }
+        }
+        return args
+    }
+}
+
+/// 界面文案：参数是简体中文原文。
+public func tr(_ zh: String) -> String {
+    L10n.translate(zh, language: L10n.current)
+}
+
+/// 带占位符的文案：原文里 {0} {1} 依次替换为参数。
+public func trf(_ zh: String, _ args: Any...) -> String {
+    var result = tr(zh)
+    for (index, arg) in args.enumerated() {
+        result = result.replacingOccurrences(of: "{\(index)}", with: String(describing: arg))
+    }
+    return result
+}
+
+/// 外部（守护进程）返回的中文消息翻译。
+public func trDynamic(_ message: String) -> String {
+    L10n.translateDynamic(message, language: L10n.current)
+}
