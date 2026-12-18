@@ -242,4 +242,17 @@ final class MTPDaemonProtocolTests: XCTestCase {
         XCTAssertTrue(source.contains("LIBMTP_Get_File_To_File"))
         XCTAssertFalse(source.contains("\\("))
     }
+
+    func testDaemonSourceCancelAndWritePolicyGuards() {
+        let source = MTPDaemonSource.source
+        // CANCEL dispatch 竞态：取消标志带目标命令 id，
+        // dispatch 初始化不覆盖已到达的取消
+        XCTAssertTrue(source.contains("g_cancel_target_id"))
+        XCTAssertTrue(source.contains("g_cancel_target_id == id"))
+        // 未知存储编号 fail-closed 只读
+        XCTAssertTrue(source.contains("该存储编号无法识别，已按只读处理"))
+        // 4 号仅 Mods & Cheats 子树可写，守护进程沿 parent 链判定
+        XCTAssertTrue(source.contains("in_mods_and_cheats_subtree"))
+        XCTAssertTrue(source.contains("\"Mods & Cheats\""))
+    }
 }

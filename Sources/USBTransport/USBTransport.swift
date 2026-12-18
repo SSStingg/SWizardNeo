@@ -23,10 +23,56 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     private var context: OpaquePointer?
     private var handle: OpaquePointer?
     /// forceDisconnect 要在 usbQueue 之外拿 handle 做 reset
-    /// （排队等在途 bulk 就不叫立即），handle 读写加锁。
+    /// （排队等在途 bulk 就不叫立即），handle/context/端点
+    /// 读写全走 handleLock。只锁指针读写不够：reset 线程
+    /// 拿出 handle 后、bulk 线程用 handle 期间，cleanup
+    /// 可能 libusb_close 掉它，之后就是 use-after-close
+    /// （fd/设备号复用还会误伤别的设备）。故 handle 借用
+    /// 走引用计数：acquireHandle 借出、releaseHandle 归还，
+    /// cleanup 只把 handle 退役，借用清零才真 close/exit。
     private let handleLock = NSLock()
+    private var handleUsers = 0
+    private var retired: [(handle: OpaquePointer?, context: OpaquePointer?)] = []
     private var inEndpoint: UInt8 = 0x81
     private var outEndpoint: UInt8 = 0x01
+
+    /// 借用当前 handle（引用计数 +1），用完必须 releaseHandle。
+    private func acquireHandle() -> OpaquePointer? {
+        handleLock.withLock {
+            guard let handle else { return nil }
+            handleUsers += 1
+            return handle
+        }
+    }
+
+    private func releaseHandle() {
+        let toClose: [(handle: OpaquePointer?, context: OpaquePointer?)] =
+            handleLock.withLock {
+                handleUsers -= 1
+                guard handleUsers == 0, !retired.isEmpty else { return [] }
+                let drained = retired
+                retired = []
+                return drained
+            }
+        Self.closeRetired(toClose)
+    }
+
+    private static func closeRetired(
+        _ pairs: [(handle: OpaquePointer?, context: OpaquePointer?)]) {
+        for pair in pairs {
+            if let handle = pair.handle {
+                libusb_release_interface(handle, 0)
+                libusb_close(handle)
+            }
+            if let context = pair.context {
+                libusb_exit(context)
+            }
+        }
+    }
+
+    private var endpoints: (inEndpoint: UInt8, outEndpoint: UInt8) {
+        handleLock.withLock { (inEndpoint, outEndpoint) }
+    }
     /// 单次 bulk 上限 1 秒：取消标志最迟 1 秒被看见（旧版 5 秒，
     /// 点取消像没反应、要连点）。写超时带部分字节时续写，不误判失败。
     private let timeout: UInt32 = 1000
@@ -88,7 +134,10 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     /// NOT_FOUND 表示设备已重新枚举，同样算通知成功。
     /// 失败再开独立 context 重试，共 3 次。
     private func resetDevice() -> Bool {
-        if let current = handleLock.withLock({ handle }) {
+        if let current = acquireHandle() {
+            // 借用期间 cleanup 只退役不 close，reset 不会
+            // 用到已关闭的 handle。
+            defer { releaseHandle() }
             let unconfigure = libusb_set_configuration(current, 0)
             let reset = libusb_reset_device(current)
             if unconfigure == 0 || reset == 0
@@ -123,17 +172,18 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                guard let handle = self.handle else {
+                guard let handle = self.acquireHandle() else {
                     continuation.resume(throwing: USBError.notConnected)
                     return
                 }
+                defer { self.releaseHandle() }
 
                 var buffer = [UInt8](repeating: 0, count: maxLength)
                 var transferred: Int32 = 0
 
                 let result = libusb_bulk_transfer(
                     handle,
-                    self.inEndpoint,
+                    self.endpoints.inEndpoint,
                     &buffer,
                     Int32(maxLength),
                     &transferred,
@@ -168,10 +218,12 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                guard let handle = self.handle else {
+                guard let handle = self.acquireHandle() else {
                     continuation.resume(throwing: USBError.notConnected)
                     return
                 }
+                defer { self.releaseHandle() }
+                let outEndpoint = self.endpoints.outEndpoint
 
                 var bytes = [UInt8](data)
                 var offset = 0
@@ -190,7 +242,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                     let result = bytes.withUnsafeMutableBufferPointer { buffer in
                         libusb_bulk_transfer(
                             handle,
-                            self.outEndpoint,
+                            outEndpoint,
                             buffer.baseAddress! + offset,
                             Int32(chunkSize),
                             &transferred,
@@ -248,7 +300,8 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         // 异步入队即可：串行队列保证它排在下一次重试读写之前，
         // sync 等待反而可能被在途传输堵住（甚至同队列死锁）。
         self.usbQueue.async { [self] in
-            guard let handle else { return }
+            guard let handle = self.acquireHandle() else { return }
+            defer { self.releaseHandle() }
             libusb_clear_halt(handle, endpoint)
         }
     }
@@ -257,15 +310,16 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     public func withRetry(policy: RetryPolicy = .default) -> RetryableTransport {
         RetryableTransport(inner: self, policy: policy) { [weak self] in
             guard let self else { return }
-            self.clearHalt(endpoint: self.inEndpoint)
-            self.clearHalt(endpoint: self.outEndpoint)
+            let endpoints = self.endpoints
+            self.clearHalt(endpoint: endpoints.inEndpoint)
+            self.clearHalt(endpoint: endpoints.outEndpoint)
         }
     }
 
     // MARK: - Private
 
     private func initializeAndOpen() throws {
-        if handle != nil { return }
+        if handleLock.withLock({ handle != nil }) { return }
         cleanup()
         do {
             try openDevice()
@@ -283,7 +337,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         guard initResult == 0 else {
             throw USBError.initializationFailed(initResult)
         }
-        self.context = ctx
+        handleLock.withLock { self.context = ctx }
 
         let dev = libusb_open_device_with_vid_pid(ctx, Self.vendorID, Self.productID)
         guard let dev else {
@@ -319,31 +373,41 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         guard interface.num_altsetting > 0 else { return }
         let altsetting = interface.altsetting[0]
 
+        var discoveredIn: UInt8?
+        var discoveredOut: UInt8?
         for i in 0..<Int(altsetting.bNumEndpoints) {
             let endpoint = altsetting.endpoint[i]
             let address = endpoint.bEndpointAddress
 
             if address & 0x80 != 0 {
-                self.inEndpoint = address  // IN endpoint
+                discoveredIn = address  // IN endpoint
             } else {
-                self.outEndpoint = address // OUT endpoint
+                discoveredOut = address // OUT endpoint
             }
+        }
+        handleLock.withLock {
+            if let discoveredIn { self.inEndpoint = discoveredIn }
+            if let discoveredOut { self.outEndpoint = discoveredOut }
         }
     }
 
     private func cleanup() {
-        let (oldHandle, oldContext) = handleLock.withLock {
-            () -> (OpaquePointer?, OpaquePointer?) in
-            defer { handle = nil; context = nil }
-            return (handle, context)
-        }
-        if let oldHandle {
-            libusb_release_interface(oldHandle, 0)
-            libusb_close(oldHandle)
-        }
-        if let oldContext {
-            libusb_exit(oldContext)
-        }
+        // 退役而非立即 close：还有线程借着 handle 做 bulk/
+        // reset 时，等最后一个 releaseHandle 再真关，
+        // 杜绝 use-after-close。无借用时立即关。
+        let toClose: [(handle: OpaquePointer?, context: OpaquePointer?)] =
+            handleLock.withLock {
+                if handle != nil || context != nil {
+                    retired.append((handle, context))
+                    handle = nil
+                    context = nil
+                }
+                guard handleUsers == 0, !retired.isEmpty else { return [] }
+                let drained = retired
+                retired = []
+                return drained
+            }
+        Self.closeRetired(toClose)
     }
 
     deinit {

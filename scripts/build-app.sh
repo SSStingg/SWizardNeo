@@ -105,6 +105,8 @@ cat > "${CONTENTS_DIR}/Info.plist" <<PLIST
     <array>
         <string>MacOSX</string>
     </array>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>SWizardNeo connects to your Nintendo Switch on the local network for FTP file transfer.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>LSApplicationCategoryType</key>
@@ -121,8 +123,11 @@ echo ""
 
 if [[ "$INSTALL_TO_APPLICATIONS" == true ]]; then
     echo "正在安装到 /Applications…"
+    STAGING_APP="/Applications/.SWizardNeo.app.staging-$$"
+    rm -rf "$STAGING_APP"
+    ditto "$APP_DIR" "$STAGING_APP"
     rm -rf "$TARGET_APP"
-    ditto "$APP_DIR" "$TARGET_APP"
+    mv "$STAGING_APP" "$TARGET_APP"
     xattr -dr com.apple.quarantine "$TARGET_APP" || true
     # 强制刷新访达图标缓存（同 Bundle ID 换图标时访达会显示旧图标）
     touch "$TARGET_APP"

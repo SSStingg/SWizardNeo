@@ -179,10 +179,24 @@ public func tr(_ zh: String) -> String {
 
 /// 带占位符的文案：原文里 {0} {1} 依次替换为参数。
 public func trf(_ zh: String, _ args: Any...) -> String {
-    var result = tr(zh)
-    for (index, arg) in args.enumerated() {
-        result = result.replacingOccurrences(of: "{\(index)}", with: String(describing: arg))
+    // 单次扫描替换：参数本身含 {1} 等字样不会被二次替换污染。
+    let template = tr(zh)
+    var result = ""
+    var rest = Substring(template)
+    while let open = rest.firstIndex(of: "{") {
+        result += rest[..<open]
+        let afterOpen = rest.index(after: open)
+        guard let close = rest[afterOpen...].firstIndex(of: "}"),
+              let index = Int(rest[afterOpen..<close]),
+              args.indices.contains(index) else {
+            result += "{"
+            rest = rest[afterOpen...]
+            continue
+        }
+        result += String(describing: args[index])
+        rest = rest[rest.index(after: close)...]
     }
+    result += rest
     return result
 }
 

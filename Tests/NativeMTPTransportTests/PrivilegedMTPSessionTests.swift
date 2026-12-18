@@ -186,4 +186,69 @@ final class PrivilegedMTPSessionTests: XCTestCase {
         XCTAssertTrue(script.contains("LIBMTP_"), "Should use libmtp (proven reference implementation)")
         XCTAssertFalse(script.contains("IOUSBHost"), "Should NOT use IOUSBHost (broken pipe issue)")
     }
+    // MARK: - 取消 / 转义 / 选设备 / 指定存储回归
+
+    func testScriptEscapesFileNameAgainstCInjection() {
+        let evil = "\"; system(\"touch /tmp/pwned\");//.nsp"
+        let script = PrivilegedMTPSession.buildScript(
+            vendorID: 0x057E, productID: 0x201D,
+            files: [.init(path: "/tmp/\\evil\npath.nsp", name: evil, size: 1)])
+        // 原始注入串不得原样出现在 C 源码里，引号必须被转义。
+        XCTAssertFalse(script.contains("\"; system("))
+        XCTAssertTrue(script.contains("\\\"; system(\\\"touch /tmp/pwned\\\");//.nsp"))
+        XCTAssertFalse(script.contains("/tmp/\\evil\npath"))
+    }
+
+    func testCStringLiteralEscapesControlAndNonASCII() {
+        XCTAssertEqual(PrivilegedMTPSession.cStringLiteral("a\"b\\c"),
+                       "\"a\\\"b\\\\c\"")
+        // 换行与中文走八进制，字节原样保留不破字符串。
+        let literal = PrivilegedMTPSession.cStringLiteral("x\ny")
+        XCTAssertEqual(literal, "\"x\\012y\"")
+        XCTAssertFalse(PrivilegedMTPSession.cStringLiteral("游戏.nsp")
+            .contains("游戏"))
+    }
+
+    func testStagedFileNameIsUUID() {
+        let a = PrivilegedMTPSession.stagedFileName()
+        let b = PrivilegedMTPSession.stagedFileName()
+        XCTAssertNotNil(UUID(uuidString: a))
+        XCTAssertNotEqual(a, b)
+    }
+
+    func testScriptSelectsDeviceByVendorAndProductID() {
+        let script = PrivilegedMTPSession.buildScript(
+            vendorID: 0x1234, productID: 0xABCD, files: [])
+        XCTAssertTrue(script.contains("0x1234"))
+        XCTAssertTrue(script.contains("0xABCD"))
+        XCTAssertTrue(script.contains("device_entry.vendor_id == g_vendor_id"))
+        XCTAssertTrue(script.contains("device_entry.product_id == g_product_id"))
+        XCTAssertFalse(script.contains("&rawdevs[0]"),
+                       "不得无条件开第一个 MTP 设备")
+    }
+
+    func testScriptSpecifiedStorageMissingErrorsWithoutFallback() {
+        let script = PrivilegedMTPSession.buildScript(
+            vendorID: 0x057E, productID: 0x201D, files: [],
+            targetStorageID: 65541)
+        XCTAssertTrue(script.contains("指定存储 %u 不存在"))
+        // 指定存储找不到的报错必须出现在自动判定 5: 之前，
+        // 且报错后 return，不回退自动存储。
+        let errorPos = script.range(of: "指定存储 %u 不存在")!.lowerBound
+        let autoPos = script.range(of: "strncmp(desc, \"5:\"")!.lowerBound
+        XCTAssertTrue(errorPos < autoPos)
+    }
+
+    func testScriptProgressCallbackAbortsOnCancel() {
+        let script = PrivilegedMTPSession.buildScript(
+            vendorID: 0x057E, productID: 0x201D,
+            files: [.init(path: "/tmp/g.nsp", name: "g.nsp", size: 1)],
+            cancelFilePath: "/tmp/swizardneo_cancel_test")
+        XCTAssertTrue(script.contains("/tmp/swizardneo_cancel_test"))
+        XCTAssertTrue(script.contains("if (cancel_requested()) return 1;"),
+                      "进度回调查到取消标志必须中止传输")
+        XCTAssertTrue(script.contains("cancel_watchdog"),
+                      "无进度回调的阻塞点靠看门狗强退 helper")
+        XCTAssertTrue(script.contains("_exit(70)"))
+    }
 }

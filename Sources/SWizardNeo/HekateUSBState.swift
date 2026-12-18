@@ -318,6 +318,7 @@ final class HekateUSBState {
     struct UpgradePreview: Equatable, Sendable {
         var packURL: URL
         var volumeURL: URL
+        var volumeUUID: String? = nil
         var plan: SDCardUpgradePlan
         var installFileCount: Int
         var installBytes: UInt64
@@ -598,6 +599,7 @@ final class HekateUSBState {
                     volume = found
                 }
             } else {
+                clearPendingPrompts()
                 volume = found
                 currentURL = found.url
                 backStack = []
@@ -610,6 +612,7 @@ final class HekateUSBState {
             }
         } else if volume != nil {
             logHandler(tr("[Hekate USB] SD 卡卷已消失（已弹出或断开）。"), .warning)
+            clearPendingPrompts()
             volume = nil
             currentURL = nil
             items = []
@@ -707,6 +710,7 @@ final class HekateUSBState {
             return
         }
         logHandler(trf("[Hekate USB] 已安全弹出「{0}」，可在 hekate 里退出 USB 模式。", ejectingVolume.name), .info)
+        clearPendingPrompts()
         self.volume = nil
         isAdoptedVolume = false
         currentURL = nil
@@ -746,7 +750,8 @@ final class HekateUSBState {
             if sweepPartials {
                 let names = (try? FileManager.default
                     .contentsOfDirectory(atPath: directory.path)) ?? []
-                for name in names where name.hasPrefix(".swz-partial-") {
+                for name in names where name.hasPrefix(".swz-partial-")
+                    && UUID(uuidString: String(name.dropFirst(".swz-partial-".count))) != nil {
                     let partial = directory.appendingPathComponent(name)
                     do {
                         try FileManager.default.removeItem(at: partial)
@@ -1306,6 +1311,8 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 一键升级中止：检查无结果。"), .error)
             return
         }
+        var preview = preview
+        preview.volumeUUID = volume?.volumeUUID
         pendingUpgradeJobs = result.jobs
         pendingUpgradeDirectories = result.directories
         pendingUpgradeDeleteURLs = result.deleteURLs
@@ -1319,6 +1326,15 @@ final class HekateUSBState {
         pendingUpgradeJobs = []
         pendingUpgradeDirectories = []
         pendingUpgradeDeleteURLs = []
+    }
+
+    /// 卷身份变化（换卡/消失/弹出）时作废全部待确认操作，
+    /// 防同挂载路径的新卡被旧预览/旧弹窗误删。
+    private func clearPendingPrompts() {
+        cancelUpgradePreview()
+        deletePrompt = nil
+        namePrompt = nil
+        ejectConfirmPrompt = false
     }
 
     func requestUpgradeConfirm() {
@@ -1533,7 +1549,8 @@ final class HekateUSBState {
         pendingUpgradeJobs = []
         pendingUpgradeDirectories = []
         pendingUpgradeDeleteURLs = []
-        guard let volume, volume.url == preview.volumeURL else {
+        guard let volume, volume.url == preview.volumeURL,
+              preview.volumeUUID == nil || volume.volumeUUID == preview.volumeUUID else {
             errorMessage = tr("SD 卡卷已变化，已取消一键升级，未删任何文件。")
             logHandler(tr("[Hekate USB] 一键升级中止：SD 卡卷已变化。"), .error)
             return
@@ -2358,6 +2375,7 @@ final class HekateUSBState {
     private func askConflict(fileName: String, existingSize: UInt64,
                              newSize: UInt64,
                              existingIsDirectory: Bool) async -> (ConflictDecision, Bool) {
+        guard conflictContinuation == nil else { return (.skip, false) }
         conflictPrompt = ConflictPrompt(fileName: fileName,
                                         existingSize: existingSize,
                                         newSize: newSize,
@@ -2370,6 +2388,7 @@ final class HekateUSBState {
     private func askReplaceDirectory(
         fileName: String,
         stats: (files: Int, folders: Int, bytes: UInt64)) async -> Bool {
+        guard replaceDirectoryContinuation == nil else { return false }
         replaceDirectoryPrompt = ReplaceDirectoryPrompt(
             fileName: fileName, fileCount: stats.files,
             folderCount: stats.folders, totalBytes: stats.bytes)

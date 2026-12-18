@@ -73,6 +73,24 @@ final class MTPFileManagerState {
         private var lastSampleSent: UInt64 = 0
         private var lastSampleAt: Date = Date()
 
+        init(title: String, sent: UInt64 = 0, total: UInt64 = 0,
+             bytesPerSecond: Double = 0, startedAt: Date = Date(),
+             instantBytesPerSecond: Double = 0,
+             sampleAt: Date = Date()) {
+            self.title = title
+            self.sent = sent
+            self.total = total
+            self.bytesPerSecond = bytesPerSecond
+            self.startedAt = startedAt
+            self.instantBytesPerSecond = instantBytesPerSecond
+            // 每文件新建 TransferState 时 sent 已是整批已完成字节：
+            // 采样基线必须从 sent 起算，否则首个采样把整批已完成量
+            // 除以零点几秒，瞬时速度尖峰爆表。采样时刻用现在，
+            // 不用整批 startedAt（那会把首个采样稀释到近乎为零）。
+            self.lastSampleSent = sent
+            self.lastSampleAt = sampleAt
+        }
+
         mutating func noteSent(_ newSent: UInt64, at now: Date = Date()) {
             sent = newSent
             let dt = now.timeIntervalSince(lastSampleAt)
@@ -199,6 +217,9 @@ final class MTPFileManagerState {
     private var listingToken = UUID()
     /// 操作代次：旧操作收尾不许清新操作的 busy/传输状态。
     private var operationGeneration = 0
+    /// 连接代次：quit/设备消失/暂停后，在途 connect 的迟到结果
+    /// 作废，绝不把已断开的状态「复活」成已连接。
+    private var connectGeneration = 0
     /// 设备详情异步抓取任务与代次：断开/重连后迟到结果作废。
     private var deviceDetailTasks: [Task<Void, Never>] = []
     private var deviceDetailGeneration = 0
@@ -386,6 +407,8 @@ final class MTPFileManagerState {
 
     private func connect(isRetry: Bool) async {
         if phase == .connecting || phase == .connected { return }
+        connectGeneration += 1
+        let generation = connectGeneration
         // 入口先清上一台设备详情并作废在途抓取，绝不串台显示
         clearDeviceDetailData()
         // 先无提权查设备在不在：不在就直接未连接，绝不弹管理员密码
@@ -408,9 +431,16 @@ final class MTPFileManagerState {
                 }
                 try await daemon.openDevice()
             }
-            storages = try await daemon.listStorages()
+            // 每个 await 边界校验连接代次：期间 quit/设备消失/暂停
+            // 已把状态置为断开，迟到结果不许复活成已连接。
+            guard generation == connectGeneration else { return }
+            let freshStorages = try await daemon.listStorages()
+            guard generation == connectGeneration else { return }
+            storages = freshStorages
             // 设备信息拿不到不挡连接（旧守护进程/DBI 未报告时信息栏不显示）
-            deviceInfo = try? await daemon.deviceInfo()
+            let freshDeviceInfo = try? await daemon.deviceInfo()
+            guard generation == connectGeneration else { return }
+            deviceInfo = freshDeviceInfo
             phase = .connected
             log(trf("已连接，共 {0} 个存储。", storages.count))
             if let selectedStorageID,
@@ -420,6 +450,8 @@ final class MTPFileManagerState {
                         ?? storages.first {
                 await selectStorage(preferred, recordHistory: false)
             }
+            guard generation == connectGeneration, phase == .connected
+            else { return }
             // 大气层/hekate 版本、已装游戏、存档数量异步获取，不挡浏览；
             // 任务保存下来，断开时取消 + 代次校验双保险。
             let detailGeneration = deviceDetailGeneration
@@ -428,6 +460,9 @@ final class MTPFileManagerState {
                 Task { await fetchDeviceExtras(generation: detailGeneration) },
             ]
         } catch {
+            // 已被 quit/设备消失/暂停作废的连接：失败收尾也不许
+            // 把状态改成 failed 或触发自动重试重连。
+            guard generation == connectGeneration else { return }
             clearDeviceDetailData()
             let daemonError = error as? MTPDaemonError
             let message = daemonError?.message ?? error.localizedDescription
@@ -652,16 +687,28 @@ final class MTPFileManagerState {
             finishTransferOperation()
         }
         guard daemon.isRunning else {
+            // 守护进程还没起来（connect 在途启动中）同样作废连接，
+            // 迟到启动完成不许把状态复活成已连接。
+            connectGeneration += 1
             clearDeviceDetailData()
-            if phase == .connected { phase = .disconnected }
+            if phase == .connected || phase == .connecting {
+                phase = .disconnected
+            }
             return
         }
         switch phase {
         case .connected, .failed:
             break
-        case .disconnected, .connecting, .suspended:
+        case .connecting:
+            // 连接还在途就切走：作废它的迟到结果，状态回未连接；
+            // 回 MTP 模式时 resumeIfSuspended 会重新连接。
+            connectGeneration += 1
+            phase = .disconnected
+            return
+        case .disconnected, .suspended:
             return
         }
+        connectGeneration += 1
         clearDeviceDetailData()
         do {
             try await daemon.suspend()
@@ -695,6 +742,7 @@ final class MTPFileManagerState {
     /// 保留选中分区与路径，重连后恢复到原位置。
     func handleDeviceGone(message: String) {
         guard phase == .connected || phase == .connecting else { return }
+        connectGeneration += 1
         phase = .disconnected
         clearDeviceDetailData()
         storages = []
@@ -719,11 +767,21 @@ final class MTPFileManagerState {
         // quit 后绝不自动重连（旧操作收尾的 DEVICE_GONE 也不行），
         // 直到用户显式点连接。
         autoReconnectSuppressed = true
+        connectGeneration += 1
         batchCancelRequested = true
         deleteCancelRequested = true
         resolveConflict(.stop)
         resolveConfirm(false)
         cancelTransferPrompt = false
+        // 删除扫描/确认/失败弹窗占着 busy：quit 时关掉并释放占位，
+        // 否则扫描迟到返回后 busy 永远不清。删除进行中则等它收尾。
+        if let deletePhase = deletePrompt?.phase, deletePhase != .deleting {
+            deletePrompt = nil
+            releaseDeletePlaceholder()
+        }
+        if namePrompt?.isWorking != true {
+            namePrompt = nil
+        }
         clearDeviceDetailData()
         // 不提前清 busy：旧操作还在收尾，它的 defer 凭代次清状态；
         // 这里只等它一小会儿，超时凭代次强制接管。
@@ -752,7 +810,9 @@ final class MTPFileManagerState {
 
     private func refreshStorages() async {
         guard isConnected else { return }
-        if let fresh = try? await daemon.listStorages() {
+        let generation = connectGeneration
+        if let fresh = try? await daemon.listStorages(),
+           generation == connectGeneration, isConnected {
             storages = fresh
         }
     }
@@ -841,6 +901,7 @@ final class MTPFileManagerState {
     /// item_id 跨会话不稳定：按路径逐层重新解析，解析不到就截断到存在的那层。
     private func restoreCurrentLocation() async {
         guard let storageID = selectedStorageID else { return }
+        let generation = connectGeneration
         var resolved: [Breadcrumb] = []
         var cumulative: [String] = []
         for crumb in path {
@@ -848,8 +909,10 @@ final class MTPFileManagerState {
             do {
                 let result = try await daemon.resolve(
                     storageID: storageID, path: cumulative.joined(separator: "/"))
+                guard generation == connectGeneration else { return }
                 resolved.append(Breadcrumb(name: crumb.name, itemID: result.itemID))
             } catch {
+                guard generation == connectGeneration else { return }
                 log(trf("原路径 {0} 已不存在，停在上一层。", cumulative.joined(separator: "/")),
                     level: .warning)
                 break
@@ -861,6 +924,7 @@ final class MTPFileManagerState {
 
     func listCurrent() async {
         guard let storage = currentStorage, isConnected else { return }
+        let generation = connectGeneration
         let token = UUID()
         listingToken = token
         isListing = true
@@ -874,21 +938,22 @@ final class MTPFileManagerState {
                 storageID: storage.id, parentID: parentID
             ) { [weak self] item in
                 Task { @MainActor in
-                    guard let self, self.listingToken == token else { return }
+                    guard let self, self.listingToken == token,
+                          self.connectGeneration == generation else { return }
                     self.items.append(item)
                     self.listingCount = self.items.count
                 }
             }
             // 等流式追加的任务落完，再以守护进程计数为准校准
             try? await Task.sleep(for: .milliseconds(30))
-            if listingToken == token {
+            if listingToken == token, connectGeneration == generation {
                 listingCount = result.count
                 if result.skipped > 0 {
                     log(trf("列目录跳过了 {0} 条无法读取的条目。", result.skipped), level: .warning)
                 }
             }
         } catch {
-            if listingToken == token {
+            if listingToken == token, connectGeneration == generation {
                 let message = (error as? MTPDaemonError)?.message ?? error.localizedDescription
                 errorMessage = message
                 log(trf("列目录失败：{0}", message), level: .error)
@@ -898,7 +963,9 @@ final class MTPFileManagerState {
                 }
             }
         }
-        if listingToken == token { isListing = false }
+        if listingToken == token, connectGeneration == generation {
+            isListing = false
+        }
     }
 
     func toggleSelection(_ item: MTPDaemonItem, extend: Bool) {
@@ -1048,6 +1115,27 @@ final class MTPFileManagerState {
         batchCompletedBytes = 0
     }
 
+    /// 本批操作是否仍是当前操作且未被取消。每个 job 与每个
+    /// await 边界后都要查：取消发生在建目录/列目录/冲突弹窗/
+    /// 暂存拷贝期间时，排队中的后续上传绝不执行。
+    private func isOperationCurrent(_ generation: Int) -> Bool {
+        generation == operationGeneration && !batchCancelRequested
+    }
+
+    private func checkOperationCurrent(_ generation: Int) throws {
+        guard isOperationCurrent(generation) else {
+            throw MTPDaemonError(code: "CANCELLED", message: tr("操作已取消。"))
+        }
+    }
+
+    /// 删除操作是否仍拥有弹窗占位且未被取消。旧扫描迟到返回时
+    /// 代次已变（取消后又开了新删除），不许覆盖新弹窗。
+    private func isDeleteCurrent(_ generation: Int) -> Bool {
+        generation == operationGeneration
+            && deleteOperationGeneration == generation
+            && !deleteCancelRequested
+    }
+
     // MARK: - 上传
 
     private struct UploadJob {
@@ -1163,7 +1251,7 @@ final class MTPFileManagerState {
                     title: tr("安装到机身内存？"),
                     message: trf("将把 {0} 个游戏包安装到机身内存。虚拟系统下装机身内存更慢、更不稳，一般建议装到 SD 卡。", jobs.count),
                     confirmTitle: tr("安装到机身内存"), isDestructive: false)
-                guard confirmed else { return }
+                guard confirmed, isOperationCurrent(generation) else { return }
             }
         }
         if storage.kind == .saves {
@@ -1171,7 +1259,7 @@ final class MTPFileManagerState {
                 title: tr("恢复存档？"),
                 message: tr("上传到存档区即恢复存档，同名文件会被覆盖且无回收站。建议先把现有存档下载备份。确定继续？"),
                 confirmTitle: tr("继续恢复"), isDestructive: true)
-            guard confirmed else { return }
+            guard confirmed, isOperationCurrent(generation) else { return }
         }
 
         errorMessage = nil
@@ -1183,7 +1271,7 @@ final class MTPFileManagerState {
         let targetParentID = folder?.id ?? currentParentID
         // 每个父目录的现有条目缓存（小写名 -> 条目），冲突判断用
         var listings: [UInt32: [String: MTPDaemonItem]] = [:]
-        func loadListing(parentID: UInt32) async -> [String: MTPDaemonItem] {
+        func loadListing(parentID: UInt32) async throws -> [String: MTPDaemonItem] {
             if let cached = listings[parentID] { return cached }
             let collected: [MTPDaemonItem]
             if folder == nil, parentID == currentParentID {
@@ -1193,6 +1281,8 @@ final class MTPFileManagerState {
                 _ = try? await daemon.list(storageID: storage.id, parentID: parentID) { item in
                     collector.append(item)
                 }
+                // 列目录 await 期间被取消：不许再往下走到上传
+                try checkOperationCurrent(generation)
                 collected = collector.items
             }
             let map = Dictionary(collected.map { ($0.name.lowercased(), $0) },
@@ -1206,6 +1296,8 @@ final class MTPFileManagerState {
             var parentID = targetParentID
             var walked: [String] = []
             for component in relativeDirectories {
+                // 每层建目录前查取消：取消后排队目录不建、文件不传
+                try checkOperationCurrent(generation)
                 walked.append(component)
                 let key = walked.joined(separator: "/")
                 if let known = directoryIDs[key] {
@@ -1214,10 +1306,11 @@ final class MTPFileManagerState {
                 }
                 let result = try await daemon.mkdir(
                     storageID: storage.id, parentID: parentID, name: component)
+                try checkOperationCurrent(generation)
                 directoryIDs[key] = result.itemID
                 parentID = result.itemID
                 if result.existed {
-                    _ = await loadListing(parentID: parentID)
+                    _ = try await loadListing(parentID: parentID)
                 } else {
                     listings[parentID] = [:]
                 }
@@ -1231,7 +1324,10 @@ final class MTPFileManagerState {
         var batchCancelled = false
         var reconnectAfterCancel = false
         for job in jobs {
-            if batchCancelRequested { batchCancelled = true; break }
+            if !isOperationCurrent(generation) {
+                batchCancelled = true
+                break
+            }
             var uploadStarted = false
             do {
                 if job.isDirectory {
@@ -1241,7 +1337,9 @@ final class MTPFileManagerState {
                 }
                 let parentID = try await ensureDirectory(
                     relativeDirectories: job.relativeDirectories)
-                var listing = await loadListing(parentID: parentID)
+                try checkOperationCurrent(generation)
+                var listing = try await loadListing(parentID: parentID)
+                try checkOperationCurrent(generation)
                 var remoteName = job.name
                 var overwrite = MTPOverwriteMode.fail
                 if let existing = listing[job.name.lowercased()] {
@@ -1253,6 +1351,12 @@ final class MTPFileManagerState {
                     let decision = await askConflict(
                         fileName: job.name, existingSize: existing.size,
                         newSize: job.size)
+                    // 冲突弹窗期间被取消（设备消失/quit 等未走
+                    // resolveConflict(.stop) 的路径）：用户即使点了
+                    // 覆盖也不许再上传。
+                    if decision != .stop {
+                        try checkOperationCurrent(generation)
+                    }
                     switch decision {
                     case .stop:
                         batchCancelRequested = true
@@ -1288,9 +1392,7 @@ final class MTPFileManagerState {
                 defer { try? FileManager.default.removeItem(at: stagedURL) }
                 // 暂存拷贝期间用户可能已取消：拷贝完先查取消再上传，
                 // 绝不把已取消的文件又传上去。
-                if batchCancelRequested {
-                    throw MTPDaemonError(code: "CANCELLED", message: tr("上传已取消。"))
-                }
+                try checkOperationCurrent(generation)
                 transfer = TransferState(title: trf("上传 {0}", remoteName),
                                          sent: batchCompletedBytes,
                                          total: batchTotalBytes,
@@ -1300,7 +1402,10 @@ final class MTPFileManagerState {
                     storageID: storage.id, parentID: parentID, name: remoteName,
                     stagingName: stagingName, size: job.size, overwrite: overwrite
                 ) { [weak self] sent, total in
-                    Task { @MainActor in self?.updateTransfer(sent: sent, total: total) }
+                    Task { @MainActor in
+                        self?.updateTransfer(sent: sent, total: total,
+                                             generation: generation)
+                    }
                 }
                 batchCompletedBytes += job.size
                 if result.skipped {
@@ -1378,8 +1483,11 @@ final class MTPFileManagerState {
         await refreshStorages()
     }
 
-    private func updateTransfer(sent: UInt64, total: UInt64) {
-        guard var current = transfer else { return }
+    private func updateTransfer(sent: UInt64, total: UInt64, generation: Int) {
+        // 进度回调带操作代次：旧批迟到的进度不许写进新批的
+        // 传输状态；已取消的批也不再更新。
+        guard generation == operationGeneration, !batchCancelRequested,
+              var current = transfer else { return }
         // 回调是单文件口径，显示换算成整批：已完成 + 当前文件已传，
         // 速度用整批起始时间算，换文件不重置。
         let batchSent = batchCompletedBytes + sent
@@ -1419,9 +1527,13 @@ final class MTPFileManagerState {
         var batchCancelled = false
         var reconnectAfterCancel = false
         for item in downloadItems {
-            if batchCancelRequested { batchCancelled = true; break }
+            if !isOperationCurrent(generation) {
+                batchCancelled = true
+                break
+            }
             do {
-                succeeded += try await downloadItem(item, into: destination)
+                succeeded += try await downloadItem(
+                    item, into: destination, generation: generation)
             } catch {
                 let daemonError = error as? MTPDaemonError
                 if daemonError?.isCancelled == true || batchCancelRequested {
@@ -1466,11 +1578,37 @@ final class MTPFileManagerState {
         }
     }
 
-    private func downloadItem(_ item: MTPDaemonItem, into directory: URL) async throws -> Int {
+    /// 设备端文件名落盘校验：设备返回的名字不可信，`../`、路径
+    /// 分隔符、`.`/`..` 等一律拒绝，绝不让下载写出目标目录。
+    /// 先过与上传同一套文件名校验，再验落点父目录确为目标目录
+    /// （双保险，防 appendingPathComponent 的路径穿越语义）。
+    static func validatedDownloadURL(directory: URL,
+                                     deviceName: String) throws -> URL {
+        if let invalid = MTPFileNameValidator.validate(deviceName) {
+            throw MTPDaemonError(
+                code: "INVALID_NAME",
+                message: trf("设备端文件名不合法，已拒绝下载：{0}（{1}）",
+                             deviceName, invalid))
+        }
+        let url = directory.appendingPathComponent(deviceName)
+        guard url.standardizedFileURL.deletingLastPathComponent().path
+                == directory.standardizedFileURL.path else {
+            throw MTPDaemonError(
+                code: "INVALID_NAME",
+                message: trf("设备端文件名不合法，已拒绝下载：{0}", deviceName))
+        }
+        return url
+    }
+
+    private func downloadItem(_ item: MTPDaemonItem, into directory: URL,
+                              generation: Int) async throws -> Int {
+        try checkOperationCurrent(generation)
+        // 文件与文件夹都先验名再落盘/建目录，子条目递归时逐个验
+        let localURL = try Self.validatedDownloadURL(
+            directory: directory, deviceName: item.name)
         if item.isDirectory {
-            let localDirectory = directory.appendingPathComponent(item.name)
             try FileManager.default.createDirectory(
-                at: localDirectory, withIntermediateDirectories: true)
+                at: localURL, withIntermediateDirectories: true)
             let collector = DaemonItemCollector()
             _ = try await daemon.list(storageID: item.storageID, parentID: item.id) { child in
                 collector.append(child)
@@ -1478,8 +1616,9 @@ final class MTPFileManagerState {
             var count = 0
             let children = collector.items
             for child in children {
-                if batchCancelRequested { break }
-                count += try await downloadItem(child, into: localDirectory)
+                if !isOperationCurrent(generation) { break }
+                count += try await downloadItem(
+                    child, into: localURL, generation: generation)
             }
             return count
         }
@@ -1496,17 +1635,21 @@ final class MTPFileManagerState {
                                  sent: batchCompletedBytes,
                                  total: batchTotalBytes,
                                  startedAt: transferStartedAt ?? Date())
+        try checkOperationCurrent(generation)
         _ = try await daemon.download(itemID: item.id, stagingName: stagingName) {
             [weak self] sent, total in
-            Task { @MainActor in self?.updateTransfer(sent: sent, total: total) }
+            Task { @MainActor in
+                self?.updateTransfer(sent: sent, total: total,
+                                     generation: generation)
+            }
         }
-        if batchCancelRequested {
-            throw MTPDaemonError(code: "CANCELLED", message: tr("下载已取消。"))
-        }
+        try checkOperationCurrent(generation)
         let existingNames = Set((try? FileManager.default.contentsOfDirectory(
             atPath: directory.path)) ?? [])
         let finalName = Self.uniqueName(item.name, existing: existingNames)
-        let finalURL = directory.appendingPathComponent(finalName)
+        // 改名后的落点同样验一遍（长度等），不直接拼路径
+        let finalURL = try Self.validatedDownloadURL(
+            directory: directory, deviceName: finalName)
         do {
             try FileManager.default.moveItem(at: stagedURL, to: finalURL)
         } catch {
@@ -1535,31 +1678,40 @@ final class MTPFileManagerState {
         deletePrompt = prompt
         do {
             for item in deleteItems {
-                if deleteCancelRequested { return }
-                let scanned = try await scanForDelete(item)
+                guard isDeleteCurrent(generation) else { return }
+                let scanned = try await scanForDelete(item, generation: generation)
+                // 扫描 await 期间被取消、或取消后已开新删除：
+                // 旧扫描结果作废，绝不覆盖新弹窗/新占位。
+                guard isDeleteCurrent(generation) else { return }
                 prompt.fileCount += scanned.files
                 prompt.folderCount += scanned.folders
                 prompt.totalBytes += scanned.bytes
             }
-            guard deletePrompt != nil, !deleteCancelRequested else { return }
+            guard isDeleteCurrent(generation) else { return }
             prompt.phase = .confirm
             deletePrompt = prompt
         } catch {
-            guard deletePrompt != nil, !deleteCancelRequested else { return }
+            guard isDeleteCurrent(generation) else { return }
             prompt.phase = .failed(
                 (error as? MTPDaemonError)?.message ?? error.localizedDescription)
             deletePrompt = prompt
         }
     }
 
-    private func releaseDeletePlaceholder() {
-        guard let generation = deleteOperationGeneration else { return }
+    private func releaseDeletePlaceholder(generation: Int? = nil) {
+        guard let current = deleteOperationGeneration else { return }
+        // 带代次时只有占位拥有者能释放，旧操作迟到收尾不许
+        // 把新删除的占位/busy 清掉。
+        if let generation, generation != current { return }
         deleteOperationGeneration = nil
-        finishTransferOperation(generation: generation)
+        finishTransferOperation(generation: current)
     }
 
-    private func scanForDelete(_ item: MTPDaemonItem) async throws
+    private func scanForDelete(_ item: MTPDaemonItem, generation: Int) async throws
         -> (files: Int, folders: Int, bytes: UInt64) {
+        guard isDeleteCurrent(generation) else {
+            throw MTPDaemonError(code: "CANCELLED", message: tr("已取消。"))
+        }
         if !item.isDirectory {
             return (1, 0, item.size)
         }
@@ -1567,13 +1719,16 @@ final class MTPFileManagerState {
         _ = try await daemon.list(storageID: item.storageID, parentID: item.id) { child in
             collector.append(child)
         }
+        guard isDeleteCurrent(generation) else {
+            throw MTPDaemonError(code: "CANCELLED", message: tr("已取消。"))
+        }
         let children = collector.items
         var result = (files: 0, folders: 1, bytes: UInt64(0))
         for child in children {
-            if deleteCancelRequested {
+            guard isDeleteCurrent(generation) else {
                 throw MTPDaemonError(code: "CANCELLED", message: tr("已取消。"))
             }
-            let scanned = try await scanForDelete(child)
+            let scanned = try await scanForDelete(child, generation: generation)
             result.files += scanned.files
             result.folders += scanned.folders
             result.bytes += scanned.bytes
@@ -1582,7 +1737,8 @@ final class MTPFileManagerState {
     }
 
     func confirmDelete() async {
-        guard var prompt = deletePrompt, prompt.phase == .confirm else { return }
+        guard var prompt = deletePrompt, prompt.phase == .confirm,
+              let generation = deleteOperationGeneration else { return }
         prompt.phase = .deleting
         deletePrompt = prompt
         deleteCancelRequested = false
@@ -1595,26 +1751,35 @@ final class MTPFileManagerState {
                 deleted += try await daemon.delete(itemID: item.id, recursive: true) {
                     [weak self] count in
                     Task { @MainActor in
-                        self?.deletePrompt?.deletedCount = baseCount + count
+                        // 进度回调带删除代次：旧删除迟到的进度
+                        // 不许写进新删除弹窗。
+                        guard let self,
+                              self.deleteOperationGeneration == generation,
+                              self.deletePrompt?.phase == .deleting
+                        else { return }
+                        self.deletePrompt?.deletedCount = baseCount + count
                     }
                 }
+                guard deleteOperationGeneration == generation else { return }
                 log(trf("已删除 {0}。", item.name))
             }
+            guard deleteOperationGeneration == generation else { return }
             deletePrompt = nil
             if deleteCancelRequested {
                 log(trf("删除已取消，共删除 {0} 项。", deleted), level: .warning)
             } else {
                 log(trf("删除完成，共 {0} 项。", deleted))
             }
-            releaseDeletePlaceholder()
+            releaseDeletePlaceholder(generation: generation)
             await listCurrent()
             await refreshStorages()
         } catch {
+            guard deleteOperationGeneration == generation else { return }
             if deleteCancelRequested
                 || (error as? MTPDaemonError)?.isCancelled == true {
                 deletePrompt = nil
                 log(tr("删除已取消。"), level: .warning)
-                releaseDeletePlaceholder()
+                releaseDeletePlaceholder(generation: generation)
                 await listCurrent()
                 return
             }
@@ -1673,6 +1838,7 @@ final class MTPFileManagerState {
         }
         guard !isBusyOperation else { return }
         let generation = beginBusyOperation()
+        let connection = connectGeneration
         defer { finishTransferOperation(generation: generation) }
         prompt.isWorking = true
         prompt.error = nil
@@ -1687,9 +1853,11 @@ final class MTPFileManagerState {
                 try await daemon.rename(itemID: item.id, newName: name)
                 log(trf("已将 {0} 重命名为 {1}。", item.name, name))
             }
+            guard connection == connectGeneration else { return }
             namePrompt = nil
             await listCurrent()
         } catch {
+            guard connection == connectGeneration else { return }
             // 失败原因显示在弹窗内
             prompt.isWorking = false
             prompt.error = (error as? MTPDaemonError)?.message ?? error.localizedDescription

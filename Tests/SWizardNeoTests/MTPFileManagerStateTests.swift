@@ -404,6 +404,121 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertTrue(store.bool(forKey: "swizard.fileManager.showHiddenFiles"))
     }
 
+    func testTransferStateInstantSpeedStartsFromSentBaseline() {
+        // 每文件新建 TransferState 时 sent 已是整批已完成字节，
+        // 首个采样只能算增量，不能把已完成量除以采样间隔爆尖峰
+        let t0 = Date()
+        var transfer = MTPFileManagerState.TransferState(
+            title: "上传 b.bin", sent: 1_000_000, total: 2_000_000,
+            startedAt: t0.addingTimeInterval(-10), sampleAt: t0)
+        transfer.noteSent(1_100_000, at: t0.addingTimeInterval(1))
+        XCTAssertEqual(transfer.instantBytesPerSecond, 100_000, accuracy: 1)
+    }
+
+    func testValidatedDownloadURLRejectsTraversalNames() throws {
+        let directory = URL(fileURLWithPath: "/tmp/download-target")
+        for bad in ["../evil.txt", "..", ".", "a/b.txt", "/abs.txt",
+                    "a\\b.txt", ""] {
+            XCTAssertThrowsError(
+                try MTPFileManagerState.validatedDownloadURL(
+                    directory: directory, deviceName: bad),
+                "应拒绝设备端文件名：\(bad)")
+        }
+        let ok = try MTPFileManagerState.validatedDownloadURL(
+            directory: directory, deviceName: "金手指.txt")
+        XCTAssertEqual(ok.path, "/tmp/download-target/金手指.txt")
+    }
+
+    func testDownloadTraversalNameDoesNotWriteOutside() async throws {
+        let (state, _, _) = makeState()
+        await state.connect()
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let destination = parent.appendingPathComponent("dest")
+        try FileManager.default.createDirectory(
+            at: destination, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let evil = MTPDaemonItem(
+            id: 900, parentID: MTPDaemonCodec.rootParentID,
+            storageID: 65537, isDirectory: false, size: 4,
+            modificationDate: 0, fileType: 0, name: "../evil.txt")
+        let evilDir = MTPDaemonItem(
+            id: 901, parentID: MTPDaemonCodec.rootParentID,
+            storageID: 65537, isDirectory: true, size: 0,
+            modificationDate: 0, fileType: 0, name: "../../evil-dir")
+        await state.download(items: [evil, evilDir], to: destination)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: parent.appendingPathComponent("evil.txt").path))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: parent.appendingPathComponent("evil-dir").path))
+        XCTAssertTrue((try FileManager.default.contentsOfDirectory(
+            atPath: destination.path)).isEmpty)
+        XCTAssertFalse(state.isBusyOperation)
+    }
+
+    func testCancelDuringMkdirDoesNotUploadQueuedFile() async throws {
+        // 建目录 await 期间取消：目录建完返回后排队文件不许再传
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        daemon.mkdirHangsUntilCancel = true
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("mods")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(
+            at: folder.deletingLastPathComponent()) }
+        try "x".write(to: folder.appendingPathComponent("cheat.txt"),
+                      atomically: true, encoding: .utf8)
+        let uploadTask = Task { await state.upload(urls: [folder]) }
+        try await waitUntil { !daemon.mkdirs.isEmpty }
+        state.cancelCurrentOperation()
+        await uploadTask.value
+        XCTAssertTrue(daemon.uploads.isEmpty, "取消后排队上传不执行")
+        XCTAssertFalse(state.isBusyOperation)
+        XCTAssertNil(state.transfer)
+    }
+
+    func testStaleDeleteScanDoesNotOverwriteNewPrompt() async throws {
+        // 旧删除扫描被取消后又开新删除，旧扫描迟到返回不许
+        // 覆盖新弹窗
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let atmosphere = state.items.first { $0.name == "atmosphere" }!
+        let existing = state.items.first { $0.name == "existing.txt" }!
+        daemon.listHangsForParentID = atmosphere.id
+        let scanTask = Task { await state.requestDelete(items: [atmosphere]) }
+        try await waitUntil { state.deletePrompt?.phase == .scanning }
+        state.cancelDeletePrompt()
+        XCTAssertNil(state.deletePrompt)
+        XCTAssertFalse(state.isBusyOperation)
+
+        await state.requestDelete(items: [existing])
+        XCTAssertEqual(state.deletePrompt?.phase, .confirm)
+        XCTAssertEqual(state.deletePrompt?.fileCount, 1)
+
+        daemon.releaseListGate()
+        await scanTask.value
+        XCTAssertEqual(state.deletePrompt?.phase, .confirm)
+        XCTAssertEqual(state.deletePrompt?.items.map(\.id), [existing.id])
+        XCTAssertEqual(state.deletePrompt?.fileCount, 1)
+        state.cancelDeletePrompt()
+    }
+
+    func testQuitDuringConnectDoesNotResurrect() async throws {
+        // connect 在途时 quit，启动迟到完成不许复活成已连接
+        let (state, daemon, _) = makeState()
+        daemon.startHangs = true
+        let connectTask = Task { await state.connect() }
+        try await waitUntil { daemon.startCount == 1 }
+        await state.quitDaemon()
+        XCTAssertEqual(state.phase, .disconnected)
+        daemon.releaseStartGate()
+        await connectTask.value
+        XCTAssertEqual(state.phase, .disconnected)
+        XCTAssertTrue(state.storages.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private func makeTempFile(name: String, contents: String) throws -> URL {
@@ -447,6 +562,18 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     var uploadHangsUntilCancel = false
     var cancelErrorCode = "CANCELLED"
     var cancelMessage = "已取消"
+    /// mkdir 挂起，cancelCurrent 时以成功返回（模拟取消发生在
+    /// 建目录 await 期间、目录随后建完）。
+    var mkdirHangsUntilCancel = false
+    private var mkdirContinuation:
+        CheckedContinuation<(UInt32, Bool), Error>?
+    /// 指定 parentID 的 list 挂起直到 releaseListGate（模拟
+    /// 删除扫描迟到返回）。
+    var listHangsForParentID: UInt32?
+    private var listGateContinuation: CheckedContinuation<Void, Never>?
+    /// start 挂起直到 releaseStartGate（模拟连接在途被 quit）。
+    var startHangs = false
+    private var startGateContinuation: CheckedContinuation<Void, Never>?
     private var uploadContinuation: CheckedContinuation<Void, Error>?
     var onDeviceGone: (@Sendable (String) -> Void)?
     private var running = false
@@ -549,7 +676,22 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
 
     func start(onLog: @escaping @Sendable (String) -> Void) async throws {
         startCount += 1
+        if startHangs {
+            await withCheckedContinuation { continuation in
+                startGateContinuation = continuation
+            }
+        }
         running = true
+    }
+
+    func releaseStartGate() {
+        startGateContinuation?.resume()
+        startGateContinuation = nil
+    }
+
+    func releaseListGate() {
+        listGateContinuation?.resume()
+        listGateContinuation = nil
     }
 
     func openDevice() async throws { suspended = false }
@@ -570,6 +712,12 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
 
     func list(storageID: UInt32, parentID: UInt32,
               onItem: @escaping @Sendable (MTPDaemonItem) -> Void) async throws -> (count: Int, skipped: Int) {
+        if listHangsForParentID == parentID {
+            listHangsForParentID = nil
+            await withCheckedContinuation { continuation in
+                listGateContinuation = continuation
+            }
+        }
         let items: [MTPDaemonItem]
         switch storageID {
         case 65544: items = albumChildren
@@ -604,6 +752,12 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
 
     func mkdir(storageID: UInt32, parentID: UInt32, name: String) async throws -> (itemID: UInt32, existed: Bool) {
         mkdirs.append(name)
+        if mkdirHangsUntilCancel {
+            mkdirHangsUntilCancel = false
+            return try await withCheckedThrowingContinuation { continuation in
+                mkdirContinuation = continuation
+            }
+        }
         if let existing = (children[parentID] ?? []).first(where: { $0.name == name }) {
             return (existing.id, true)
         }
@@ -651,6 +805,9 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         uploadContinuation?.resume(throwing: MTPDaemonError(
             code: cancelErrorCode, message: cancelMessage))
         uploadContinuation = nil
+        // 建目录在取消后仍成功返回，验证状态层 await 边界校验
+        mkdirContinuation?.resume(returning: (999, false))
+        mkdirContinuation = nil
     }
 
     func quit() async { running = false }

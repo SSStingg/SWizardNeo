@@ -50,6 +50,10 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     private var token = ""
     private var nextRequestID: UInt64 = 1
     private var activeRequestID: UInt64?
+    /// 已入队未执行的请求取消标志表（lock 保护）：cancelCurrent
+    /// 不只取消正在执行的，还要让排队中的请求轮到时直接作废，
+    /// 绝不出现「取消了当前传输，排队的下一个上传又跑起来」。
+    private var pendingCancellations: [UInt64: RequestCancellation] = [:]
     private var readLeftover = Data()
     private var logHandler: (@Sendable (String) -> Void)?
     private var deviceGoneHandler: (@Sendable (String) -> Void)?
@@ -304,14 +308,16 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         onItem: (@Sendable ([String]) -> Void)? = nil,
         onProgress: (@Sendable (UInt64, UInt64) -> Void)? = nil
     ) async throws -> PerformResult {
-        // 入队时就预留请求 ID 与代次：取消能精确指向这条请求，
-        // quit/重启后排队中的旧请求也不会写进新 socket。
+        // 入队时就预留请求 ID 与代次并登记取消标志：取消能精确
+        // 指向这条请求（包括还在排队的），quit/重启后排队中的
+        // 旧请求也不会写进新 socket。
+        let cancellation = RequestCancellation()
         let (requestID, generation) = lock.withLock { () -> (UInt64, Int) in
             let id = nextRequestID
             nextRequestID += 1
+            pendingCancellations[id] = cancellation
             return (id, daemonGeneration)
         }
-        let cancellation = RequestCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 requestQueue.async { [weak self] in
@@ -340,15 +346,24 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     }
 
     private func cancelRequestIfActive(_ requestID: UInt64) {
+        // 与 performSync 同锁序：还在排队就只置标志（调用方已置），
+        // 已 active 则命令必已写出，此时写 CANCEL 守护进程必认。
+        writeLock.lock()
+        defer { writeLock.unlock() }
         let (currentFD, cancelID) = lock.withLock { () -> (Int32, UInt64?) in
+            if pendingCancellations[requestID] != nil {
+                pendingCancellations[requestID]?.cancel()
+                return (-1, nil)
+            }
             guard activeRequestID == requestID, fd >= 0 else { return (-1, nil) }
             let cancelID = nextRequestID
             nextRequestID += 1
             return (fd, cancelID)
         }
         guard currentFD >= 0, let cancelID else { return }
-        try? writeAll(fd: currentFD,
-                      text: MTPDaemonCodec.cancel(id: cancelID, targetID: requestID) + "\n")
+        try? writeAllLocked(
+            fd: currentFD,
+            text: MTPDaemonCodec.cancel(id: cancelID, targetID: requestID) + "\n")
     }
 
     private func performSync(
@@ -359,28 +374,43 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         onItem: (@Sendable ([String]) -> Void)?,
         onProgress: (@Sendable (UInt64, UInt64) -> Void)?
     ) throws -> PerformResult {
-        if cancellation.isCancelled {
-            throw MTPDaemonError(code: "CANCELLED", message: tr("请求已取消。"))
-        }
-        let (currentFD, handler, goneHandler) = lock.withLock {
-            () -> (Int32, (@Sendable (String) -> Void)?,
-                   (@Sendable (String) -> Void)?) in
-            guard daemonGeneration == generation, fd >= 0 else {
-                return (-1, logHandler, deviceGoneHandler)
-            }
+        // 锁序固定 writeLock -> lock（cancelCurrent/cancelRequest
+        // 同序）：「摘除排队登记 + 标记 active + 写出命令」与
+        // 「快照排队/当前 + 写出 CANCEL」互斥。否则 CANCEL 可能
+        // 先于命令本身写进 socket，守护进程回 OK 无事可取消，
+        // 命令随后照常执行——取消就丢了。
+        writeLock.lock()
+        let started: (Int32, (@Sendable (String) -> Void)?,
+                      (@Sendable (String) -> Void)?)? = lock.withLock {
+            pendingCancellations.removeValue(forKey: requestID)
+            guard !cancellation.isCancelled,
+                  daemonGeneration == generation, fd >= 0 else { return nil }
             activeRequestID = requestID
             return (fd, logHandler, deviceGoneHandler)
         }
+        guard let (currentFD, handler, goneHandler) = started else {
+            writeLock.unlock()
+            if cancellation.isCancelled {
+                throw MTPDaemonError(code: "CANCELLED", message: tr("请求已取消。"))
+            }
+            throw MTPDaemonError(code: "DEVICE_GONE",
+                                 message: tr("文件管理守护进程未运行，请先连接。"))
+        }
+        do {
+            try writeAllLocked(fd: currentFD, text: buildLine(requestID) + "\n")
+        } catch {
+            writeLock.unlock()
+            lock.withLock {
+                if activeRequestID == requestID { activeRequestID = nil }
+            }
+            throw error
+        }
+        writeLock.unlock()
         defer {
             lock.withLock {
                 if activeRequestID == requestID { activeRequestID = nil }
             }
         }
-        guard currentFD >= 0 else {
-            throw MTPDaemonError(code: "DEVICE_GONE",
-                                 message: tr("文件管理守护进程未运行，请先连接。"))
-        }
-        try writeAll(fd: currentFD, text: buildLine(requestID) + "\n")
 
         var itemFields: [[String]] = []
         while true {
@@ -467,16 +497,28 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     }
 
     public func cancelCurrent() {
+        // 排队中的请求一并取消：它们轮到执行时凭标志直接作废，
+        // 不写进 socket。快照时刻之后新入队的请求是取消之后
+        // 发起的新操作，不受影响。锁序 writeLock -> lock，
+        // 与 performSync 一致，保证 CANCEL 不先于命令写出。
+        writeLock.lock()
         let (currentFD, target, cancelID) = lock.withLock { () -> (Int32, UInt64?, UInt64) in
+            let queued = Array(pendingCancellations.values)
+            pendingCancellations.removeAll()
+            queued.forEach { $0.cancel() }
             let currentFD = fd
             let target = activeRequestID
             let cancelID = nextRequestID
             nextRequestID += 1
             return (currentFD, target, cancelID)
         }
+        if currentFD >= 0, let target {
+            try? writeAllLocked(
+                fd: currentFD,
+                text: MTPDaemonCodec.cancel(id: cancelID, targetID: target) + "\n")
+        }
+        writeLock.unlock()
         guard currentFD >= 0, let target else { return }
-        try? writeAll(fd: currentFD,
-                      text: MTPDaemonCodec.cancel(id: cancelID, targetID: target) + "\n")
         // 看门狗（最后兜底）：守护进程取消后会先在进程内恢复连接
         // （进度回调中止 -> 宽限期满重置 USB 打断阻塞 -> 重开会话，
         // 约需数秒到十几秒），正常会回 CANCELLED 且保持连接。

@@ -5,3 +5,8 @@ build/
 xcuserdata/
 DerivedData/
 .DS_Store
+dist/
+*.log
+diagnostics*.txt
+.env
+*.env

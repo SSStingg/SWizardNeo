@@ -77,6 +77,10 @@ static _Atomic int g_command_active = 0;
 static _Atomic uint64_t g_current_cmd = 0;
 static _Atomic int g_cancel_requested = 0;
 static _Atomic int64_t g_cancel_deadline_ms = 0;
+/* 取消标志指向的命令 id：dispatch 初始化时凭它区分「取消已
+ * 针对本条命令到达」与「上一条命令的残留标志」，不覆盖已到
+ * 取消。读线程在队列锁内写入，dispatch 在队列锁内读取。 */
+static _Atomic uint64_t g_cancel_target_id = 0;
 static _Atomic int g_blocking_depth = 0;
 static _Atomic int g_session_interrupted = 0;
 static _Atomic int64_t g_interrupt_at_ms = 0;
@@ -618,14 +622,49 @@ static LIBMTP_devicestorage_t *find_storage(uint32_t sid) {
 }
 
 /*
+ * 条目是否在 Mods & Cheats 子树内（含该目录本身）：沿 parent
+ * 链向上找名为 "Mods & Cheats" 的文件夹。返回 1 在子树内、
+ * 0 确实不在、-1 无法确认（元数据读不到/链异常/跨存储）——
+ * 调用方对 -1 按只读拒绝（fail-closed），不放行。
+ */
+static int in_mods_and_cheats_subtree(uint32_t item_id, uint32_t sid) {
+    uint32_t current = item_id;
+    for (int depth = 0; depth < 64; depth++) {
+        if (current == ROOT_PARENT || current == 0) return 0;
+        clear_errorstack();
+        begin_blocking();
+        LIBMTP_file_t *meta = LIBMTP_Get_Filemetadata(g_dev, current);
+        end_blocking();
+        if (!meta) {
+            clear_errorstack();
+            return -1;
+        }
+        int same_storage = meta->storage_id == sid;
+        int is_mods = same_storage &&
+                      meta->filetype == LIBMTP_FILETYPE_FOLDER &&
+                      meta->filename &&
+                      strcasecmp(meta->filename, "Mods & Cheats") == 0;
+        uint32_t parent = meta->parent_id;
+        LIBMTP_destroy_file_t(meta);
+        if (!same_storage) return -1;
+        if (is_mods) return 1;
+        if (parent == current) return -1;
+        current = parent;
+    }
+    return -1;
+}
+
+/*
  * 写操作策略（守护进程侧兜底，界面侧同样拦截）：
  * 2/3 NAND、8 相册、9 卡带只读；5/6 安装入口只许往根目录上传
  * 游戏包；7 存档不许改名/建目录；4 已安装游戏仅 Mods & Cheats
- * 子树可写（子树判断在界面侧，守护进程只挡改名）。
+ * 子树可写（守护进程沿 parent 链自行判定，不只靠界面）；
+ * 未知编号（非 0/1/4/5/6/7 且非 2/3/8/9，如未来 DBI 新增
+ * 的 10 号）一律只读 fail-closed，不按 AccessCapability 放行。
  * 上传/建目录还要校验 parent 确实属于该 storage 且是文件夹，
  * 不能拿别的分区的目录 id 绕过只读策略。
  * op: 'u' 上传 'd' 删除 'm' 建目录 'r' 改名
- * parent_id 仅 'u'/'m' 使用，其余传 ROOT_PARENT。
+ * parent_id：'u'/'m' 为目标目录，'d'/'r' 为条目所在目录。
  */
 static int write_allowed(uint64_t id, uint32_t sid, uint32_t parent_id,
                          char op, const char *upload_name) {
@@ -645,6 +684,14 @@ static int write_allowed(uint64_t id, uint32_t sid, uint32_t parent_id,
     int number = storage_number(s->StorageDescription);
     if (number == 2 || number == 3 || number == 8 || number == 9) {
         send_error(id, "READ_ONLY", "该分区是只读的，不能写入或删除。");
+        return 0;
+    }
+    /* 未知编号 fail-closed：只认 0 自定义、1 SD、4/5/6/7，
+     * 其余编号（如 10+）按只读，绝不落到 AccessCapability 放行。 */
+    if (number != 0 && number != 1 && number != 4 && number != 5 &&
+        number != 6 && number != 7) {
+        send_error(id, "READ_ONLY",
+                   "该存储编号无法识别，已按只读处理。");
         return 0;
     }
     if (number == 5 || number == 6) {
@@ -672,6 +719,23 @@ static int write_allowed(uint64_t id, uint32_t sid, uint32_t parent_id,
     if (number == 4 && op == 'r') {
         send_error(id, "READ_ONLY", "已安装游戏区不能改名。");
         return 0;
+    }
+    if (number == 4) {
+        /* 仅 Mods & Cheats 子树可写：上传/建目录看目标目录，
+         * 删除看条目所在目录（删 Mods & Cheats 本身时其父目录
+         * 不在子树内，同样拒绝）。无法确认一律拒绝。 */
+        int in_subtree = parent_id == ROOT_PARENT
+                             ? 0
+                             : in_mods_and_cheats_subtree(parent_id, sid);
+        if (in_subtree != 1) {
+            if (cancel_pending())
+                send_error(id, "CANCELLED", "操作已取消。");
+            else
+                send_error(id, "READ_ONLY",
+                           "已安装游戏区仅 Mods & Cheats 目录内可写，"
+                           "其余位置已拒绝。");
+            return 0;
+        }
     }
     /* AccessCapability：0 读写，1 只读不可删，2 只读可删；
      * 未知值按只读。4/7 虚拟视图除外（见上，靠编号规则）。 */
@@ -1642,9 +1706,10 @@ static void cmd_delete(uint64_t id, uint32_t item_id, int recursive) {
         return;
     }
     uint32_t sid = meta->storage_id;
+    uint32_t parent_id = meta->parent_id;
     int is_dir = (meta->filetype == LIBMTP_FILETYPE_FOLDER);
     LIBMTP_destroy_file_t(meta);
-    if (!write_allowed(id, sid, ROOT_PARENT, 'd', NULL)) return;
+    if (!write_allowed(id, sid, parent_id, 'd', NULL)) return;
     if (is_dir && !recursive) {
         clear_errorstack();
         begin_blocking();
@@ -1703,7 +1768,7 @@ static void cmd_rename(uint64_t id, uint32_t item_id, const char *new_name) {
     uint32_t sid = meta->storage_id;
     uint32_t parent_id = meta->parent_id;
     LIBMTP_destroy_file_t(meta);
-    if (!write_allowed(id, sid, ROOT_PARENT, 'r', NULL)) return;
+    if (!write_allowed(id, sid, parent_id, 'r', NULL)) return;
     uint32_t clash = 0;
     char stack[1024];
     int rc = find_in_parent(sid, parent_id, new_name, &clash, NULL, NULL,
@@ -1768,6 +1833,7 @@ static void reader_disconnect(void) {
     if (g_command_active && !g_cancel_requested)
         g_cancel_deadline_ms = mono_ms() + CANCEL_GRACE_MS;
     pthread_mutex_lock(&g_queue_mutex);
+    if (g_command_active) g_cancel_target_id = g_current_cmd;
     g_has_pending_line = 0;
     g_has_pending_atomic = 0;
     g_pending_id = 0;
@@ -1804,8 +1870,10 @@ static void reader_handle_line(char *line) {
         pthread_mutex_lock(&g_queue_mutex);
         if (g_command_active &&
             (target == 0 || target == (uint64_t)g_current_cmd)) {
-            if (!g_cancel_requested)
+            if (!g_cancel_requested ||
+                g_cancel_target_id != (uint64_t)g_current_cmd)
                 g_cancel_deadline_ms = mono_ms() + CANCEL_GRACE_MS;
+            g_cancel_target_id = g_current_cmd;
             g_cancel_requested = 1;
         } else if (g_has_pending_line && target == g_pending_id) {
             g_precancel_id = target; /* 还没开始执行，轮到时直接取消 */
@@ -1891,6 +1959,14 @@ static void *socket_reader(void *arg) {
                     g_client_fd = accepted;
                     g_authenticated = 0;
                     g_client_gone = 0;
+                    /* 新连接清掉旧连接的残留取消标志，防 id 复用
+                     * 时误认领到新连接的命令上。 */
+                    pthread_mutex_lock(&g_queue_mutex);
+                    g_cancel_requested = 0;
+                    g_cancel_target_id = 0;
+                    g_cancel_deadline_ms = 0;
+                    g_precancel_id = 0;
+                    pthread_mutex_unlock(&g_queue_mutex);
                     g_accepted_at_ms = mono_ms();
                     g_disconnected_at_ms = 0;
                     g_last_activity_ms = mono_ms();
@@ -1967,14 +2043,32 @@ static int dispatch_line(char *line) {
         precancelled = 1;
         g_precancel_id = 0;
     }
-    pthread_mutex_unlock(&g_queue_mutex);
+    /* 主循环摘下 pending 到这里之间，读线程可能已收到针对本条
+     * 命令的 CANCEL（或连接断开）并置了标志：凭 target id 认领，
+     * 绝不用 precancelled=0 把已到取消覆盖掉。上一条命令的残留
+     * 标志 target 不等本条 id，照常清掉。 */
+    int arrived = (g_cancel_requested || g_client_gone) &&
+                  g_cancel_target_id == id;
+    if (arrived) precancelled = 1;
     g_cancel_requested = precancelled;
-    g_cancel_deadline_ms = precancelled ? mono_ms() : 0;
+    if (precancelled) {
+        g_cancel_target_id = id;
+        if (!arrived || g_cancel_deadline_ms == 0)
+            g_cancel_deadline_ms = mono_ms();
+    } else {
+        g_cancel_deadline_ms = 0;
+    }
+    pthread_mutex_unlock(&g_queue_mutex);
     g_session_interrupted = 0;
     g_interrupt_at_ms = 0;
     int quit = 0;
 
     if (strcmp(cmd, "HELLO") == 0) {
+        if (precancelled) {
+            send_error(id, "AUTH", "鉴权已取消。");
+            g_client_gone = 1;
+            goto done;
+        }
         char *token = strtok_r(NULL, " ", &save);
         char *proto = strtok_r(NULL, " ", &save);
         if (!token || !proto || strcmp(proto, "1") != 0 ||

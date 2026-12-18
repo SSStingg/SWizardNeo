@@ -49,22 +49,11 @@ public enum PrivilegedUSBClaim {
     private static func runOsascript(_ script: String) async throws -> String {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-                process.arguments = ["-e", script]
-
-                let pipe = Pipe()
-                process.standardOutput = pipe
-                process.standardError = pipe
-
                 do {
-                    try process.run()
-                    process.waitUntilExit()
-
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    let output = String(data: data, encoding: .utf8) ?? ""
-
-                    if process.terminationStatus == 0 {
+                    let (status, output) = try runProcess(
+                        executable: "/usr/bin/osascript",
+                        arguments: ["-e", script])
+                    if status == 0 {
                         continuation.resume(returning: output)
                     } else {
                         continuation.resume(throwing: IOUSBHostError.claimFailed(output))
@@ -74,5 +63,26 @@ public enum PrivilegedUSBClaim {
                 }
             }
         }
+    }
+
+    /// 先把 pipe 读到 EOF 再 waitUntilExit：反过来（先等退出再读）
+    /// 时子进程输出超过 pipe 缓冲（约 64KB）就会阻塞在 write，
+    /// 父进程阻塞在 wait，互相死锁。readDataToEndOfFile 持续排空
+    /// pipe，子进程写完退出后读到 EOF，再回收退出状态。
+    static func runProcess(executable: String,
+                           arguments: [String]) throws -> (status: Int32, output: String) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+
+        try process.run()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (process.terminationStatus,
+                String(data: data, encoding: .utf8) ?? "")
     }
 }

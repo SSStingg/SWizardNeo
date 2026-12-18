@@ -453,7 +453,7 @@ struct HekateBrowserView: View {
         }
         .font(.system(size: 12.5, weight: .semibold))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 18)
         .frame(height: 28)
     }
 

@@ -103,9 +103,9 @@ jobs:
 
           # 简体中文本地化资源（与 scripts/build-app.sh 一致，
           # 否则发布包系统标准面板/菜单不是中文）
-          if [[ -d "Assets/zh-Hans.lproj" ]]; then
-            cp -R "Assets/zh-Hans.lproj" "$RESOURCES_DIR/"
-          fi
+          for lproj in Assets/*.lproj; do
+            [[ -d "$lproj" ]] && cp -R "$lproj" "$RESOURCES_DIR/"
+          done
 
           cat > "$CONTENTS_DIR/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -133,7 +133,22 @@ jobs:
               <key>CFBundleLocalizations</key>
               <array>
                   <string>zh-Hans</string>
+                  <string>zh-Hant</string>
+                  <string>en</string>
+                  <string>ja</string>
+                  <string>ko</string>
+                  <string>fr</string>
+                  <string>es</string>
+                  <string>hi</string>
+                  <string>ar</string>
+                  <string>de</string>
+                  <string>it</string>
+                  <string>pt</string>
+                  <string>nl</string>
+                  <string>ru</string>
               </array>
+              <key>NSLocalNetworkUsageDescription</key>
+              <string>SWizardNeo connects to your Nintendo Switch on the local network for FTP file transfer.</string>
               <key>LSMinimumSystemVersion</key>
               <string>15.0</string>
               <key>CFBundleSupportedPlatforms</key>

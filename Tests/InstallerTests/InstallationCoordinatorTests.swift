@@ -419,6 +419,82 @@ final class InstallationCoordinatorTests: XCTestCase {
         cleanup(url)
     }
 
+    // EXIT + 只探了尾部元数据一小块（覆盖率 10%）：
+    // 不得报 complete，必须报未完成并保留队列。
+    @MainActor
+    func testDBIExitWithInsufficientCoverageReportsIncomplete() async {
+        typealias Step = ScriptedSwitchTransport.Step
+        let transport = ScriptedSwitchTransport(steps:
+            Step.listExchange
+            + Step.fileRange("probe.nsp", offset: 90, size: 10)
+            + [.exit])
+        let coordinator = InstallationCoordinator(
+            transport: transport, reconnectPolicy: .none)
+        coordinator.transportMode = .dbiBackend
+        let url = try! createTempFile(
+            name: "probe.nsp", content: Data(repeating: 0, count: 100))
+        coordinator.queueFiles([url])
+        coordinator.startInstallation()
+        await coordinator.waitForInstallToFinish()
+
+        if case .error(let message) = coordinator.state {
+            XCTAssertTrue(message.contains("未完成"), message)
+            XCTAssertTrue(message.contains("probe.nsp"), message)
+            XCTAssertTrue(message.contains("10%"), message)
+        } else {
+            XCTFail("Expected .error partial, got \(coordinator.state)")
+        }
+        XCTAssertEqual(coordinator.progress.files.map(\.name), ["probe.nsp"],
+                       "未完成保留队列供重试")
+        XCTAssertEqual(transport.forceDisconnectCount, 0,
+                       "正常 EXIT 不强制断开")
+        cleanup(url)
+    }
+
+    // 会话异常收尾（断线且不重连）必须 forceDisconnect
+    // 拆除 gadget，普通 disconnect DBI 感知不到会死等。
+    @MainActor
+    func testDBIAbnormalDisconnectForceDisconnects() async {
+        typealias Step = ScriptedSwitchTransport.Step
+        let transport = ScriptedSwitchTransport(steps:
+            Step.listExchange + [.fail(.disconnected)])
+        let coordinator = InstallationCoordinator(
+            transport: transport, reconnectPolicy: .none)
+        coordinator.transportMode = .dbiBackend
+        let url = try! createTempFile(
+            name: "abnormal.nsp", content: Data(repeating: 0, count: 100))
+        coordinator.queueFiles([url])
+        coordinator.startInstallation()
+        await coordinator.waitForInstallToFinish()
+
+        if case .error = coordinator.state {} else {
+            XCTFail("Expected .error, got \(coordinator.state)")
+        }
+        XCTAssertEqual(transport.forceDisconnectCount, 1,
+                       "异常收尾必须强制断开通知 DBI")
+        cleanup(url)
+    }
+
+    // 从未连上（设备不在）不碰设备：不 forceDisconnect。
+    @MainActor
+    func testDBIConnectFailureDoesNotForceDisconnect() async {
+        let transport = ScriptedSwitchTransport(steps: [], failingConnects: 1)
+        let coordinator = InstallationCoordinator(
+            transport: transport, reconnectPolicy: .none)
+        coordinator.transportMode = .dbiBackend
+        let url = try! createTempFile(
+            name: "noconn.nsp", content: Data(repeating: 0, count: 100))
+        coordinator.queueFiles([url])
+        coordinator.startInstallation()
+        await coordinator.waitForInstallToFinish()
+
+        if case .error = coordinator.state {} else {
+            XCTFail("Expected .error, got \(coordinator.state)")
+        }
+        XCTAssertEqual(transport.forceDisconnectCount, 0)
+        cleanup(url)
+    }
+
     // MARK: - Helpers
 
     private func createTempFile(name: String, content: Data) throws -> URL {

@@ -349,6 +349,7 @@ final class AppUpdateState {
         guard let data = try? Data(contentsOf: plistURL),
               let plist = try? PropertyListSerialization.propertyList(
                 from: data, format: nil) as? [String: Any],
+              plist["CFBundleIdentifier"] as? String == "com.swizardneo.app",
               let shortVersion = plist["CFBundleShortVersionString"] as? String,
               let packaged = SemanticVersion(shortVersion),
               packaged == expectedVersion else {

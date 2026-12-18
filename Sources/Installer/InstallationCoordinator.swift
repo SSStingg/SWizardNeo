@@ -78,6 +78,15 @@ public final class InstallationCoordinator {
     private var runningMode: TransportMode?
     /// FTP 本轮已成功上传的文件名：失败重试时跳过，不重传。
     private var ftpCompletedFileNames: Set<String> = []
+    /// 本轮 DBI 强制断开任务：看门狗与异常收尾共用一份，
+    /// 只真断一次，后到者等同一结果，不重复 reset。
+    private var forceDisconnectGeneration: Int?
+    private var forceDisconnectTask: Task<Bool, Never>?
+    /// DBI 完成判定覆盖率门槛：EXIT 只说明会话结束，
+    /// 文件已发送区间覆盖率达到此比例才算装完（留 10%
+    /// 给 DBI 不请求的填充区）；只探了尾部元数据一小块
+    /// 的文件覆盖率远低于此，报未完成不冒充装完。
+    private static let dbiInstalledCoverageThreshold = 0.9
     /// FTP 传输结束通知（true 成功）：取消/失败后 AppState
     /// 失效已连接状态，要求确认 Switch 就绪后重新连接。
     public var onNetworkTransferEnded: (@MainActor (Bool) -> Void)?
@@ -222,7 +231,6 @@ public final class InstallationCoordinator {
             log(tr("正在通知 Switch 中止安装（当前文件块发完即停）…"),
                 level: .warning)
             session.requestAbort()
-            let transport = self.transport
             let generation = installGeneration
             let task = installTask
             Task { [weak self] in
@@ -231,17 +239,12 @@ public final class InstallationCoordinator {
                       self.isCancelling else { return }
                 self.log(tr("Switch 未按协议退出，强制断开 USB 通知 DBI…"),
                          level: .warning)
-                let notified = await transport.forceDisconnect()
+                // 先置取消标志再强制断开：reset 引发的
+                // disconnected 若先被重连循环接住、而任务
+                // 还没取消，重连循环会误判断线去重连，
+                // 取消反被撤销。顺序绝不能反。
                 task.cancel()
-                guard generation == self.installGeneration else { return }
-                if notified {
-                    self.log(tr("USB 已强制断开，已通知 Switch 端 DBI 退出等待。"),
-                             level: .warning)
-                } else {
-                    self.log(tr("USB 强制断开失败，未能确认通知 Switch；")
-                        + tr("若 DBI 仍卡住，请在 Switch 上按 B 退出或拔线重插。"),
-                             level: .error)
-                }
+                _ = await self.forceDisconnectOnce(generation: generation)
             }
         }
     }
@@ -314,14 +317,44 @@ public final class InstallationCoordinator {
         state = newState
     }
 
+    /// 本轮只强制断开一次：看门狗、协议中止、取消与异常
+    /// 收尾谁先到谁执行，其余等同一任务结果。日志在任务
+    /// 内打，保证等它的人（安装任务收尾）返回时日志已在。
+    private func forceDisconnectOnce(generation: Int) async -> Bool {
+        if forceDisconnectGeneration == generation,
+           let existing = forceDisconnectTask {
+            return await existing.value
+        }
+        forceDisconnectGeneration = generation
+        let transport = self.transport
+        let task = Task { [weak self] () -> Bool in
+            let notified = await transport.forceDisconnect()
+            if let self, generation == self.installGeneration {
+                if notified {
+                    self.log(tr("USB 已强制断开，已通知 Switch 端 DBI 退出等待。"),
+                             level: .warning)
+                } else {
+                    self.log(tr("USB 强制断开失败，未能确认通知 Switch；")
+                        + tr("若 DBI 仍卡住，请在 Switch 上按 B 退出或拔线重插。"),
+                             level: .error)
+                }
+            }
+            return notified
+        }
+        forceDisconnectTask = task
+        return await task.value
+    }
+
     // MARK: - DBI Backend Path
 
     private func runDBIBackendInstallation(generation: Int) async {
         setState(.connecting, generation: generation)
         log(tr("正在连接 Switch（DBIbackend）…"), level: .info)
 
+        var didConnect = false
         do {
             try await transport.connect()
+            didConnect = true
             try Task.checkCancellation()
             setState(.connected, generation: generation)
             log(tr("已连接 Switch"), level: .info)
@@ -329,35 +362,72 @@ public final class InstallationCoordinator {
             try await runSessionWithReconnect(generation: generation)
 
             // EXIT 只说明 Switch 结束了会话，不等于队列全装了：
-            // 按文件 chunk 记录判定，零 chunk 的文件报未安装，
-            // 全部有 chunk 才算完成，否则部分完成。
+            // 按每文件已发送区间覆盖率判定——零 chunk 报未
+            // 安装，只探了元数据/传一半覆盖率不足报未完成，
+            // 全部达标才算完成，否则部分完成。
             let queuedNames = queuedURLs.map(\.lastPathComponent)
-            let chunked = sessionDelegateAdapter.chunkedFileNames
-            let missing = queuedNames.filter { !chunked.contains($0) }
-            if missing.isEmpty {
+            var installed: Set<String> = []
+            var notRequested: [String] = []
+            var insufficient: [String] = []
+            for url in queuedURLs {
+                let name = url.lastPathComponent
+                let size = (try? FileManager.default
+                    .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                let coverage = sessionDelegateAdapter.coverageBytes(fileName: name)
+                if coverage == 0 {
+                    notRequested.append(name)
+                } else if size > 0,
+                          Double(coverage) >= Double(size) * Self.dbiInstalledCoverageThreshold {
+                    installed.insert(name)
+                } else {
+                    let percent = size > 0
+                        ? Int(Double(coverage) * 100 / Double(size)) : 0
+                    insufficient.append("\(name)（\(percent)%）")
+                }
+            }
+            if notRequested.isEmpty && insufficient.isEmpty {
                 progress.markAllComplete()
                 finishClearingQueue(.complete, generation: generation)
                 log(tr("安装完成！队列已自动清空。"), level: .info)
             } else {
-                progress.markComplete(fileNames: chunked)
-                let done = queuedNames.count - missing.count
-                let message = trf("部分完成：{0}/{1} 个文件已传输；", done, queuedNames.count)
-                    + trf("未安装（Switch 未请求）：{0}。", missing.joined(separator: "、"))
-                    + tr("请在 Switch 上确认后重新安装未完成的文件。")
+                progress.markComplete(fileNames: installed)
+                var message = trf("部分完成：{0}/{1} 个文件已传输；",
+                                  installed.count, queuedNames.count)
+                if !notRequested.isEmpty {
+                    message += trf("未安装（Switch 未请求）：{0}。",
+                                   notRequested.joined(separator: "、"))
+                }
+                if !insufficient.isEmpty {
+                    message += trf("未完成（传输覆盖率不足）：{0}。",
+                                   insufficient.joined(separator: "、"))
+                }
+                message += tr("请在 Switch 上确认后重新安装未完成的文件。")
                 setState(.error(message), generation: generation)
                 log(message, level: .warning)
             }
         } catch is CancellationError {
+            // 异常收尾强制断开：普通 disconnect 对端感知
+            // 不到，DBI 会继续等数据卡住。看门狗已断过
+            // 的本轮不重复断（forceDisconnectOnce）。
+            if didConnect {
+                _ = await forceDisconnectOnce(generation: generation)
+            }
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，队列已自动清空。"), level: .warning)
         } catch DBIError.abortedByUser {
             // 协议中止已通知 DBI 报错退出；再强制断开 USB
             // 让 gadget 彻底拆除，不留半开会话。
-            _ = await transport.forceDisconnect()
+            _ = await forceDisconnectOnce(generation: generation)
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，已通知 Switch 中止，队列已自动清空。"),
                 level: .warning)
         } catch {
+            // 会话异常（断线重连耗尽/协议错误等）同样强制
+            // 断开拆除 gadget，不留半开会话让 DBI 死等；
+            // 从未连上则不碰设备。
+            if didConnect {
+                _ = await forceDisconnectOnce(generation: generation)
+            }
             setState(.error(error.localizedDescription), generation: generation)
             log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription), level: .error)
         }
@@ -379,7 +449,12 @@ public final class InstallationCoordinator {
                         ? .seconds(180) : nil)
                 return
             } catch let error as USBError where error == .disconnected {
-                if Task.isCancelled { throw CancellationError() }
+                // 取消中（含看门狗强制断开引发的 disconnected）
+                // 绝不重连：isCancelling 在点取消时同步置位，
+                // 比任务取消标志更早可见。
+                if Task.isCancelled || isCancelling {
+                    throw CancellationError()
+                }
                 guard reconnectAttempts < reconnectPolicy.maxAttempts else {
                     throw error
                 }
@@ -393,6 +468,9 @@ public final class InstallationCoordinator {
 
                 if reconnectPolicy.baseDelay > 0 {
                     try await Task.sleep(for: .seconds(reconnectPolicy.baseDelay))
+                }
+                if Task.isCancelled || isCancelling {
+                    throw CancellationError()
                 }
 
                 try await transport.connect()

@@ -57,21 +57,35 @@ public final class FTPUploadClient: FTPUploadClientProtocol, @unchecked Sendable
 /// （真机实测传 3% 取消卡住）。RST 才是异常断开，DBI 收到
 /// 后退出安装等待。本地实测 linger=0+shutdown+close 对端
 /// recv 得 ECONNRESET 且阻塞 send 立即 EPIPE 唤醒。
-private final class SocketRegistry: @unchecked Sendable {
+/// internal 而非 private：double-close 回归测试直接验
+/// fd 所有权模型。
+final class SocketRegistry: @unchecked Sendable {
     enum Role { case control, data }
 
     private let lock = NSLock()
     private var fds: [Int32: Role] = [:]
     private var cancelled = false
     private var transferStarted = false
+    /// 传输已开始后异常收尾：关闭时走 RST 不走 FIN（见
+    /// markAbnormalTeardown）。
+    private var abnormalTeardown = false
 
     var isCancelled: Bool { lock.withLock { cancelled } }
 
+    /// fd 所有权模型：谁在锁内把 fd 从登记表摘走，谁负责
+    /// 关闭；摘不到说明别人已关，绝不再关。旧版取消序列
+    /// 在 ABOR 等待后才摘表，会话线程 defer 先摘表关闭、
+    /// 取消序列随后对同一 fd 号 abortSocket 二次关闭，
+    /// fd 号若已被复用就误关别人的 socket；register 时
+    /// 已取消的路径 abort 后 fd 还留在表里，defer 再关
+    /// 一次，同样 double-close。
     func register(_ fd: Int32, role: Role) {
         let shouldAbort = lock.withLock { () -> Bool in
+            if cancelled { return true }
             fds[fd] = role
-            return cancelled
+            return false
         }
+        // 已取消：不入表，本函数独占关闭，不留 double-close。
         if shouldAbort { Self.abortSocket(fd) }
     }
 
@@ -79,19 +93,40 @@ private final class SocketRegistry: @unchecked Sendable {
         lock.withLock { transferStarted = true }
     }
 
-    /// 会话线程收尾关闭；取消序列已关掉的 fd 这里不再重复关，
-    /// 防 fd 号被复用后误关别人的 socket。
+    /// STOR 已开始后会话异常结束（发送失败/等 226 超时/
+    /// 非 226 应答等非取消错误）：收尾关闭改走 RST。
+    /// 普通 close 发 FIN，DBI 把数据通道 EOF 当文件传完，
+    /// 截断包收尾卡安装界面——取消路径已用 RST，异常
+    /// 路径同理。取消已 RST 的 fd 不在表里，不重复关。
+    func markAbnormalTeardown() {
+        lock.withLock { abnormalTeardown = true }
+    }
+
+    /// 会话线程收尾关闭；取消序列已摘走的 fd 这里摘不到，
+    /// 不再重复关，防 fd 号被复用后误关别人的 socket。
     func unregisterAndClose(_ fd: Int32) {
-        let stillRegistered = lock.withLock { fds.removeValue(forKey: fd) != nil }
-        if stillRegistered { close(fd) }
+        let claim: (registered: Bool, abort: Bool) = lock.withLock {
+            (fds.removeValue(forKey: fd) != nil, abnormalTeardown)
+        }
+        guard claim.registered else { return }
+        if claim.abort {
+            Self.abortSocket(fd)
+        } else {
+            close(fd)
+        }
     }
 
     func cancelAll(onLog: @Sendable (String) -> Void) {
+        // 快照同时摘表取得所有权：ABOR 等待期间会话线程
+        // defer 摘不到这些 fd、不会先关，取消序列是唯一
+        // 关闭者，杜绝 double-close。
         let snapshot: (fds: [Int32: Role], transferStarted: Bool)? =
             lock.withLock {
                 guard !cancelled else { return nil }
                 cancelled = true
-                return (fds, transferStarted)
+                let claimed = fds
+                fds = [:]
+                return (claimed, transferStarted)
             }
         guard let snapshot else { return }
         let controlFD = snapshot.fds.first(where: { $0.value == .control })?.key
@@ -111,11 +146,9 @@ private final class SocketRegistry: @unchecked Sendable {
         // 数据异常断开退出安装，控制连接随后重置。
         if let dataFD {
             onLog(tr("正在强制重置数据连接，通知 Switch 端 DBI 退出安装…"))
-            lock.withLock { _ = fds.removeValue(forKey: dataFD) }
             Self.abortSocket(dataFD)
         }
         if let controlFD {
-            lock.withLock { _ = fds.removeValue(forKey: controlFD) }
             Self.abortSocket(controlFD)
         }
         onLog(tr("FTP 连接已强制断开，已通知 Switch 端 DBI 退出安装。"))
@@ -224,19 +257,35 @@ private final class FTPUploadSession: @unchecked Sendable {
                    &sendBuffer, socklen_t(MemoryLayout<Int32>.size))
         setTimeouts(dataFD, recv: 30, send: 120)
 
-        try sendCommand("STOR \(file.lastPathComponent)")
-        try expectReply(codes: [150, 125], stage: tr("开始上传"))
-        registry.markTransferStarted()
+        do {
+            // STOR 一发出 DBI 就可能开始收文件：从这里起
+            // 任何异常收尾都走 RST（见 catch）。
+            try sendCommand("STOR \(file.lastPathComponent)")
+            try expectReply(codes: [150, 125], stage: tr("开始上传"))
+            registry.markTransferStarted()
 
-        try sendFile(dataFD: dataFD, fileSize: fileSize)
-        shutdown(dataFD, SHUT_WR)
+            try sendFile(dataFD: dataFD, fileSize: fileSize)
+            // 取消序列已摘走并 RST 数据 fd 时不再 shutdown，
+            // 防对已复用的 fd 号误操作。
+            if !registry.isCancelled {
+                shutdown(dataFD, SHUT_WR)
+            }
 
-        // DBI 收到完整文件后才回 226，安装可能要等一会；
-        // 给足时间，取消靠关 socket 立即唤醒。
-        setTimeouts(controlFD, recv: 900, send: 30)
-        let finalReply = try readReply(stage: tr("等待 Switch 确认"))
-        guard [226, 250].contains(finalReply.code) else {
-            throw replyError(finalReply, stage: tr("等待 Switch 确认"))
+            // DBI 收到完整文件后才回 226，安装可能要等一会；
+            // 给足时间，取消靠关 socket 立即唤醒。
+            setTimeouts(controlFD, recv: 900, send: 30)
+            let finalReply = try readReply(stage: tr("等待 Switch 确认"))
+            guard [226, 250].contains(finalReply.code) else {
+                throw replyError(finalReply, stage: tr("等待 Switch 确认"))
+            }
+        } catch {
+            // 传输开始后任何异常（发送失败、等 226 超时/断开、
+            // 非 226 应答、取消）收尾都走 RST：defer 关闭时
+            // unregisterAndClose 据此 abortSocket，DBI 收到
+            // 异常断开退出安装，不把截断包当传完收尾。
+            // 取消路径 fd 已被取消序列摘走 RST，这里不重复关。
+            registry.markAbnormalTeardown()
+            throw error
         }
         onProgress(fileSize)
         onLog(trf("{0} 上传完成，以 Switch 显示为准。", file.lastPathComponent))

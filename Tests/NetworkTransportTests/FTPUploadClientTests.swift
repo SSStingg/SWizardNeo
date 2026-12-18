@@ -122,6 +122,76 @@ extension FTPUploadClientTests {
         XCTAssertTrue(logs.values.contains(where: { $0.contains("已通知 Switch") }))
     }
 
+    /// 传输后异常收尾走 RST：文件发完、等确认时 DBI 回
+    /// 550（非取消错误），数据连接必须强制重置而非 FIN
+    /// 正常结束，否则 DBI 把截断/被拒的包当传完收尾。
+    func testAbnormalFinalReplyResetsDataConnection() async throws {
+        let server = FakeFTPServer()
+        server.storFinalReply = "550 Rejected"
+        server.dataReadDelay = 1.5
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_abnormal_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let client = FTPUploadClient()
+        do {
+            try await client.upload(
+                file: file,
+                to: FTPConnectionInfo(host: "127.0.0.1", port: port),
+                onProgress: { _ in }, onLog: { _ in })
+            XCTFail("550 应答不应报上传成功")
+        } catch {
+            // 预期：transferFailed
+        }
+
+        let terminated = await waitUntil(timeout: 5) {
+            server.dataResult != nil
+        }
+        XCTAssertTrue(terminated, "数据连接未终止")
+        XCTAssertEqual(server.dataResult, "reset",
+                       "异常收尾必须是 RST，FIN 会让 DBI 当文件传完")
+    }
+
+    /// double-close 回归：取消序列摘表取得 fd 所有权后，
+    /// 会话线程 defer 的 unregisterAndClose 不得再关同一
+    /// fd 号——号已被新 socket 复用时误关别人的连接。
+    func testSocketRegistryDoesNotDoubleCloseReusedFD() {
+        func makePair() -> (Int32, Int32) {
+            var fds: [Int32] = [-1, -1]
+            let rc = socketpair(AF_UNIX, SOCK_STREAM, 0, &fds)
+            XCTAssertEqual(rc, 0)
+            return (fds[0], fds[1])
+        }
+
+        // 路径一：先 register 再 cancelAll 关闭，之后 defer 再关。
+        let registry = SocketRegistry()
+        let (a1, a2) = makePair()
+        registry.register(a1, role: .data)
+        registry.cancelAll(onLog: { _ in })
+        // 新 socket 大概率复用刚关掉的 fd 号。
+        let (b1, b2) = makePair()
+        registry.unregisterAndClose(a1)
+        XCTAssertNotEqual(fcntl(b1, F_GETFD), -1,
+                          "double-close 误关了复用 fd 号的新 socket")
+        close(a2); close(b1); close(b2)
+
+        // 路径二：已取消后 register（旧版 abort 后 fd 还在
+        // 表里，defer 再关一次）。
+        let registry2 = SocketRegistry()
+        registry2.cancelAll(onLog: { _ in })
+        let (c1, c2) = makePair()
+        registry2.register(c1, role: .control)
+        let (d1, d2) = makePair()
+        registry2.unregisterAndClose(c1)
+        XCTAssertNotEqual(fcntl(d1, F_GETFD), -1,
+                          "已取消 register 路径 double-close 误关新 socket")
+        close(c2); close(d1); close(d2)
+    }
+
     private func waitUntil(timeout: TimeInterval,
                            _ condition: @escaping () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
@@ -150,6 +220,12 @@ private final class FakeFTPServer: @unchecked Sendable {
     private var controlListener: Int32 = -1
     private var dataListener: Int32 = -1
     private var dataPort: UInt16 = 0
+    /// STOR 后延迟回的最终应答（如 "550 Nope"）：测传输后
+    /// 异常收尾走 RST。nil 表示不回（取消测试用）。
+    var storFinalReply: String?
+    /// 数据连接开始 recv 前的延迟：让客户端先收到异常
+    /// 应答并 RST，再看数据连接终止方式。
+    var dataReadDelay: TimeInterval = 0
 
     var commands: [String] { lock.withLock { recordedCommands } }
     var dataResult: String? { lock.withLock { recordedDataResult } }
@@ -188,7 +264,12 @@ private final class FakeFTPServer: @unchecked Sendable {
             case "PASV":
                 Self.sendLine(conn, "227 Entering Passive Mode "
                     + "(127,0,0,1,\(dataPort / 256),\(dataPort % 256)).")
-            case "STOR": Self.sendLine(conn, "150 Opening data connection")
+            case "STOR":
+                Self.sendLine(conn, "150 Opening data connection")
+                if let storFinalReply {
+                    Thread.sleep(forTimeInterval: 0.3)
+                    Self.sendLine(conn, storFinalReply)
+                }
             case "QUIT": Self.sendLine(conn, "221 Bye"); return
             default: break // ABOR 只记录，不应答（客户端不等应答）
             }
@@ -198,6 +279,9 @@ private final class FakeFTPServer: @unchecked Sendable {
     private func runData() {
         guard let conn = acceptLoop(dataListener) else { return }
         defer { close(conn) }
+        if dataReadDelay > 0 {
+            Thread.sleep(forTimeInterval: dataReadDelay)
+        }
         var rcvBuffer: Int32 = 4096
         setsockopt(conn, SOL_SOCKET, SO_RCVBUF,
                    &rcvBuffer, socklen_t(MemoryLayout<Int32>.size))

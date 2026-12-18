@@ -21,7 +21,10 @@ while [[ $queue_index -lt ${#queue[@]} ]]; do
         case "$dep" in
             /opt/homebrew/*|/usr/local/*)
                 base="$(basename "$dep")"
-                if [[ ! -f "$FRAMEWORKS_DIR/$base" && -f "$dep" ]]; then
+                if [[ ! -f "$dep" ]]; then
+                    echo "缺少动态库：$dep" >&2; exit 1
+                fi
+                if [[ ! -f "$FRAMEWORKS_DIR/$base" ]]; then
                     cp "$dep" "$FRAMEWORKS_DIR/$base"
                     chmod u+w "$FRAMEWORKS_DIR/$base"
                     queue+=("$FRAMEWORKS_DIR/$base")
