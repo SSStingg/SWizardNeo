@@ -69,20 +69,21 @@ final class AppUpdateTests: XCTestCase {
                                         from: Data(json.utf8))
     }
 
-    func testInstallableAssetPrefersMacOSZipOverDMGAndChecksums() throws {
+    func testInstallableAssetPrefersDMGOverZipAndChecksums() throws {
         let release = try release(tag: "v1.1.0", assets: [
             "SWizardNeo-v1.1.0-macos-arm64.zip.sha256",
             "SWizardNeo-v1.1.0.dmg",
             "SWizardNeo-v1.1.0-macos-arm64.zip"
         ])
         XCTAssertEqual(release.installableAsset?.name,
-                       "SWizardNeo-v1.1.0-macos-arm64.zip")
+                       "SWizardNeo-v1.1.0.dmg")
     }
 
-    func testInstallableAssetFallsBackToDMG() throws {
+    func testInstallableAssetFallsBackToZip() throws {
         let release = try release(tag: "v1.1.0",
-                                  assets: ["SWizardNeo-v1.1.0.dmg"])
-        XCTAssertEqual(release.installableAsset?.name, "SWizardNeo-v1.1.0.dmg")
+                                  assets: ["SWizardNeo-v1.1.0-macos-arm64.zip"])
+        XCTAssertEqual(release.installableAsset?.name,
+                       "SWizardNeo-v1.1.0-macos-arm64.zip")
     }
 
     func testInstallableAssetNilWithoutZipOrDMG() throws {

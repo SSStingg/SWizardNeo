@@ -126,7 +126,7 @@ struct GitHubRelease: Decodable, Sendable {
 
     var version: SemanticVersion? { SemanticVersion(tagName) }
 
-    /// 选可安装资产：优先 macOS zip，其次任意 zip，再 dmg；校验文件等一律跳过。
+    /// 选可安装资产：优先 macOS dmg，其次任意 dmg，再 zip；校验文件等一律跳过。
     var installableAsset: Asset? {
         let zips = assets.filter { $0.name.lowercased().hasSuffix(".zip") }
         let dmgs = assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
@@ -134,7 +134,7 @@ struct GitHubRelease: Decodable, Sendable {
             candidates.first { $0.name.lowercased().contains("macos") }
                 ?? candidates.first
         }
-        return preferMacOS(zips) ?? preferMacOS(dmgs)
+        return preferMacOS(dmgs) ?? preferMacOS(zips)
     }
 
     /// 有比当前版本新、且带可安装资产的 Release 才算有更新。
