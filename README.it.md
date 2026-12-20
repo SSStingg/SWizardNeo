@@ -127,4 +127,4 @@ Un ringraziamento speciale al progetto originale [Flagrare/swizard](https://gith
 
 ## Licenza
 
-Licenza MIT.
+Licenza GNU GPL v3.

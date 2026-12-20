@@ -127,4 +127,4 @@ Besonderer Dank an das Upstream-Projekt [Flagrare/swizard](https://github.com/Fl
 
 ## Lizenz
 
-[MIT License](LICENSE)
+[GNU General Public License v3.0](LICENSE)

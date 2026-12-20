@@ -129,6 +129,6 @@ brew install libusb libmtp pkg-config
 
 ## الترخيص
 
-ترخيص MIT.
+ترخيص GNU GPL v3.
 
 </div>

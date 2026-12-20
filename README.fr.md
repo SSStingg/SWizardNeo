@@ -127,4 +127,4 @@ Un grand merci au projet en amont [Flagrare/swizard](https://github.com/Flagrare
 
 ## Licence
 
-Licence MIT.
+Licence GNU GPL v3.

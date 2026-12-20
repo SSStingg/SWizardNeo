@@ -127,4 +127,4 @@ brew install libusb libmtp pkg-config
 
 ## 授權
 
-[MIT License](LICENSE)
+[GNU General Public License v3.0](LICENSE)
