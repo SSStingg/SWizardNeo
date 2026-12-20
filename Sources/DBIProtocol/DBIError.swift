@@ -7,6 +7,8 @@ public enum DBIError: LocalizedError, Equatable {
     case unknownCommand(UInt32)
     case unknownCommandType(UInt32)
     case invalidPayloadSize(Int)
+    /// Switch 回的不是预期命令的 ACK，协议流已错位。
+    case invalidAck(DBICommand)
     case fileNameDecodingFailed
     /// 重连后 Switch 长时间不发任何命令：判失败，不无限等待。
     case inactivityTimeout
@@ -25,6 +27,8 @@ public enum DBIError: LocalizedError, Equatable {
             trf("未知的 DBI 命令类型：{0}", type)
         case .invalidPayloadSize(let size):
             trf("数据载荷大小无效：{0} 字节", size)
+        case .invalidAck(let command):
+            trf("Switch 应答无效：预期 {0} 命令的 ACK，协议流可能已错位", command)
         case .fileNameDecodingFailed:
             tr("无法将文件名解码为 UTF-8")
         case .abortedByUser:

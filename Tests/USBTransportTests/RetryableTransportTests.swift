@@ -6,15 +6,17 @@ final class RetryableTransportTests: XCTestCase {
 
     // MARK: - Read retry behavior
 
-    func testReadRetriesOnTimeoutThenSucceeds() async throws {
+    func testReadDoesNotRetryWholeBufferOnTimeout() async {
         let inner = FailableMockTransport(failureCount: 2, failureError: USBError.timeout)
         let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0) // no delay for tests
         let transport = RetryableTransport(inner: inner, policy: policy)
 
-        let data = try await transport.read(maxLength: 16)
-
-        XCTAssertEqual(data, inner.successData)
-        XCTAssertEqual(inner.totalReadAttempts, 3) // 2 failures + 1 success
+        do {
+            _ = try await transport.read(maxLength: 16)
+            XCTFail("Should have thrown")
+        } catch {
+            XCTAssertEqual(inner.totalReadAttempts, 1) // 可能已消费部分字节，整段重读会错位
+        }
     }
 
     func testReadDoesNotRetryOnFatalError() async {
@@ -37,10 +39,10 @@ final class RetryableTransportTests: XCTestCase {
 
         do {
             _ = try await transport.read(maxLength: 16)
-            XCTFail("Should have thrown after max attempts")
+            XCTFail("Should have thrown")
         } catch let error as USBError {
             XCTAssertEqual(error, .timeout)
-            XCTAssertEqual(inner.totalReadAttempts, 3)
+            XCTAssertEqual(inner.totalReadAttempts, 1)
         } catch {
             XCTFail("Unexpected error type: \(error)")
         }
@@ -64,7 +66,7 @@ final class RetryableTransportTests: XCTestCase {
 
     // MARK: - Stall recovery
 
-    func testStallRecoveryCalledOnPipeError() async throws {
+    func testStallRecoveryCalledOnPipeError() async {
         let inner = FailableMockTransport(
             failureCount: 1,
             failureError: USBError.transferFailed(-9) // PIPE
@@ -76,12 +78,12 @@ final class RetryableTransportTests: XCTestCase {
             stallRecoveryCalled = true
         }
 
-        _ = try await transport.read(maxLength: 16)
+        _ = try? await transport.read(maxLength: 16)
 
         XCTAssertTrue(stallRecoveryCalled)
     }
 
-    func testStallRecoveryNotCalledOnTimeout() async throws {
+    func testStallRecoveryNotCalledOnTimeout() async {
         let inner = FailableMockTransport(failureCount: 1, failureError: USBError.timeout)
         let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
 
@@ -90,7 +92,7 @@ final class RetryableTransportTests: XCTestCase {
             stallRecoveryCalled = true
         }
 
-        _ = try await transport.read(maxLength: 16)
+        _ = try? await transport.read(maxLength: 16)
 
         XCTAssertFalse(stallRecoveryCalled)
     }

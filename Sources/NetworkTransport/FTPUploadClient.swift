@@ -258,11 +258,13 @@ private final class FTPUploadSession: @unchecked Sendable {
         setTimeouts(dataFD, recv: 30, send: 120)
 
         do {
-            // STOR 一发出 DBI 就可能开始收文件：从这里起
+            // STOR 一发出 DBI 就可能开始收文件：发送成功后、
+            // 等 150 之前就标记传输已开始——等 150 期间取消
+            // 也要走 ABOR 通知 DBI，不能等 150 到了才标记。
             // 任何异常收尾都走 RST（见 catch）。
             try sendCommand("STOR \(file.lastPathComponent)")
-            try expectReply(codes: [150, 125], stage: tr("开始上传"))
             registry.markTransferStarted()
+            try expectReply(codes: [150, 125], stage: tr("开始上传"))
 
             try sendFile(dataFD: dataFD, fileSize: fileSize)
             // 取消序列已摘走并 RST 数据 fd 时不再 shutdown，
@@ -308,7 +310,11 @@ private final class FTPUploadSession: @unchecked Sendable {
 
         while sent < fileSize {
             if registry.isCancelled { throw CancellationError() }
-            let chunk = handle.readData(ofLength: 256 * 1024)
+            // 末块只读剩余字节：文件上传中变大时，整块读会
+            // 把超出 fileSize 的字节也发过去，DBI 收到的
+            // 文件与进度总量对不上（截断/变长都算坏包）。
+            let wanted = min(UInt64(256 * 1024), fileSize - sent)
+            let chunk = handle.readData(ofLength: Int(wanted))
             if chunk.isEmpty { break }
             try sendAll(dataFD, data: chunk)
             sent += UInt64(chunk.count)
@@ -334,6 +340,13 @@ private final class FTPUploadSession: @unchecked Sendable {
         guard sent >= fileSize else {
             throw FTPUploadError.transferFailed(
                 trf("本地文件只读到 {0}/{1} 字节，文件可能已被移动或删除", sent, fileSize))
+        }
+        // 探读 1 字节：还能读到说明文件在上传中变大了，
+        // 已发的是旧大小的截断版，不能当完整文件收尾；
+        // 抛错走异常 RST 收尾，DBI 丢弃截断包。
+        if !handle.readData(ofLength: 1).isEmpty {
+            throw FTPUploadError.transferFailed(
+                tr("本地文件在上传中变大了，已中止传输，请确认文件写完后重试"))
         }
     }
 

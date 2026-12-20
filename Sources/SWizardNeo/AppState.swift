@@ -154,6 +154,17 @@ final class AppState {
         // 每次打开默认 MTP 模式，不恢复上次模式。
         self.coordinator.transportMode = .mtp
 
+        // 更新与传输互斥：传输忙碌探针注入 AppUpdate，更新入口与
+        // 重启前都查它；反向由 startInstallation 查 appUpdate.isUpdating。
+        appUpdate.isTransferBusy = { [weak self] in
+            guard let self else { return false }
+            return self.coordinator.state.isBusy
+                || fileManager.isTransferring
+                || hekateUSB.isTransferring
+                || isStartingInstallation
+                || isSwitchingMode
+        }
+
         // FTP 取消/失败后失效已连接状态：取消已用 ABOR +
         // 强制重置连接通知 DBI 退出安装，但旧连接已断，
         // 解锁地址前仍须点连接探活确认就绪，不能留着假
@@ -212,7 +223,9 @@ final class AppState {
     func startInstallation() {
         // 同步占位防双启动：suspend 等待期间重复点击直接忽略，
         // coordinator 内部还有状态占位双保险。
-        guard !isStartingInstallation, !coordinator.state.isBusy else { return }
+        // 模式切换收尾中、应用更新中同样禁安装入口（与更新互斥）。
+        guard !isStartingInstallation, !isSwitchingMode,
+              !appUpdate.isUpdating, !coordinator.state.isBusy else { return }
         isStartingInstallation = true
         Task { [weak self] in
             guard let self else { return }
@@ -229,6 +242,8 @@ final class AppState {
                 modeTransitionTask = suspendTask
                 await suspendTask.value
             }
+            // suspend 等待期间若已确认切模式或开始更新，不再启动安装
+            guard !isSwitchingMode, !appUpdate.isUpdating else { return }
             coordinator.startInstallation()
         }
     }
@@ -575,7 +590,9 @@ final class AppState {
         guard mode != coordinator.transportMode else { return }
         // 安装 busy（含 connecting/connected）时模式锁定，
         // 与界面禁用口径统一；先取消安装再切。
-        guard !coordinator.state.isBusy else { return }
+        // 安装启动占位期间（suspend 等待中）同样锁定，
+        // 否则切模式的 resume 会与安装的 suspend 抢设备。
+        guard !coordinator.state.isBusy, !isStartingInstallation else { return }
         if isSwitchingMode {
             // 收尾等待中改目标：更新待切换目标，不另起一轮
             pendingSwitch = .transportMode(mode)

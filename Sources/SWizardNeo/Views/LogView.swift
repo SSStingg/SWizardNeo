@@ -48,7 +48,9 @@ struct LogView: View {
                 }
                 .padding(12)
             }
-            .onChange(of: entries.count) {
+            // 监听末条 id 而非 count：日志达上限截断后 count 不变，
+            // 新日志进来也要滚动到底。
+            .onChange(of: entries.last?.id) {
                 if let last = filteredEntries.last {
                     withAnimation(.easeOut(duration: 0.2)) {
                         proxy.scrollTo(last.id, anchor: .bottom)

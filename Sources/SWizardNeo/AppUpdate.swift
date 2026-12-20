@@ -190,6 +190,10 @@ final class AppUpdateState {
 
     var isUpdating: Bool { phase != .idle }
 
+    /// 传输忙碌探针（AppState 注入）：更新入口与重启前都查，
+    /// 传输中不开始更新、不自动重启，避免重启掐断传输。
+    @ObservationIgnored var isTransferBusy: @MainActor () -> Bool = { false }
+
     init(currentVersion: SemanticVersion = AppVersionInfo.semantic) {
         self.currentVersion = currentVersion
     }
@@ -226,6 +230,11 @@ final class AppUpdateState {
         guard phase == .idle, let release = availableRelease,
               let asset = release.installableAsset,
               let targetVersion = release.version else { return }
+        // 与传输互斥：传输中不开始更新（下载完还要重启，会掐断传输）
+        guard !isTransferBusy() else {
+            updateError = tr("正在传输中，等传输结束后再更新。")
+            return
+        }
         updateError = nil
         phase = .downloading
         Task { [weak self] in
@@ -236,6 +245,13 @@ final class AppUpdateState {
                     try Self.install(packageURL: packageURL,
                                      expectedVersion: targetVersion)
                 }.value
+                // 重启前再查 busy：下载/安装期间可能新起了文件传输，
+                // 此时不自动重启（新版已装好，手动重启即可生效）。
+                if self?.isTransferBusy() == true {
+                    self?.phase = .idle
+                    self?.updateError = tr("新版已安装，正在传输中未自动重启；传输结束后请手动重启应用。")
+                    return
+                }
                 Self.relaunchInstalledApp()
             } catch {
                 self?.phase = .idle
@@ -302,10 +318,7 @@ final class AppUpdateState {
         try runProcess("/usr/bin/hdiutil",
                        ["attach", dmgURL.path, "-nobrowse", "-readonly",
                         "-mountpoint", mountPoint.path])
-        defer {
-            _ = try? runProcess("/usr/bin/hdiutil",
-                                ["detach", mountPoint.path, "-force"])
-        }
+        defer { detachMountPoint(mountPoint) }
         guard let found = findAppBundle(in: mountPoint) else {
             throw AppUpdateError.appNotFoundInPackage
         }
@@ -313,6 +326,21 @@ final class AppUpdateState {
         let copied = workDirectory.appendingPathComponent("SWizardNeo.app")
         try runProcess("/usr/bin/ditto", [found.path, copied.path])
         return copied
+    }
+
+    /// 卸载 DMG 挂载点：detach 失败不留挂载，diskutil 强卸兜底后再试一次。
+    /// 否则后续删临时目录会撞上仍挂着的只读卷，挂载与临时目录一起泄漏。
+    nonisolated private static func detachMountPoint(_ mountPoint: URL) {
+        if (try? runProcess("/usr/bin/hdiutil",
+                            ["detach", mountPoint.path, "-force"])) != nil {
+            return
+        }
+        if (try? runProcess("/usr/sbin/diskutil",
+                            ["unmount", "force", mountPoint.path])) != nil {
+            return
+        }
+        _ = try? runProcess("/usr/bin/hdiutil",
+                            ["detach", mountPoint.path, "-force"])
     }
 
     /// 在目录里找 SWizardNeo.app（顶层优先，其次一层子目录，
@@ -388,21 +416,38 @@ final class AppUpdateState {
             try? fm.removeItem(at: backup)
         } catch {
             try? fm.removeItem(at: staging)
-            if let updateError = error as? AppUpdateError {
+            // 补全回滚：旧版已挪成备份、新版没到位时把备份挪回原位
+            // （内层已恢复则 target 存在，此处不重复动）。
+            // 恢复仍失败则保留备份不删，并在错误里给出路径供手动恢复。
+            var detail = error.localizedDescription
+            var restoreFailed = false
+            if fm.fileExists(atPath: backup.path),
+               !fm.fileExists(atPath: target.path) {
+                do {
+                    try fm.moveItem(at: backup, to: target)
+                } catch {
+                    restoreFailed = true
+                    detail += trf("；旧版备份保留在 {0}，可手动恢复", backup.path)
+                }
+            }
+            if !restoreFailed, let updateError = error as? AppUpdateError {
                 throw updateError
             }
-            throw AppUpdateError.replaceFailed(
-                detail: error.localizedDescription)
+            throw AppUpdateError.replaceFailed(detail: detail)
         }
     }
 
     /// 等当前进程退出后再打开新版，避免新旧实例撞车。
+    /// 按 PID 轮询退出（上限 30 秒，超时也打开，避免永不重启）。
     private static func relaunchInstalledApp() {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = [
-            "-c", "sleep 1; /usr/bin/open \"$1\"",
-            "swizardneo-relaunch", AppVersionInfo.installedAppURL.path
+            "-c",
+            "i=0; while kill -0 \"$2\" 2>/dev/null && [ \"$i\" -lt 300 ]; "
+                + "do sleep 0.1; i=$((i+1)); done; /usr/bin/open \"$1\"",
+            "swizardneo-relaunch", AppVersionInfo.installedAppURL.path,
+            String(ProcessInfo.processInfo.processIdentifier)
         ]
         try? process.run()
         NSApplication.shared.terminate(nil)

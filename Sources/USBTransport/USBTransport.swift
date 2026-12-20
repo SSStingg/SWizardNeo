@@ -130,9 +130,11 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     /// 强制拆除 gadget：先 SET_CONFIGURATION 0 去配置
     /// （端点消失，最接近拔线；单纯 reset 在 macOS 上
     /// 系统自动恢复配置，DBI 感知不到断开、继续等
-    /// 数据，真机反复卡住），再 reset。reset 返回
-    /// NOT_FOUND 表示设备已重新枚举，同样算通知成功。
-    /// 失败再开独立 context 重试，共 3 次。
+    /// 数据，真机反复卡住），再 reset。成功判据只认去配置
+    /// 成功或 reset 返回 NOT_FOUND（设备已重新枚举）：
+    /// reset 单独成功不算——macOS 会自动恢复配置，DBI
+    /// 感知不到，报成功就是假通知。失败再开独立
+    /// context 重试，共 3 次。
     private func resetDevice() -> Bool {
         if let current = acquireHandle() {
             // 借用期间 cleanup 只退役不 close，reset 不会
@@ -140,7 +142,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
             defer { releaseHandle() }
             let unconfigure = libusb_set_configuration(current, 0)
             let reset = libusb_reset_device(current)
-            if unconfigure == 0 || reset == 0
+            if unconfigure == 0
                 || reset == LIBUSB_ERROR_NOT_FOUND.rawValue {
                 return true
             }
@@ -155,7 +157,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
             let unconfigure = libusb_set_configuration(dev, 0)
             let reset = libusb_reset_device(dev)
             libusb_close(dev)
-            if unconfigure == 0 || reset == 0
+            if unconfigure == 0
                 || reset == LIBUSB_ERROR_NOT_FOUND.rawValue {
                 return true
             }
@@ -177,31 +179,114 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                     return
                 }
                 defer { self.releaseHandle() }
-
-                var buffer = [UInt8](repeating: 0, count: maxLength)
-                var transferred: Int32 = 0
-
-                let result = libusb_bulk_transfer(
-                    handle,
-                    self.endpoints.inEndpoint,
-                    &buffer,
-                    Int32(maxLength),
-                    &transferred,
-                    self.timeout
-                )
-
-                if flag.isCancelled {
-                    continuation.resume(throwing: CancellationError())
-                } else if result == LIBUSB_ERROR_TIMEOUT.rawValue {
-                    continuation.resume(throwing: USBError.timeout)
-                } else if result == LIBUSB_ERROR_NO_DEVICE.rawValue {
-                    continuation.resume(throwing: USBError.disconnected)
-                } else if result < 0 {
-                    continuation.resume(throwing: USBError.transferFailed(result))
-                } else {
-                    let count = max(0, min(Int(transferred), maxLength))
-                    continuation.resume(returning: Data(buffer[0..<count]))
+                guard maxLength > 0 else {
+                    continuation.resume(returning: Data())
+                    return
                 }
+                let inEndpoint = self.endpoints.inEndpoint
+
+                // 累积读满 maxLength 才返回：单次 bulk 只回一部分
+                // 是常态，旧版把短读直接交上层，头部/载荷被截断
+                // 后协议流错位。已收字节绝不丢弃重读——丢了下一
+                // 次读就从半截头部中间开始，再也对不齐。
+                var buffer = [UInt8](repeating: 0, count: maxLength)
+                var offset = 0
+                var stallCount = 0
+                var pipeCount = 0
+
+                while offset < maxLength {
+                    if flag.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    var transferred: Int32 = 0
+                    let remaining = maxLength - offset
+                    let result = buffer.withUnsafeMutableBufferPointer { buf in
+                        libusb_bulk_transfer(
+                            handle,
+                            inEndpoint,
+                            buf.baseAddress! + offset,
+                            Int32(remaining),
+                            &transferred,
+                            self.timeout
+                        )
+                    }
+                    if flag.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    // 超时/PIPE 也可能已收一部分，先记账再判去留。
+                    let count = max(0, min(Int(transferred), remaining))
+                    offset += count
+
+                    if result == LIBUSB_ERROR_TIMEOUT.rawValue {
+                        if count > 0 {
+                            // 有进展续读剩余部分，不整段重来。
+                            stallCount = 0
+                            pipeCount = 0
+                            continue
+                        }
+                        if offset == 0 {
+                            // 零进展超时：一个字节没消费，上层
+                            // （会话空等循环）可安全重试。
+                            continuation.resume(throwing: USBError.timeout)
+                            return
+                        }
+                        // 已收半截又停滞：丢弃必错位，只能继续等；
+                        // 连续约 30 秒零进展才判超时（取消标志
+                        // 每轮都查，用户取消不等满）。
+                        stallCount += 1
+                        if stallCount >= 30 {
+                            continuation.resume(throwing: USBError.timeout)
+                            return
+                        }
+                        continue
+                    }
+                    if result == LIBUSB_ERROR_PIPE.rawValue {
+                        // 端点 stall：就地 clearHalt 后续读剩余，
+                        // 不抛给上层整段重试（已收部分会错位）。
+                        // 已在 usbQueue 上，直接调 libusb，
+                        // 不能走异步入队的 clearHalt()。
+                        if count > 0 {
+                            stallCount = 0
+                            pipeCount = 0
+                        }
+                        pipeCount += 1
+                        guard pipeCount <= 3 else {
+                            continuation.resume(
+                                throwing: USBError.transferFailed(result))
+                            return
+                        }
+                        libusb_clear_halt(handle, inEndpoint)
+                        continue
+                    }
+                    if result == LIBUSB_ERROR_NO_DEVICE.rawValue {
+                        continuation.resume(throwing: USBError.disconnected)
+                        return
+                    }
+                    if result < 0 {
+                        continuation.resume(
+                            throwing: USBError.transferFailed(result))
+                        return
+                    }
+                    // 成功但零进展：原地续读只会打转，按超时抛；
+                    // 已收半截时同停滞处理，连续 30 次才放弃。
+                    guard count > 0 else {
+                        if offset == 0 {
+                            continuation.resume(throwing: USBError.timeout)
+                            return
+                        }
+                        stallCount += 1
+                        if stallCount >= 30 {
+                            continuation.resume(throwing: USBError.timeout)
+                            return
+                        }
+                        continue
+                    }
+                    stallCount = 0
+                    pipeCount = 0
+                }
+                continuation.resume(returning: Data(buffer))
             }
             }
         } onCancel: {
@@ -276,9 +361,10 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         return
                     }
 
-                    // transferred==0 且无错误：再循环也是原地打转，必须判错
+                    // transferred==0 且无错误：零进展，再循环也是
+                    // 原地打转，按超时判错（与 read 零进展一致）。
                     guard transferred > 0 else {
-                        continuation.resume(throwing: USBError.transferFailed(result))
+                        continuation.resume(throwing: USBError.timeout)
                         return
                     }
                     stallCount = 0

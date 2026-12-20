@@ -1297,7 +1297,9 @@ static void cmd_mkdir(uint64_t id, uint32_t sid, uint32_t parent_id,
 /*
  * 删除远端半成品（取消上传后清理）：优先按已知 item_id 并核对
  * 所属 storage/parent/文件名，核对不上再按名在父目录里找。
- * 返回 1 已删除、0 未找到（可能已被 DBI 消费）、-1 删除失败。
+ * 返回 1 已删除、0 未找到（可能已被 DBI 消费）、
+ * 2 同名的是目录（不是半成品文件，上层按未找到处理，
+ * 绝不报删除失败、更不许删目录）、-1 删除失败。
  * 调用期间看门狗应处于抑制状态（取消标志仍置位）。
  */
 static int delete_remote_partial(uint32_t sid, uint32_t parent_id,
@@ -1323,7 +1325,7 @@ static int delete_remote_partial(uint32_t sid, uint32_t parent_id,
         int rc = find_in_parent(sid, parent_id, name, &target, &is_dir,
                                 NULL, NULL, 0);
         if (rc <= 0) return rc == 0 ? 0 : -1;
-        if (is_dir) return -1;
+        if (is_dir) return 2; /* 同名目录：独立码，上层按未找到处理 */
     }
     clear_errorstack();
     begin_blocking();
@@ -1438,6 +1440,7 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
             int partial = delete_remote_partial(sid, parent_id, name, new_id);
             g_watchdog_suppressed = 0;
             g_suppress_hard_deadline_ms = 0;
+            /* partial==2 同名目录按未找到处理，不报删除失败 */
             send_error(id, "CANCELLED", "上传已取消。%s%s%s",
                        replaced ? "注意：原文件已在覆盖前删除。" : "",
                        partial < 0 ? "已落地文件删除失败，请手动删除。" : "",
@@ -1477,6 +1480,7 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
                        replaced ? "注意：原文件已在覆盖前删除。" : "");
             return;
         }
+        /* partial==2 同名目录按未找到处理，不报留有半成品 */
         send_error(id, "CANCELLED", "上传已取消。%s%s%s",
                    replaced ? "注意：原文件已在覆盖前删除。" : "",
                    partial < 0 || !recovered
@@ -1523,7 +1527,11 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
                replaced ? "。注意：原文件已在覆盖前删除。" : "",
                partial < 0
                    ? "远端可能留有半成品文件，请刷新后手动删除。"
-                   : "已清理远端半成品并恢复连接。",
+                   : partial == 1
+                       ? "已清理远端半成品并恢复连接。"
+                       /* 0 未找到 / 2 同名目录：都按未找到处理，
+                        * 不冒称已清理。 */
+                       : "远端未找到半成品文件，连接已恢复。",
                is_install
                    ? "安装入口已接收的游戏包可能已开始安装，请以 Switch 显示为准。" : "");
 }

@@ -1,9 +1,10 @@
 import Foundation
 import DBIProtocol
 
-/// Decorator: wraps any TransportProtocol with retry logic + stall recovery.
+/// Decorator: wraps any TransportProtocol with stall recovery.
 /// Does not modify the inner transport (Open/Closed Principle).
-/// Retries only on errors classified as retryable by USBError.isRetryable.
+/// 读写都不整段重试（理由见 read/write）；policy 保留作
+/// 接口兼容，USBTransport 内部已做超时续读/PIPE 恢复。
 public final class RetryableTransport: TransportProtocol, @unchecked Sendable {
     private let inner: any TransportProtocol
     private let policy: RetryPolicy
@@ -32,8 +33,17 @@ public final class RetryableTransport: TransportProtocol, @unchecked Sendable {
     }
 
     public func read(maxLength: Int) async throws -> Data {
-        try await withRetry { [inner] in
-            try await inner.read(maxLength: maxLength)
+        // 读不整段重试：失败时可能已消费一部分字节（半截
+        // 头部/载荷），从头重读必然与协议流错位。超时续读、
+        // PIPE clearHalt 续读已在 USBTransport.read 内部
+        // 完成；这里只做 stall 恢复后把错误抛给上层重连，
+        // 与 write 同理。零进展超时由会话空等循环重试，
+        // 那时一个字节都没消费，重读是安全的。
+        do {
+            return try await inner.read(maxLength: maxLength)
+        } catch let error as USBError where error.requiresStallRecovery {
+            onStallRecovery?()
+            throw error
         }
     }
 
@@ -46,38 +56,5 @@ public final class RetryableTransport: TransportProtocol, @unchecked Sendable {
             onStallRecovery?()
             throw error
         }
-    }
-
-    // MARK: - Private
-
-    private func withRetry<T>(_ operation: @escaping () async throws -> T) async throws -> T {
-        var lastError: any Error = USBError.timeout
-
-        for attempt in 0..<policy.maxAttempts {
-            do {
-                return try await operation()
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch let error as USBError {
-                lastError = error
-
-                if Task.isCancelled { throw CancellationError() }
-                guard error.isRetryable else { throw error }
-
-                if error.requiresStallRecovery {
-                    onStallRecovery?()
-                }
-
-                if attempt < policy.maxAttempts - 1 {
-                    let delay = policy.delay(forAttempt: attempt)
-                    if delay > 0 {
-                        // 退避等待可取消：取消后立即停，不再发起下一次尝试
-                        try await Task.sleep(for: .seconds(delay))
-                    }
-                }
-            }
-        }
-
-        throw lastError
     }
 }

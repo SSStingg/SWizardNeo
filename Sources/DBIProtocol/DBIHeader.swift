@@ -41,6 +41,15 @@ public struct DBIHeader: Equatable, Sendable {
         self.dataSize = size
     }
 
+    /// 校验 Switch 回的 ACK：只认 commandType=.ack 且命令匹配。
+    /// 不验 dataSize——DBI 回填的值不统一（0 或应答大小都有），
+    /// 拿它当判据会误杀正常会话；类型/命令对不上才是真错位。
+    public func validateAck(for expected: DBICommand) throws {
+        guard commandType == .ack, commandID == expected else {
+            throw DBIError.invalidAck(expected)
+        }
+    }
+
     /// Encode to 16 bytes for sending over USB.
     public func encoded() -> Data {
         var data = Data(capacity: DBIConstants.headerSize)

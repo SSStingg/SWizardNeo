@@ -34,11 +34,15 @@ public final class FileServer: FileServing, @unchecked Sendable {
 
         do {
             let handle = try FileHandle(forReadingFrom: url)
-            defer { handle.closeFile() }
+            defer { try? handle.close() }
 
-            handle.seek(toFileOffset: offset)
-            let data = handle.readData(ofLength: Int(size))
-            return data
+            // throwing 版 seek/read：旧版非 throwing API 出错
+            // 抛 ObjC 异常直接崩进程，没法转成 InstallError。
+            // EOF 语义不变：offset 在文件尾/尾后或 size 超出
+            // 剩余时，read(upToCount:) 回 nil/短数据，照旧
+            // 返回短读（DBI 靠应答头实际长度判断）。
+            try handle.seek(toOffset: offset)
+            return try handle.read(upToCount: Int(size)) ?? Data()
         } catch {
             throw InstallError.fileReadFailed(fileName, error)
         }

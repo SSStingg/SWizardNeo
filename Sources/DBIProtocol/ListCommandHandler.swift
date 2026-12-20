@@ -24,7 +24,9 @@ public struct ListCommandHandler: DBICommandHandler {
         )
         try await transport.write(response.encoded())
 
-        _ = try await transport.read(maxLength: DBIConstants.headerSize)
+        // 验 ACK 类型/命令（不验 dataSize），错位就别再发数据。
+        let ackData = try await transport.read(maxLength: DBIConstants.headerSize)
+        try DBIHeader(from: ackData).validateAck(for: .list)
 
         try await transport.write(fileListData)
 

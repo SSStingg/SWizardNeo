@@ -723,6 +723,18 @@ final class MTPFileManagerState {
         }
         if isBusyOperation {
             log(tr("传输取消后长时间未收尾，已强制清掉传输状态。"), level: .warning)
+            // 弹窗与排队批一并清掉：旧操作迟到收尾/用户事后点
+            // 旧弹窗，都不许拿陈旧 item_id 在新会话里继续传/删。
+            batchCancelRequested = true
+            deleteCancelRequested = true
+            discardPendingUploads(status: .cancelled)
+            resolveConflict(.stop)
+            resolveConfirm(false)
+            deletePrompt = nil
+            deleteOperationGeneration = nil
+            namePrompt = nil
+            uploadSummaryPrompt = nil
+            daemon.cancelCurrent()
             operationGeneration += 1 // 旧操作收尾不再碰状态
             finishTransferOperation()
         }
@@ -789,6 +801,10 @@ final class MTPFileManagerState {
         items = []
         selection = []
         isListing = false
+        listingToken = UUID() // 在途列目录的流式追加全部作废
+        // 排队批锁定的子目录 parentID 跨会话已陈旧：作废标失败，
+        // 重连后绝不拿旧 ID 传（根目录批 ID 稳定，可保留）。
+        discardPendingUploads(status: .failed, staleParentOnly: true)
         // 传输中设备消失：只发取消，不提前清 busy——旧操作还在收尾，
         // 提前解锁会让新操作与它并发。操作自己的 defer 负责清状态。
         batchCancelRequested = true
@@ -993,11 +1009,20 @@ final class MTPFileManagerState {
                 }
             }
         } catch {
-            if listingToken == token, connectGeneration == generation {
-                let message = (error as? MTPDaemonError)?.message ?? error.localizedDescription
+            let daemonError = error as? MTPDaemonError
+            let isCurrentListing = listingToken == token
+            if daemonError?.isDeviceGone == true, isCurrentListing {
+                // 设备消失时连接代次可能已被 handleDeviceGone/quit
+                // 推进：只要 token 没被新列目录接管，就清 isListing
+                // 并作废 token，防 isListing 卡死、迟到条目串入。
+                isListing = false
+                listingToken = UUID()
+            }
+            if isCurrentListing, connectGeneration == generation {
+                let message = daemonError?.message ?? error.localizedDescription
                 errorMessage = message
                 log(trf("列目录失败：{0}", message), level: .error)
-                if (error as? MTPDaemonError)?.isDeviceGone == true {
+                if daemonError?.isDeviceGone == true {
                     clearDeviceDetailData()
                     phase = .failed(message)
                 }
@@ -1029,9 +1054,11 @@ final class MTPFileManagerState {
     /// 已全选时取消全选（可见项全清，含手动勾的保留文件夹）。
     func toggleSelectAllVisible() {
         let selectable = selectableVisibleItems
-        guard !selectable.isEmpty else { return }
         let targets = selectAllVisibleItems
-        if visibleSelectionState == .all || targets.isEmpty {
+        // 全选目标为空（只剩保留文件夹等）：不动作，
+        // 绝不把手动勾选当「取消全选」清掉。
+        guard !selectable.isEmpty, !targets.isEmpty else { return }
+        if visibleSelectionState == .all {
             selection.subtract(selectable.map(\.id))
         } else {
             selection.formUnion(targets.map(\.id))
@@ -1114,17 +1141,37 @@ final class MTPFileManagerState {
         cancelCurrentOperation()
     }
 
-    func cancelCurrentOperation() {
-        // 取消即取消整个队列：排队批不再传，逐项标已取消。
-        if !pendingUploads.isEmpty {
-            let pendingIDs = Set(pendingUploads.flatMap(\.queueIDs))
-            pendingUploads = []
+    /// 作废排队批并逐项标状态。staleParentOnly 时只作废锁定了
+    /// 子目录/文件夹目标的批（其 parentID 跨会话陈旧），根目录批
+    /// （parentID 为稳定根 ID、无文件夹目标）保留待重连后继续。
+    @discardableResult
+    private func discardPendingUploads(
+        status: UploadQueueItem.Status,
+        staleParentOnly: Bool = false
+    ) -> Int {
+        var kept: [PendingUpload] = []
+        var discarded = 0
+        for pending in pendingUploads {
+            if staleParentOnly, pending.folder == nil,
+               pending.pathNames.isEmpty,
+               pending.parentID == MTPDaemonCodec.rootParentID {
+                kept.append(pending)
+                continue
+            }
+            discarded += 1
             for index in uploadQueue.indices
-            where pendingIDs.contains(uploadQueue[index].id)
+            where pending.queueIDs.contains(uploadQueue[index].id)
                 && uploadQueue[index].status == .waiting {
-                uploadQueue[index].status = .cancelled
+                uploadQueue[index].status = status
             }
         }
+        pendingUploads = kept
+        return discarded
+    }
+
+    func cancelCurrentOperation() {
+        // 取消即取消整个队列：排队批不再传，逐项标已取消。
+        discardPendingUploads(status: .cancelled)
         batchCancelRequested = true
         deleteCancelRequested = true
         daemon.cancelCurrent()
@@ -1423,7 +1470,9 @@ final class MTPFileManagerState {
                 collected = items
             } else {
                 let collector = DaemonItemCollector()
-                _ = try? await daemon.list(storageID: storage.id, parentID: parentID) { item in
+                // 列目录失败必须上抛：吞掉错误会把「读不到」当空目录，
+                // 冲突判断全漏，同名文件直接撞守护进程 EXISTS。
+                _ = try await daemon.list(storageID: storage.id, parentID: parentID) { item in
                     collector.append(item)
                 }
                 // 列目录 await 期间被取消：不许再往下走到上传
@@ -1528,7 +1577,10 @@ final class MTPFileManagerState {
                     }
                     switch decision {
                     case .stop:
+                        // 停止即停整个队列：排队批一并作废标已取消，
+                        // 绝不只停本批、下一批又自己传起来。
                         batchCancelRequested = true
+                        discardPendingUploads(status: .cancelled)
                         noteQueueJob(job, .cancelled)
                         continue
                     case .skip:
@@ -1554,6 +1606,9 @@ final class MTPFileManagerState {
                 }
                 let stagingName = "upload-\(UUID().uuidString)"
                 let stagedURL = staging.appendingPathComponent(stagingName)
+                // defer 必须在拷贝前登记：拷贝失败/中途取消时
+                // 半成品暂存文件也要清掉，绝不漏在暂存目录。
+                defer { try? FileManager.default.removeItem(at: stagedURL) }
                 transfer = TransferState(title: trf("正在准备 {0}…", remoteName),
                                          sent: batchCompletedBytes,
                                          total: batchTotalBytes,
@@ -1561,7 +1616,6 @@ final class MTPFileManagerState {
                 try await Task.detached {
                     try FileManager.default.copyItem(at: job.source, to: stagedURL)
                 }.value
-                defer { try? FileManager.default.removeItem(at: stagedURL) }
                 // 暂存拷贝期间用户可能已取消：拷贝完先查取消再上传，
                 // 绝不把已取消的文件又传上去。
                 try checkOperationCurrent(generation)
@@ -1613,6 +1667,13 @@ final class MTPFileManagerState {
                         clearDeviceDetailData()
                         storages = []
                         items = []
+                        // 重连后 item_id 全变：排队批里锁定的子目录
+                        // parentID 已陈旧，作废标失败，绝不拿旧 ID 传。
+                        if discardPendingUploads(status: .failed,
+                                                 staleParentOnly: true) > 0 {
+                            log(tr("设备已断开，排队中锁定子目录的上传已作废，请重连后重新拖放。"),
+                                level: .warning)
+                        }
                         reconnectAfterCancel = daemon.isRunning
                             && !autoReconnectSuppressed
                             && generation == operationGeneration
@@ -1660,8 +1721,14 @@ final class MTPFileManagerState {
             log(trf("上传完成：成功 {0}，跳过 {1}，失败 {2}。", succeeded, skipped, failed),
                 level: failed > 0 ? .warning : .info)
         }
-        // 先清传输状态再刷新列表：刷新慢/卡住也不能让界面停在「正在传输」
-        finishTransferOperation(generation: generation)
+        // 先清传输显示再刷新列表：刷新慢/卡住也不能让界面停在
+        // 「正在传输」；但 busy 保留到刷新/重连完成才由 defer
+        // 释放——批间窗口不许导航/删除/新操作插进来与下一批并发。
+        transfer = nil
+        isCancellingTransfer = false
+        cancelTransferPrompt = false
+        // 已被强制接管（suspend 超时等）的旧批不许再刷新/重连。
+        guard generation == operationGeneration else { return }
         if reconnectAfterCancel, !autoReconnectSuppressed {
             // 取消后会话恢复失败但守护进程还在：自动重连恢复浏览，
             // 不用再输管理员密码；设备不在时 connect 前置检测会

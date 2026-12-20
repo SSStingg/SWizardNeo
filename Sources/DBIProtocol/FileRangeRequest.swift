@@ -7,14 +7,17 @@ public struct FileRangeRequest: Equatable, Sendable {
     public let rangeOffset: UInt64
     public let fileName: String
 
-    static let minimumPayloadSize = 16 // 4 + 8 + 4
+    static let minimumPayloadSize = DBIConstants.minFileRangePayloadSize // 4 + 8 + 4
 
     public init(from data: Data) throws {
         guard data.count >= Self.minimumPayloadSize else {
             throw DBIError.invalidPayloadSize(data.count)
         }
 
-        self.rangeSize = data.loadLittleEndianUInt32(at: 0)
+        // 封顶而非拒绝：超限只发上限字节，应答头带实际长度，
+        // DBI 按区间继续请求即可；拒绝则整轮安装直接失败。
+        self.rangeSize = min(data.loadLittleEndianUInt32(at: 0),
+                             DBIConstants.maxRangeSize)
         self.rangeOffset = data.loadLittleEndianUInt64(at: 4)
 
         let nameLength = data.loadLittleEndianUInt32(at: 12)

@@ -134,8 +134,12 @@ public final class DBISession: @unchecked Sendable {
                 commandType: .ack, commandID: .fileRange,
                 dataSize: header.dataSize)
             try await transport.write(ack.encoded())
-            // 吞掉请求载荷，保持协议流对齐
-            _ = try? await transport.read(maxLength: Int(header.dataSize))
+            // 吞掉请求载荷，保持协议流对齐；dataSize 不在合法
+            // 区间就别按它读（中止收尾，错位也无所谓），
+            // 免得天文数字逼传输层分配巨型缓冲。
+            if (DBIConstants.minFileRangePayloadSize...DBIConstants.maxFileRangePayloadSize).contains(Int(header.dataSize)) {
+                _ = try? await transport.read(maxLength: Int(header.dataSize))
+            }
         }
         let response = DBIHeader(
             commandType: .response,

@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <time.h>
+#include <unistd.h>
 #include <libusb-1.0/libusb.h>
 #include <libmtp.h>
 
@@ -218,6 +219,11 @@ int main(void) {
     printf("前置：Lite 已开 DBI -> Run MTP responder，USB 线连 Mac，SWizardNeo/OpenMTP 已关闭。\n\n");
     fflush(stdout);
 
+    /* 本地暂存文件：mkstemp 独占创建（root 运行，固定 /tmp 路径可被符号链接劫持），
+     * 路径留到汇总时 unlink。 */
+    char local_src_buf[] = "/tmp/swizard_probe_src_XXXXXX";
+    const char *local_src = NULL;
+
     /* ---- 打开设备：沿用 PrivilegedMTPSession 已验证做法 ---- */
     libusb_context *usb_ctx = NULL;
     if (libusb_init(&usb_ctx) == 0) {
@@ -243,7 +249,7 @@ int main(void) {
                (int)err, numdevs);
         return 1;
     }
-    int pick = 0;
+    int pick = -1;
     for (int i = 0; i < numdevs; i++) {
         printf("枚举到 MTP 设备 %d：%s %s (VID=%04x PID=%04x)\n", i,
                rawdevs[i].device_entry.vendor ? rawdevs[i].device_entry.vendor : "?",
@@ -253,6 +259,11 @@ int main(void) {
             rawdevs[i].device_entry.product_id == 0x201D) pick = i;
     }
     fflush(stdout);
+    if (pick < 0) {
+        printf("[FAIL] 枚举到的 MTP 设备里没有 Switch（057E:201D），不打开其它设备。\n");
+        free(rawdevs);
+        return 1;
+    }
     g_dev = LIBMTP_Open_Raw_Device_Uncached(&rawdevs[pick]);
     free(rawdevs);
     if (!g_dev) {
@@ -316,9 +327,14 @@ int main(void) {
 
     /* ---- d. 上传 txt 到 SD 根目录并回查 ---- */
     t = now_sec();
-    const char *local_src = "/tmp/swizard_probe_src.txt";
     const char *content_v1 = "SWizardNeo MTP probe v1\n";
-    long size_v1 = write_local(local_src, content_v1);
+    long size_v1 = -1;
+    int src_fd = mkstemp(local_src_buf);
+    if (src_fd >= 0) {
+        close(src_fd);
+        local_src = local_src_buf;
+        size_v1 = write_local(local_src, content_v1);
+    }
     uint32_t root_file_id = 0;
     if (size_v1 < 0) {
         record("d. 上传 txt 到 SD 根目录", 0, t, "写本地暂存文件失败，后续上传类步骤跳过");
@@ -474,6 +490,20 @@ int main(void) {
             if (direct) {
                 snprintf(direct_note, sizeof(direct_note), "直接同名覆盖竟然成功（id=0x%08x）", direct);
                 root_file_id = direct;
+                /* 直接覆盖可能新建对象、旧同名对象还在：清掉旧 id，只留新对象，
+                 * 否则 i 步只删新 id、旧文件残留。 */
+                uint32_t stale_ids[16];
+                int stale_count = 0;
+                LIBMTP_file_t *dup_list = list_dir(ROOT_PARENT);
+                for (LIBMTP_file_t *f = dup_list; f; f = f->next) {
+                    if (f->filename && f->filetype != LIBMTP_FILETYPE_FOLDER &&
+                        strcasecmp(f->filename, "swizard-probe.txt") == 0 &&
+                        f->item_id != direct && stale_count < 16)
+                        stale_ids[stale_count++] = f->item_id;
+                }
+                free_list(dup_list);
+                for (int i = 0; i < stale_count; i++)
+                    delete_id(stale_ids[i], "swizard-probe.txt（同名覆盖旧对象）");
             } else {
                 snprintf(direct_note, sizeof(direct_note), "直接同名覆盖被拒（预期）：%s",
                          dump_errorstack("overwrite_direct"));
@@ -583,8 +613,10 @@ int main(void) {
     {
         long size = write_local(local_src, content_v1);
         const char *zh_name = "探针测试.txt";
-        uint32_t id = upload_file(local_src, zh_name, ROOT_PARENT, (uint64_t)size);
-        if (!id) {
+        uint32_t id = 0;
+        if (size < 0) {
+            record("j. 中文文件名上传/列出/删除", 0, t, "写本地暂存文件失败，跳过上传");
+        } else if (!(id = upload_file(local_src, zh_name, ROOT_PARENT, (uint64_t)size))) {
             record("j. 中文文件名上传/列出/删除", 0, t, "中文名上传失败：%s",
                    dump_errorstack("upload_zh"));
         } else {
@@ -617,6 +649,7 @@ summary:
     printf("把以上全部输出截图或复制回传。\n");
     fflush(stdout);
 
+    if (local_src) unlink(local_src);
     LIBMTP_Release_Device(g_dev);
     return fail > 0 ? 2 : 0;
 }

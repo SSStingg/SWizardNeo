@@ -48,7 +48,7 @@ let package = Package(
         // Infrastructure — Native MTP via IOUSBHost (replaces libmtp)
         .target(
             name: "NativeMTPTransport",
-            dependencies: ["DBIProtocol", "MTPTransport", "Localization"]
+            dependencies: ["DBIProtocol", "Localization"]
         ),
 
         // Infrastructure — HTTP network file server

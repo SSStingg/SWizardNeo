@@ -14,6 +14,12 @@ public struct FileRangeCommandHandler: DBICommandHandler {
         fileServer: any FileServing,
         delegate: (any DBISessionDelegate)?
     ) async throws -> DBICommandResult {
+        // 载荷大小先校验再 ACK/读：小于定长字段是坏包，
+        // 大于 64 KiB 只会逼传输层按天文数字分配缓冲。
+        guard (DBIConstants.minFileRangePayloadSize...DBIConstants.maxFileRangePayloadSize).contains(Int(header.dataSize)) else {
+            throw DBIError.invalidPayloadSize(Int(header.dataSize))
+        }
+
         // Step 1: ACK the FILE_RANGE request header
         let ack = DBIHeader(commandType: .ack, commandID: .fileRange, dataSize: header.dataSize)
         try await transport.write(ack.encoded())
@@ -37,8 +43,9 @@ public struct FileRangeCommandHandler: DBICommandHandler {
         )
         try await transport.write(response.encoded())
 
-        // Step 5: Wait for Switch ACK
-        _ = try await transport.read(maxLength: DBIConstants.headerSize)
+        // Step 5: Wait for Switch ACK（验类型/命令，不验 dataSize）
+        let ackData = try await transport.read(maxLength: DBIConstants.headerSize)
+        try DBIHeader(from: ackData).validateAck(for: .fileRange)
 
         // Step 6: Send the file data
         try await transport.write(fileData)

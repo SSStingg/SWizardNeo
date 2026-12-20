@@ -122,6 +122,17 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         onProgress: @escaping ProgressHandler,
         onLog: @escaping LogHandler
     ) async throws {
+        // 文件名含控制字符（换行等）一律拒绝：它会拼进 C 源码、
+        // 又经 helper 的 LOG/PROGRESS 行回传，换行能伪造
+        // OK/ERROR 行让界面误报成功/失败。报错不带原名，
+        // 防控制字符经日志再伪造一行。
+        for file in files
+        where file.name.unicodeScalars.contains(where: {
+            CharacterSet.controlCharacters.contains($0)
+        }) {
+            throw IOUSBHostError.claimFailed(
+                "文件名含控制字符，已拒绝安装，请改名后重试。")
+        }
         // Write C source to temp file, compile with cc, then run.
         // 取消标志文件与源码/二进制同目录：helper 启动即查，
         // 编译期间取消、osascript 被 terminate 后孤儿 shell
@@ -155,7 +166,17 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
             onLog("正在暂存 \(file.name) 以进行特权传输…")
             try Self.copyFileCancellable(from: source, to: dest,
                                          cancelState: cancelState)
-            stagedFiles.append(FileToInstall(path: dest.path, name: file.name, size: file.size))
+            // size 用暂存文件 stat 实际值，不用调用方声明值：
+            // 源文件在列举后被改过时，声明值与实际字节对不上，
+            // libmtp 会按错大小发、DBI 按错大小收。
+            let stagedSize = (try FileManager.default
+                .attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?
+                .uint64Value
+            guard let stagedSize else {
+                throw IOUSBHostError.claimFailed(
+                    "暂存文件大小读取失败，已中止安装：\(file.name)")
+            }
+            stagedFiles.append(FileToInstall(path: dest.path, name: file.name, size: stagedSize))
         }
         try Task.checkCancellation()
 
@@ -252,6 +273,10 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         }
         if !process.isRunning { process.waitUntilExit() }
 
+        // helper 已回 OK 即全部装完：之后到达的取消（等待退出
+        // 期间点取消、看门狗补打 ERROR:已取消）不许把成功
+        // 误报成取消/失败。
+        if resultOK { return }
         if cancelState.isCancelled || Task.isCancelled {
             throw CancellationError()
         }
@@ -362,6 +387,19 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
 
         typedef struct { const char *path; const char *name; uint64_t size; } FileEntry;
 
+        /* 打印前替换控制字符：文件名/存储描述/错误文本来自
+         * 设备与 libmtp，不可信，内含换行能伪造 OK/ERROR/
+         * PROGRESS 行。UTF-8 字节（>=0x80）原样保留。 */
+        static void sanitize_copy(char *dst, size_t cap, const char *src) {
+            if (cap == 0) return;
+            size_t i = 0;
+            for (; src && src[i] && i + 1 < cap; i++) {
+                unsigned char c = (unsigned char)src[i];
+                dst[i] = (c < 0x20 || c == 0x7F) ? '?' : (char)c;
+            }
+            dst[i] = '\\0';
+        }
+
         static const uint16_t g_vendor_id = \(vendorHex);
         static const uint16_t g_product_id = \(productHex);
         static const char *g_cancel_path = \(cancelLiteral);
@@ -414,7 +452,9 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
             time_t now = time(NULL);
             if (sent >= total || sent - g_last_sent >= 262144 ||
                 now != g_last_at) {
-                printf("PROGRESS:%s:%llu:%llu\\n", g_current_name,
+                char safe_name[512];
+                sanitize_copy(safe_name, sizeof(safe_name), g_current_name);
+                printf("PROGRESS:%s:%llu:%llu\\n", safe_name,
                        (unsigned long long)sent,
                        (unsigned long long)total);
                 fflush(stdout);
@@ -433,7 +473,16 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
             int has_override = \(hasOverride);
 
             pthread_t watchdog;
-            pthread_create(&watchdog, NULL, cancel_watchdog, NULL);
+            int watchdog_rc = pthread_create(&watchdog, NULL,
+                                             cancel_watchdog, NULL);
+            if (watchdog_rc != 0) {
+                /* 没有看门狗，取消就可能留孤儿 helper 继续装：
+                 * 宁可中止安装，也不无看门狗开跑。 */
+                printf("ERROR:取消看门狗启动失败（%d），已中止安装\\n",
+                       watchdog_rc);
+                fflush(stdout);
+                return 1;
+            }
             pthread_detach(watchdog);
             if (cancel_requested()) {
                 printf("ERROR:已取消\\n");
@@ -508,8 +557,10 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
 
             if (has_override) {
                 while (storage) {
-                    printf("LOG:  存储 %u：%s\\n", storage->id,
-                           storage->StorageDescription ? storage->StorageDescription : "");
+                    char safe_desc[512];
+                    sanitize_copy(safe_desc, sizeof(safe_desc),
+                                  storage->StorageDescription);
+                    printf("LOG:  存储 %u：%s\\n", storage->id, safe_desc);
                     fflush(stdout);
                     if (storage->id == target_storage) { install_storage = storage; break; }
                     storage = storage->next;
@@ -534,7 +585,9 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
                 storage = device->storage;
                 while (storage) {
                     const char *desc = storage->StorageDescription ? storage->StorageDescription : "";
-                    printf("LOG:  存储 %u：%s\\n", storage->id, desc); fflush(stdout);
+                    char safe_desc[512];
+                    sanitize_copy(safe_desc, sizeof(safe_desc), desc);
+                    printf("LOG:  存储 %u：%s\\n", storage->id, safe_desc); fflush(stdout);
                     if (strncmp(desc, "5:", 2) == 0) {
                         install_storage = storage; // SD install — preferred, stop here
                         printf("LOG:  → 安装存储！\\n"); fflush(stdout);
@@ -559,9 +612,14 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
                 LIBMTP_Release_Device(device);
                 return 1;
             }
-            printf("LOG:使用存储 %u：%s\\n", install_storage->id,
-                   install_storage->StorageDescription ? install_storage->StorageDescription : "?");
-            fflush(stdout);
+            {
+                char safe_desc[512];
+                sanitize_copy(safe_desc, sizeof(safe_desc),
+                              install_storage->StorageDescription);
+                printf("LOG:使用存储 %u：%s\\n", install_storage->id,
+                       safe_desc[0] ? safe_desc : "?");
+                fflush(stdout);
+            }
 
             // Send each file
             for (int i = 0; i < file_count; i++) {
@@ -571,8 +629,13 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
                     LIBMTP_Release_Device(device);
                     return 70;
                 }
-                printf("LOG:正在安装 %s（%llu 字节）\\n", files[i].name, files[i].size);
-                fflush(stdout);
+                {
+                    char safe_name[512];
+                    sanitize_copy(safe_name, sizeof(safe_name), files[i].name);
+                    printf("LOG:正在安装 %s（%llu 字节）\\n", safe_name,
+                           (unsigned long long)files[i].size);
+                    fflush(stdout);
+                }
 
                 LIBMTP_file_t *fileMeta = LIBMTP_new_file_t();
                 fileMeta->filename = strdup(files[i].name);
@@ -602,16 +665,27 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
                         return 70;
                     }
                     LIBMTP_error_t *errstack = LIBMTP_Get_Errorstack(device);
-                    printf("ERROR:%s 传输失败：%s\\n", files[i].name,
-                           errstack ? errstack->error_text : "未知");
+                    char safe_name[512];
+                    char safe_error[1024];
+                    sanitize_copy(safe_name, sizeof(safe_name), files[i].name);
+                    sanitize_copy(safe_error, sizeof(safe_error),
+                                  errstack ? errstack->error_text : NULL);
+                    printf("ERROR:%s 传输失败：%s\\n", safe_name,
+                           safe_error[0] ? safe_error : "未知");
                     LIBMTP_Clear_Errorstack(device);
                     LIBMTP_Release_Device(device);
                     return 1;
                 }
 
-                printf("LOG:%s 已安装\\n", files[i].name);
-                printf("PROGRESS:%s:%llu:%llu\\n", files[i].name, files[i].size, files[i].size);
-                fflush(stdout);
+                {
+                    char safe_name[512];
+                    sanitize_copy(safe_name, sizeof(safe_name), files[i].name);
+                    printf("LOG:%s 已安装\\n", safe_name);
+                    printf("PROGRESS:%s:%llu:%llu\\n", safe_name,
+                           (unsigned long long)files[i].size,
+                           (unsigned long long)files[i].size);
+                    fflush(stdout);
+                }
             }
 
             LIBMTP_Release_Device(device);

@@ -11,6 +11,8 @@ public final class SpeedCalculator: @unchecked Sendable {
     private let baselineBytes: UInt64
     /// 瞬时速度指数平滑值，突发样本不顶飞显示。
     private var smoothedSpeed: Double = 0
+    /// 字节最后一次增长的采样时刻：停滞判据。
+    private var lastIncreaseAt: Date?
 
     public init(startTime: Date = Date(), windowSize: TimeInterval = 5.0,
                 baselineBytes: UInt64 = 0) {
@@ -25,22 +27,40 @@ public final class SpeedCalculator: @unchecked Sendable {
         if let last = samples.last {
             let dt = timestamp.timeIntervalSince(last.timestamp)
             if dt < 0.25 {
+                if totalBytes > last.totalBytes {
+                    lastIncreaseAt = last.timestamp
+                }
                 samples[samples.count - 1] = (timestamp: last.timestamp,
                                               totalBytes: max(last.totalBytes, totalBytes))
                 return
             }
+            if totalBytes > last.totalBytes {
+                lastIncreaseAt = timestamp
+            }
             let rate = max(Double(totalBytes) - Double(last.totalBytes), 0) / dt
             smoothedSpeed = smoothedSpeed == 0 ? rate
                 : 0.3 * rate + 0.7 * smoothedSpeed
+        } else {
+            lastIncreaseAt = timestamp
         }
         samples.append((timestamp: timestamp, totalBytes: totalBytes))
         pruneOldSamples(relativeTo: timestamp)
     }
 
-    public func currentStats(totalBytes: UInt64, remainingBytes: UInt64) -> TransferStats {
-        let now = samples.last?.timestamp ?? Date()
-        let elapsed = now.timeIntervalSince(startTime)
-        let speed = computeSpeed()
+    /// at 缺省用最后采样时刻（旧行为，合成时间测试兼容）；
+    /// 轮询方传真实当前时间，停滞才能在无新样本时被看见。
+    public func currentStats(totalBytes: UInt64, remainingBytes: UInt64,
+                             at timestamp: Date? = nil) -> TransferStats {
+        let now = timestamp ?? samples.last?.timestamp ?? Date()
+        let elapsed = max(now.timeIntervalSince(startTime), 0)
+        // 停滞：超过一个窗口字节没增长。瞬时速度归零、
+        // ETA 置 nil——旧版平滑值/平均值会把停滞显示成
+        // 还在以旧速度传输、ETA 照常倒数。平均速度保留
+        // （它本来就是全程均值），已传完（remaining=0）
+        // 不算停滞，收尾统计不变。
+        let stalled = remainingBytes > 0
+            && lastIncreaseAt.map { now.timeIntervalSince($0) >= windowSize } == true
+        let speed = stalled ? 0 : computeSpeed()
 
         let average = elapsed > 0.2
             ? max(Double(totalBytes) - Double(baselineBytes), 0) / elapsed : speed
@@ -48,10 +68,12 @@ public final class SpeedCalculator: @unchecked Sendable {
         let etaSpeed = speed > 0 && average > 0 ? (speed + average) / 2
             : max(speed, average)
         let eta: TimeInterval?
-        if etaSpeed > 0 && remainingBytes > 0 {
-            eta = Double(remainingBytes) / etaSpeed
-        } else if remainingBytes == 0 {
+        if remainingBytes == 0 {
             eta = 0
+        } else if stalled {
+            eta = nil
+        } else if etaSpeed > 0 {
+            eta = Double(remainingBytes) / etaSpeed
         } else {
             eta = nil
         }

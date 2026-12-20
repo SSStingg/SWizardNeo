@@ -868,8 +868,8 @@ struct FileBrowserView: View {
                     .disabled(!state.canUpload(toFolder: item))
             }
             Button(tr("下载…")) {
-                state.selection = [item.id]
-                openDownloadPanel(items: [item])
+                let items = contextMenuItems(for: item)
+                openDownloadPanel(items: items)
             }
             .disabled(!(state.currentStorage?.canDownload ?? false)
                       || placeholder || state.isBusyOperation)
@@ -878,12 +878,22 @@ struct FileBrowserView: View {
                           || placeholder || state.isBusyOperation)
             Divider()
             Button(tr("删除"), role: .destructive) {
-                state.selection = [item.id]
-                Task { await state.requestDelete(items: [item]) }
+                let items = contextMenuItems(for: item)
+                Task { await state.requestDelete(items: items) }
             }
             .disabled(!(state.currentStorage?.canDelete(path: state.currentPathNames) ?? false)
                       || placeholder || state.isBusyOperation)
         }
+    }
+
+    /// 右键菜单作用范围：右键已选行保留多选、作用于全部选中；
+    /// 右键未选行才把它设为唯一选中（与访达一致）。
+    private func contextMenuItems(for item: MTPDaemonItem) -> [MTPDaemonItem] {
+        if state.selection.contains(item.id) {
+            return state.selectedItems
+        }
+        state.selection = [item.id]
+        return [item]
     }
 
     private func rowBackground(isSelected: Bool, item: MTPDaemonItem,

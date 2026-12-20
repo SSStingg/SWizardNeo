@@ -930,7 +930,7 @@ struct ContentView: View {
                 Text(error)
                     .font(.system(size: 14))
                     .foregroundStyle(.red)
-            } else if appState.isDeviceConnected && appState.coordinator.transportMode == .network {
+            } else if appState.isFTPConnected {
                 Label(tr("已就绪，可通过 FTP 安装"), systemImage: "checkmark.circle.fill")
                     .font(.system(size: 14))
                     .foregroundStyle(.green)

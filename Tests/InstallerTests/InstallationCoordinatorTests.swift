@@ -67,6 +67,7 @@ final class InstallationCoordinatorTests: XCTestCase {
                        "DBI Backend", "rawValue 不变，已存设置不受影响")
     }
 
+    @MainActor
     func testStartInstallationRequiresIdleState() async {
         let coordinator = InstallationCoordinator(transport: IdleMockTransport())
         coordinator.transportMode = .dbiBackend

@@ -180,7 +180,10 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
             guard daemonGeneration == generation else { return false }
             daemonGeneration += 1 // 新守护进程新代次，旧排队请求作废
             fd = connectedFD
-            readLeftover = Data()
+            // leftover 只在串行请求队列上读写：重置也入队，
+            // 排在旧请求之后、HELLO 之前，绝不与在途 readLine
+            // 并发写同一 Data（旧连接残行也不串进新连接）。
+            enqueueLeftoverResetLocked()
             return true
         }
         guard generationStillCurrent else {
@@ -201,6 +204,41 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         }
         onLog(tr("文件管理守护进程已启动。"))
         startHeartbeat()
+    }
+
+    /// leftover 重置入串行请求队列（调用方须持 lock，保证重置
+    /// 排在之后入队的新请求之前）。readLeftover 只在请求队列
+    /// 上访问，任何线程都不得直接写。
+    private func enqueueLeftoverResetLocked() {
+        requestQueue.async { [weak self] in
+            self?.readLeftover = Data()
+        }
+    }
+
+    /// 连接级错误（socket 读/写失败、响应过长、守护进程回
+    /// id=0 的断开类错误）：invalidate fd 并回调 deviceGone，
+    /// 界面立即变未连接，不再拿死 fd 假装 isRunning。
+    /// 守护进程回的 DEVICE_GONE（会话恢复失败、进程还活着）
+    /// 不走这里——那条路要保留 socket 自动重连免输密码。
+    /// fd 已被 quit/看门狗先行作废时不重复关、不重复回调。
+    private func invalidateConnection(
+        fd currentFD: Int32, message: String,
+        handler: (@Sendable (String) -> Void)?
+    ) {
+        let shouldNotify = lock.withLock { () -> Bool in
+            guard fd == currentFD else { return false }
+            fd = -1
+            daemonGeneration += 1 // 排队旧请求凭代次作废
+            return true
+        }
+        guard shouldNotify else { return }
+        // 持 writeLock 关 fd：与 cancelCurrent 的快照+写 CANCEL
+        // 互斥，防关后 fd 号被新连接复用、CANCEL 写串话。
+        writeLock.withLock {
+            shutdown(currentFD, SHUT_RDWR)
+            close(currentFD)
+        }
+        handler?(message)
     }
 
     private func cleanupAfterFailure() {
@@ -403,6 +441,13 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
             lock.withLock {
                 if activeRequestID == requestID { activeRequestID = nil }
             }
+            // 写 socket 失败即连接已死：invalidate + 回调，
+            // 不留死 fd 让 isRunning 继续假装守护进程活着。
+            invalidateConnection(
+                fd: currentFD,
+                message: (error as? MTPDaemonError)?.message
+                    ?? tr("与守护进程的连接已断开。"),
+                handler: goneHandler)
             throw error
         }
         writeLock.unlock()
@@ -414,7 +459,21 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
 
         var itemFields: [[String]] = []
         while true {
-            let line = try readLine(fd: currentFD)
+            let line: String
+            do {
+                line = try readLine(fd: currentFD)
+            } catch {
+                // 读 socket 失败/EOF/响应过长都是连接级错误：
+                // 本函数就在串行队列上，leftover 直接清；
+                // invalidate fd 并回调 deviceGone 后再上抛。
+                readLeftover = Data()
+                invalidateConnection(
+                    fd: currentFD,
+                    message: (error as? MTPDaemonError)?.message
+                        ?? tr("与守护进程的连接已断开。"),
+                    handler: goneHandler)
+                throw error
+            }
             guard let response = MTPDaemonCodec.parse(line: line) else { continue }
             switch response {
             case .log(let message):
@@ -437,8 +496,17 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
                 if id == requestID {
                     throw MTPDaemonError(code: code, message: message)
                 }
-                if id == 0 && code == "BUSY" {
-                    throw MTPDaemonError(code: code, message: tr("守护进程已有连接占用。"))
+                if id == 0 && (code == "BUSY" || code == "AUTH"
+                               || code == "BAD_REQUEST") {
+                    // id=0 断开类错误：守护进程随即关连接
+                    // （已有连接占用/鉴权超时/请求过长），
+                    // 连接已不可用，invalidate + 回调后上抛。
+                    let text = code == "BUSY"
+                        ? tr("守护进程已有连接占用。") : message
+                    readLeftover = Data()
+                    invalidateConnection(fd: currentFD, message: text,
+                                         handler: goneHandler)
+                    throw MTPDaemonError(code: code, message: text)
                 }
             }
         }
@@ -529,16 +597,33 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         // 旧的 45 秒会在守护进程正常恢复途中误断连接。
         DispatchQueue.global().asyncAfter(deadline: .now() + 90) { [weak self] in
             guard let self else { return }
-            let staleFD: Int32? = self.lock.withLock {
-                guard self.activeRequestID == target, self.fd == currentFD else {
-                    return nil
+            let stale: (fd: Int32, base: URL?,
+                        handler: (@Sendable (String) -> Void)?)? =
+                self.lock.withLock {
+                    guard self.activeRequestID == target,
+                          self.fd == currentFD else { return nil }
+                    self.fd = -1
+                    self.daemonGeneration += 1 // 排队旧请求作废
+                    let base = self.baseDirectory
+                    self.baseDirectory = nil
+                    self.token = ""
+                    // leftover 重置入串行队列，排在被 shutdown
+                    // 唤醒的旧请求之后，绝不在本线程直接写。
+                    self.enqueueLeftoverResetLocked()
+                    return (currentFD, base, self.deviceGoneHandler)
                 }
-                self.fd = -1
-                return currentFD
-            }
-            if let staleFD {
-                shutdown(staleFD, SHUT_RDWR)
-                close(staleFD)
+            if let stale {
+                self.writeLock.withLock {
+                    shutdown(stale.fd, SHUT_RDWR)
+                    close(stale.fd)
+                }
+                // 工作目录一并删：不清的话 stagingDirectory 还指着
+                // 死守护进程的目录，下次 start 覆盖 base 后旧目录
+                // 连同 token/暂存文件永久泄漏在 /private/tmp。
+                if let base = stale.base {
+                    try? FileManager.default.removeItem(at: base)
+                }
+                stale.handler?(tr("与守护进程的连接已断开。"))
             }
         }
     }
@@ -556,6 +641,7 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
             baseDirectory = nil
             token = ""
             daemonGeneration += 1 // 排队旧请求与进行中的 start 全部作废
+            enqueueLeftoverResetLocked()
             return (currentFD, base, quitID)
         }
         if currentFD >= 0 {
