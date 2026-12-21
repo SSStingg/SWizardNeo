@@ -496,6 +496,27 @@ final class InstallationCoordinatorTests: XCTestCase {
         cleanup(url)
     }
 
+    @MainActor
+    func testQueueFilesSameNameSkippedAndFolderRejected() throws {
+        let coordinator = InstallationCoordinator(transport: IdleMockTransport())
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let a = root.appendingPathComponent("a")
+        let b = root.appendingPathComponent("b")
+        try FileManager.default.createDirectory(at: a, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: b, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = a.appendingPathComponent("update.nsp")
+        let second = b.appendingPathComponent("update.nsp")
+        try Data(repeating: 0, count: 10).write(to: first)
+        try Data(repeating: 0, count: 10).write(to: second)
+        // 同名包第二个跳过并回报，队列只一行；文件夹不入队
+        let result = coordinator.queueFiles([first, second, root])
+        XCTAssertEqual(result.added, [first])
+        XCTAssertEqual(result.skippedNames, ["update.nsp"])
+        XCTAssertEqual(coordinator.progress.files.map(\.name), ["update.nsp"])
+    }
+
     // MARK: - Helpers
 
     private func createTempFile(name: String, content: Data) throws -> URL {

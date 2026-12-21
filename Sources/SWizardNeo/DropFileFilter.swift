@@ -218,16 +218,30 @@ enum DropFileFilter {
     /// 安装入口拖放的用户提示：无可提示返回 nil。
     /// 有游戏包入队时只报忽略了什么；一个都没入队时明说
     /// 这里只能装什么 + 被拒文件该去哪，绝不无声无息。
-    static func installDropNotice(_ result: InstallDropResult) -> String? {
+    static func installDropNotice(
+        _ result: InstallDropResult,
+        queuedCount: Int? = nil,
+        queueSkippedNames: [String] = [],
+        queueBusy: Bool = false
+    ) -> String? {
         var parts: [String] = []
+        if queueBusy {
+            parts.append(tr("正在传输，文件未加入队列。"))
+        }
+        for name in queueSkippedNames {
+            parts.append(trf("已跳过 {0}：已在队列中", name))
+        }
+        // 横幅计数按实际入队对账：同名包被跳过时不许报拖入数。
+        let effectiveAccepted = queuedCount ?? result.accepted.count
         if result.accepted.isEmpty {
             parts.append(tr("这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。"))
             for folder in result.emptyFolders {
                 parts.append(trf("文件夹「{0}」里没有找到游戏包。", folder))
             }
-        } else if !result.rejected.isEmpty || !result.emptyFolders.isEmpty {
+        } else if effectiveAccepted > 0,
+                  !result.rejected.isEmpty || !result.emptyFolders.isEmpty {
             let ignored = result.rejected.count + result.emptyFolders.count
-            parts.append(trf("已加入 {0} 个游戏包，忽略 {1} 个不相关文件。", result.accepted.count, ignored))
+            parts.append(trf("已加入 {0} 个游戏包，忽略 {1} 个不相关文件。", effectiveAccepted, ignored))
             for folder in result.emptyFolders {
                 parts.append(trf("文件夹「{0}」里没有找到游戏包。", folder))
             }

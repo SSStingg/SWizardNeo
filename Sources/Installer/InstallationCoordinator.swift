@@ -127,35 +127,57 @@ public final class InstallationCoordinator {
         self.session.delegate = adapter
     }
 
-    public func queueFiles(_ urls: [URL]) {
+    /// 入队结果：实际新增 / 同名等原因跳过 / 传输中整批未入。
+    /// 调用方横幅必须按实际新增对账，不能拿拖入数冒充已加入。
+    public struct QueueResult: Equatable {
+        public var added: [URL] = []
+        public var skippedNames: [String] = []
+        public var busy = false
+    }
+
+    @discardableResult
+    public func queueFiles(_ urls: [URL]) -> QueueResult {
         // 传输中队列不能变：FileServer/进度行被抽换会让在途会话错位
         guard !state.isBusy else {
             log(tr("正在传输，文件未加入队列。"), level: .warning)
-            return
+            return QueueResult(busy: true)
         }
         if state == .complete {
             removeAllQueued()
             state = .idle
         }
 
-        var added: [URL] = []
+        var result = QueueResult()
         for url in urls {
             let name = url.lastPathComponent
+            // 入队处自带防御：文件夹/非游戏包绝不注册成队列行，
+            // 不靠调用方过滤（上层已展开，这里兜底）。
+            var isDirectory: ObjCBool = false
+            let exists = FileManager.default.fileExists(
+                atPath: url.path, isDirectory: &isDirectory)
+            guard exists, !isDirectory.boolValue,
+                  ["nsp", "nsz", "xci", "xcz"]
+                    .contains(url.pathExtension.lowercased()) else {
+                log(trf("「{0}」不是游戏包，已忽略。", name), level: .warning)
+                continue
+            }
             // FileServer keys by name, so a second file with the same name can't be served.
             guard !queuedURLs.contains(where: { $0.lastPathComponent == name }) else {
                 log(trf("已跳过 {0}：已在队列中", name), level: .warning)
+                result.skippedNames.append(name)
                 continue
             }
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
             queuedURLs.append(url)
             fileServer.register(files: [url])
             progress.register(name: name, totalBytes: size)
-            added.append(url)
+            result.added.append(url)
         }
 
-        if !added.isEmpty {
-            log(trf("已加入队列 {0} 个文件", added.count))
+        if !result.added.isEmpty {
+            log(trf("已加入队列 {0} 个文件", result.added.count))
         }
+        return result
     }
 
     /// Empties the queue but keeps the Activity Log for diagnostics.

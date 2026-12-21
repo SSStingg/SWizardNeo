@@ -620,10 +620,15 @@ final class AppState {
     /// 非游戏包丢弃并按类型指路（金手指/补丁/压缩包等）。
     func handleInstallDrop(_ urls: [URL]) {
         let result = DropFileFilter.resolveInstallDrop(urls)
+        var queueResult: InstallationCoordinator.QueueResult?
         if !result.accepted.isEmpty {
-            coordinator.queueFiles(result.accepted)
+            queueResult = coordinator.queueFiles(result.accepted)
         }
-        if let notice = DropFileFilter.installDropNotice(result) {
+        if let notice = DropFileFilter.installDropNotice(
+            result,
+            queuedCount: queueResult?.added.count,
+            queueSkippedNames: queueResult?.skippedNames ?? [],
+            queueBusy: queueResult?.busy ?? false) {
             installDropNotice = notice
             coordinator.log(notice, level: .warning)
         } else {
