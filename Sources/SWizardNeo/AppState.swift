@@ -657,6 +657,7 @@ private extension InstallationCoordinator.State {
         case .connected: tr("已连接")
         case .waitingForSwitch: tr("等待 Switch")
         case .transferring: tr("传输中")
+        case .finishingOnSwitch: tr("等待 Switch 收尾")
         case .reconnecting(let attempt): trf("重连中（{0}）", attempt)
         case .complete: tr("已完成")
         case .error(let message): trf("错误（{0}）", message)

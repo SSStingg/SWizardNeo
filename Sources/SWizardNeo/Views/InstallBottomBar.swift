@@ -20,7 +20,8 @@ struct InstallBottomBar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if coordinator.state == .transferring {
+            if coordinator.state == .transferring
+                || coordinator.state == .finishingOnSwitch {
                 TransferProgressRow(progress: coordinator.progress)
             }
 

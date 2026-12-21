@@ -26,7 +26,9 @@ struct TransferProgressRow: View {
                         .fixedSize()
                 }
 
-                if stats.bytesPerSecond > 0 {
+                // 已传完等收尾：瞬时速度是旧值，隐藏；
+                // 大字是冻结的全程平均速度、用时也冻结。
+                if !progress.isFinished, stats.bytesPerSecond > 0 {
                     Text(trf("瞬时 {0}", speedText(stats.bytesPerSecond)))
                         .font(.system(size: 14, design: .monospaced))
                         .foregroundStyle(.secondary)

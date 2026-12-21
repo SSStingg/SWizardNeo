@@ -194,3 +194,32 @@ extension TransferProgressTests {
         XCTAssertNil(stalled.estimatedTimeRemaining)
     }
 }
+
+extension TransferProgressTests {
+    // DBI 传完等按 B：冻结后速度/用时不随等待漂移，
+    // 解冻（又来请求）后恢复实时。
+    func testFinishTransferFreezesStatsAndElapsed() {
+        let progress = TransferProgress()
+        progress.register(name: "game.xci", totalBytes: 1000)
+        let start = Date().addingTimeInterval(-10)
+        progress.beginTransfer(at: start)
+        progress.updateProgress(fileName: "game.xci", transferredBytes: 1000)
+
+        let finishedAt = start.addingTimeInterval(4)
+        progress.finishTransfer(at: finishedAt)
+        XCTAssertTrue(progress.isFinished)
+        XCTAssertEqual(progress.liveElapsedTime, 4, accuracy: 0.01)
+        XCTAssertEqual(progress.liveAverageBytesPerSecond, 250, accuracy: 1)
+        let later = progress.stats(at: finishedAt.addingTimeInterval(600))
+        XCTAssertEqual(later.elapsedTime, 4, accuracy: 0.01)
+        XCTAssertEqual(later.averageBytesPerSecond, 250, accuracy: 1)
+
+        progress.resumeTransfer()
+        XCTAssertFalse(progress.isFinished)
+        XCTAssertGreaterThan(progress.liveElapsedTime, 9)
+
+        progress.finishTransfer(at: finishedAt)
+        progress.resetProgress()
+        XCTAssertFalse(progress.isFinished)
+    }
+}

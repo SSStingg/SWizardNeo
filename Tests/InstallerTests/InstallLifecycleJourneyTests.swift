@@ -126,6 +126,34 @@ final class InstallLifecycleJourneyTests: XCTestCase {
         try await waitUntil { coordinator.state == .complete }
     }
 
+    // 数据传完但 Switch 还没发 EXIT（等用户按 B）：
+    // 静默后切「等待收尾」并冻结统计，不停在「安装中」
+    // 让用户干等；EXIT 到达才判完成清队列。
+    func testDBIFinishingOnSwitchAfterDataSentUntilExit() async throws {
+        let game = try makeGame("done.nsp", size: 64)
+        let transport = ScriptedSwitchTransport(steps:
+            Step.listExchange
+            + Step.fileRange("done.nsp", offset: 0, size: 64)
+            + [.idleUntilReleased, .exit]
+        )
+        let coordinator = makeCoordinator(transport)
+        coordinator.queueFiles([game])
+
+        coordinator.startInstallation()
+        try await waitUntil(timeout: .seconds(10)) {
+            coordinator.state == .finishingOnSwitch
+        }
+        XCTAssertTrue(coordinator.progress.isFinished)
+        XCTAssertEqual(coordinator.progress.overallFraction, 1)
+        XCTAssertTrue(coordinator.logs.contains {
+            $0.message.contains("按 B 退出 DBI")
+        })
+
+        transport.releaseIdle() // 用户在 Switch 上按 B，EXIT 到达
+        try await waitUntil { coordinator.state == .complete }
+        XCTAssertTrue(coordinator.progress.files.isEmpty)
+    }
+
     // MARK: - Duplicates
 
     func testDroppingTheSameGameTwiceQueuesItOnce() async throws {

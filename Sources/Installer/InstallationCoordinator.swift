@@ -18,6 +18,11 @@ public final class InstallationCoordinator {
         /// DBI session is open but the Switch hasn't requested data yet (user picking a game).
         case waitingForSwitch
         case transferring
+        /// DBI 数据已传完（覆盖达标且静默无新请求），
+        /// 等 Switch 收尾并按 B 退出发 EXIT。不是还在
+        /// 传输：速度/用时已冻结，界面明说等收尾，
+        /// 免得用户以为卡住干等（真机实测等半天）。
+        case finishingOnSwitch
         case reconnecting(attempt: Int)
         case complete
         case error(String)
@@ -25,7 +30,7 @@ public final class InstallationCoordinator {
         /// True while an install is in flight and the queue must not change under it.
         public var isBusy: Bool {
             switch self {
-            case .connecting, .connected, .waitingForSwitch, .transferring, .reconnecting: true
+            case .connecting, .connected, .waitingForSwitch, .transferring, .finishingOnSwitch, .reconnecting: true
             case .idle, .complete, .error: false
             }
         }
@@ -88,6 +93,16 @@ public final class InstallationCoordinator {
     /// 不请求的区段）；只探了尾部元数据一小块的文件
     /// 覆盖率远低于此，报未完成不冒充装完。
     private static let dbiInstalledCoverageThreshold = 0.9
+    /// 数据传完判定静默时长：覆盖达标后这么久无新
+    /// fileRange 请求，判数据已传完、等 Switch 收尾。
+    /// 太短会把 NAND 写入间隙误判收尾，太长用户干等。
+    private static let dbiFinishingSilence: TimeInterval = 3
+    /// DBI 最后一块数据到达时刻（收尾判定与冻结统计用）。
+    private var lastDBIChunkAt: Date?
+    private var dbiFinishingWatchdog: Task<Void, Never>?
+    private var dbiFinishingWatchdogGeneration: Int?
+    /// 收尾提示本轮只记一次（静默/请求交替不刷日志）。
+    private var dbiFinishingLogged = false
     /// FTP 传输结束通知（true 成功）：取消/失败后 AppState
     /// 失效已连接状态，要求确认 Switch 就绪后重新连接。
     public var onNetworkTransferEnded: (@MainActor (Bool) -> Void)?
@@ -176,7 +191,15 @@ public final class InstallationCoordinator {
             Task { @MainActor in
                 guard let self, generation == self.installGeneration,
                       self.state.isBusy else { return }
-                if self.state == .waitingForSwitch { self.state = .transferring }
+                if self.state == .waitingForSwitch
+                    || self.state == .finishingOnSwitch {
+                    // 收尾等待中又来请求：Switch 还要数据，
+                    // 回传输中并解冻统计，不冒充已传完。
+                    self.state = .transferring
+                    self.progress.resumeTransfer()
+                }
+                self.lastDBIChunkAt = Date()
+                self.ensureDBIFinishingWatchdog(generation: generation)
                 // DBI 是随机读：Switch 先读尾部元数据，totalOffset
                 // 会直接跳到文件尾。按实际发送区间记唯一字节，
                 // 重复请求同一段不重复计数，进度/速度才真实。
@@ -203,6 +226,8 @@ public final class InstallationCoordinator {
                     : size)
         }
         sessionDelegateAdapter.resetChunkedFileNames()
+        lastDBIChunkAt = nil
+        dbiFinishingLogged = false
         session.clearAbort()
         let address = ftpAddress
         installTask = Task { [weak self] in
@@ -451,6 +476,47 @@ public final class InstallationCoordinator {
         }
 
         try? await transport.disconnect()
+    }
+
+    /// 收尾看门狗：DBI 传完数据不发 EXIT，要等用户在
+    /// Switch 显示完成后按 B 退出才发。覆盖达标且静默
+    /// 无新请求时切到「等待收尾」并冻结速度/用时，
+    /// 界面明说下一步，不让用户对着「安装中」干等。
+    /// 只改显示状态，不提前判完成/清队列——完成仍以
+    /// EXIT 到达后的覆盖率判定为准。
+    private func ensureDBIFinishingWatchdog(generation: Int) {
+        guard runningMode == .dbiBackend,
+              dbiFinishingWatchdogGeneration != generation else { return }
+        dbiFinishingWatchdogGeneration = generation
+        dbiFinishingWatchdog = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, generation == self.installGeneration,
+                      self.state.isBusy, !self.isCancelling else { break }
+                guard self.state == .transferring,
+                      let last = self.lastDBIChunkAt,
+                      Date().timeIntervalSince(last)
+                          >= Self.dbiFinishingSilence,
+                      !self.progress.files.isEmpty,
+                      self.progress.files.allSatisfy({
+                          $0.totalBytes > 0
+                              && $0.fraction
+                                  >= Self.dbiInstalledCoverageThreshold
+                      }) else { continue }
+                self.progress.finishTransfer(at: last)
+                self.state = .finishingOnSwitch
+                if !self.dbiFinishingLogged {
+                    self.dbiFinishingLogged = true
+                    self.log(tr("数据已传输完成，等待 Switch 收尾；Switch 显示完成后按 B 退出 DBI，这边随即完成。"),
+                             level: .info)
+                }
+            }
+            if let self,
+               self.dbiFinishingWatchdogGeneration == generation {
+                self.dbiFinishingWatchdog = nil
+                self.dbiFinishingWatchdogGeneration = nil
+            }
+        }
     }
 
     private func runSessionWithReconnect(generation: Int) async throws {

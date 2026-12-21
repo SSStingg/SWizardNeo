@@ -43,6 +43,12 @@ struct InstallButtonView: View {
                 cancelButton
             }
 
+        case .finishingOnSwitch:
+            HStack(spacing: 12) {
+                busy(tr("数据已传完，等待 Switch 收尾…"))
+                cancelButton
+            }
+
         case .reconnecting(let attempt):
             HStack(spacing: 12) {
                 busy(trf("重连中（{0}）…", attempt))

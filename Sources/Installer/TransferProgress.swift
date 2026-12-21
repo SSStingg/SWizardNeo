@@ -28,6 +28,7 @@ public final class TransferProgress: @unchecked Sendable {
 
     public func stats(at date: Date = Date()) -> TransferStats {
         guard let speedCalculator else { return .zero }
+        let date = transferFinishedAt.map { min(date, $0) } ?? date
         let totalTransferred = files.reduce(0) { $0 + $1.transferredBytes }
         let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
         let remaining = totalBytes > totalTransferred
@@ -47,6 +48,11 @@ public final class TransferProgress: @unchecked Sendable {
     /// 本次传输开始时间：FTP 在上传开始时记，平均速度 =
     /// 实际已发送字节 / 真实用时；其余模式首个进度样本时记。
     public private(set) var transferStartedAt: Date?
+    /// 数据已传完、等对端收尾的冻结时刻：之后速度/用时
+    /// 不再随等待时间漂移（DBI 传完等按 B 退出期间，
+    /// 平均速度被等待稀释、瞬时速度冻在旧值像还在传）。
+    public private(set) var transferFinishedAt: Date?
+    public var isFinished: Bool { transferFinishedAt != nil }
     /// 计时起点已传字节，平均速度只算起点后新增。
     private var baselineTransferred: UInt64 = 0
 
@@ -54,6 +60,7 @@ public final class TransferProgress: @unchecked Sendable {
     /// 首个样本带多少字节，平均速度都是已传/真实用时。
     public func beginTransfer(at date: Date = Date()) {
         transferStartedAt = date
+        transferFinishedAt = nil
         baselineTransferred = files.reduce(0) { $0 + $1.transferredBytes }
         speedCalculator = SpeedCalculator(startTime: date,
                                           baselineBytes: baselineTransferred)
@@ -62,8 +69,19 @@ public final class TransferProgress: @unchecked Sendable {
 
     public var liveElapsedTime: TimeInterval {
         guard let transferStartedAt else { return overallStats.elapsedTime }
+        let end = transferFinishedAt ?? Date()
         return max(overallStats.elapsedTime,
-                   Date().timeIntervalSince(transferStartedAt))
+                   end.timeIntervalSince(transferStartedAt))
+    }
+
+    /// 数据传完冻结统计（时刻取最后一块到达时，不含
+    /// 判定收尾的静默等待）；对端又来请求时 resume 解冻。
+    public func finishTransfer(at date: Date = Date()) {
+        if transferFinishedAt == nil { transferFinishedAt = date }
+    }
+
+    public func resumeTransfer() {
+        transferFinishedAt = nil
     }
 
     public var liveAverageBytesPerSecond: Double {
@@ -195,6 +213,7 @@ public final class TransferProgress: @unchecked Sendable {
         speedCalculator = nil
         sentRanges.removeAll()
         transferStartedAt = nil
+        transferFinishedAt = nil
         baselineTransferred = 0
     }
 
@@ -204,6 +223,7 @@ public final class TransferProgress: @unchecked Sendable {
         speedCalculator = nil
         sentRanges.removeAll()
         transferStartedAt = nil
+        transferFinishedAt = nil
         baselineTransferred = 0
     }
 }
