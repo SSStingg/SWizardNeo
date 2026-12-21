@@ -33,6 +33,12 @@ struct ContentView: View {
     @State private var showInstalledGames = false
     @State private var ftpProfileNameDraft = ""
     @State private var ftpProfileDialogError: String?
+    /// 顶部完整高内存模式提示：本次关闭只藏到本次启动结束，下次打开还会显示；
+    /// 永久关闭写入偏好，以后不再显示。
+    @State private var titleModeBoxHiddenThisLaunch = false
+    @State private var showTitleModeCloseDialog = false
+    @AppStorage("titleModeBoxPermanentlyHidden")
+    private var titleModeBoxPermanentlyHidden = false
 
     /// MTP 模式直接是文件管理（拖游戏包到 5/6 安装入口即可装），
     /// Hekate USB 是 SD 卡本地文件管理，DBIbackend / FTP 模式是安装页。
@@ -47,8 +53,13 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             appHeader
-            if appState.coordinator.transportMode != .hekateUSB {
-                TitleModeBox()
+            if appState.coordinator.transportMode != .hekateUSB,
+               !titleModeBoxHiddenThisLaunch,
+               !titleModeBoxPermanentlyHidden {
+                TitleModeBox {
+                    showTitleModeCloseDialog = true
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
             transportModeGuide
             transportModePicker
@@ -127,6 +138,11 @@ struct ContentView: View {
                 versionDialog
             }
         }
+        .overlay {
+            if showTitleModeCloseDialog {
+                titleModeCloseDialog
+            }
+        }
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
                    value: showDeviceInfoDetail)
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
@@ -137,6 +153,12 @@ struct ContentView: View {
                    value: ftpProfileDialog == nil)
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
                    value: appState.pendingSwitch == nil)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                   value: showTitleModeCloseDialog)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                   value: titleModeBoxHiddenThisLaunch)
+        .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                   value: titleModeBoxPermanentlyHidden)
     }
 
     /// 传输中切换拦截：居中弹窗，确认才断开传输切换，取消留在原页。
@@ -205,6 +227,84 @@ struct ContentView: View {
             }
             .padding(20)
             .frame(width: 420)
+            .background(SWTheme.elevated,
+                        in: RoundedRectangle(cornerRadius: 14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(SWTheme.border, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
+            .transition(.scale(scale: 0.94).combined(with: .opacity))
+        }
+    }
+
+    /// 关闭顶部完整高内存模式提示：先再次说明为什么建议这样启动，
+    /// 再让用户选本次关闭（下次还会显示）或永久关闭（以后不再显示）。
+    private var titleModeCloseDialog: some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    showTitleModeCloseDialog = false
+                }
+            VStack(alignment: .leading, spacing: 16) {
+                HStack(alignment: .top, spacing: 12) {
+                    Label(dbiTitleModeTitle,
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        showTitleModeCloseDialog = false
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(Text(tr("关闭")))
+                    .accessibilityLabel(Text(tr("关闭")))
+                }
+                Text(dbiTitleModeCloseWarning)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(SWTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(dbiTitleModeTutorialBody)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 10))
+                VStack(spacing: 10) {
+                    Button {
+                        titleModeBoxHiddenThisLaunch = true
+                        showTitleModeCloseDialog = false
+                    } label: {
+                        Text(dbiTitleModeCloseOnce)
+                            .font(.system(size: 16, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.large)
+                    Button {
+                        titleModeBoxPermanentlyHidden = true
+                        showTitleModeCloseDialog = false
+                    } label: {
+                        Text(dbiTitleModeCloseForever)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(22)
+            .frame(width: 540)
             .background(SWTheme.elevated,
                         in: RoundedRectangle(cornerRadius: 14))
             .overlay(
@@ -1183,8 +1283,10 @@ struct ContentView: View {
 
 
 /// 顶部小框：大标题 + 小字教程，DBI 三模式常显。
-/// Hekate 模式不显示（调用处控制）。
+/// Hekate 模式不显示（调用处控制）；点关闭先弹确认，可本次关闭或永久关闭。
 private struct TitleModeBox: View {
+    let onClose: () -> Void
+
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -1195,12 +1297,23 @@ private struct TitleModeBox: View {
                 Text(dbiTitleModeTitle)
                     .font(.system(size: 17, weight: .bold))
                     .foregroundStyle(SWTheme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(dbiTitleModeTutorialBody)
                     .font(.system(size: 11.5))
                     .foregroundStyle(SWTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(dbiTitleModeTutorial))
             Spacer(minLength: 0)
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 18))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help(Text(tr("关闭")))
+            .accessibilityLabel(Text(tr("关闭")))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -1211,7 +1324,5 @@ private struct TitleModeBox: View {
                 .strokeBorder(Color.orange.opacity(0.38), lineWidth: 1))
         .padding(.horizontal, 12)
         .padding(.top, 8)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(dbiTitleModeTutorial))
     }
 }

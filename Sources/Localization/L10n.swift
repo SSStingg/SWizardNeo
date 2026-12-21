@@ -212,17 +212,32 @@ public var dbiTitleModeFailureHint: String {
 
 /// 顶部小框大标题。
 public var dbiTitleModeTitle: String {
-    tr("完整高内存模式（Title Mode）")
+    tr("建议使用完整高内存模式（Title Mode）开启 DBI 传输安装游戏")
 }
 
 /// 顶部小框小字教程。
 public var dbiTitleModeTutorialBody: String {
-    tr("① 按住 R 不放 → ② 随便选一个已安装程序按 A 启动（R 一直按住）→ ③ 进入相册页面后选择 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接从相册启动 DBI：相册模式内存不足，安装会失败。")
+    tr("① 返回 Switch 主页面，按住 R 键不松手 → ② 保持按住 R，点击任意已安装游戏并按 A 启动 → ③ 进入 Homebrew Menu 页面后打开 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接双击相册启动 DBI：相册模式内存不足，可能会导致安装报错。")
 }
 
 /// 顶部教程全文（无障碍朗读）。
 public var dbiTitleModeTutorial: String {
-    tr("完整高内存模式（Title Mode）教程：① 按住 R 不放 → ② 随便选一个已安装程序按 A 启动（R 一直按住）→ ③ 进入相册页面后选择 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接从相册启动 DBI：相册模式内存不足，安装会失败。")
+    tr("建议使用完整高内存模式（Title Mode）开启 DBI 传输安装游戏：① 返回 Switch 主页面，按住 R 键不松手 → ② 保持按住 R，点击任意已安装游戏并按 A 启动 → ③ 进入 Homebrew Menu 页面后打开 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接双击相册启动 DBI：相册模式内存不足，可能会导致安装报错。")
+}
+
+/// 关闭顶部提示弹窗里的再次提醒。
+public var dbiTitleModeCloseWarning: String {
+    tr("如直接双击相册启动 DBI，可能会导致安装报错。建议使用完整高内存模式（Title Mode）开启 DBI 传输安装游戏。")
+}
+
+/// 本次关闭顶部提示：下次打开还会显示。
+public var dbiTitleModeCloseOnce: String {
+    tr("本次关闭（下次打开还会显示）")
+}
+
+/// 永久关闭顶部提示：以后不再显示。
+public var dbiTitleModeCloseForever: String {
+    tr("永久关闭（以后不再显示）")
 }
 
 /// 外部（守护进程）返回的中文消息翻译。
