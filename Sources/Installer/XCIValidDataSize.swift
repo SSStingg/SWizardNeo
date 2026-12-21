@@ -45,7 +45,7 @@ enum XCIValidDataSize {
         // 0x118 有效数据末尾（0x200 字节为单位），
         // 0x130 根 HFS0 分区偏移。
         guard fileSize >= 0x1_0000,
-              let header = read(0, 0x200).map(Data.init),
+              let header = read(0, 0x200).map({ Data($0) }),
               header[0x100..<0x104] == Data("HEAD".utf8)
         else { return nil }
 
@@ -60,7 +60,7 @@ enum XCIValidDataSize {
 
         let hfs0Offset = header.loadLEUInt64(at: 0x130)
         guard hfs0Offset >= 0x200, hfs0Offset < validEnd,
-              let rootHeader = read(hfs0Offset, 0x10).map(Data.init),
+              let rootHeader = read(hfs0Offset, 0x10).map({ Data($0) }),
               rootHeader[0..<4] == Data("HFS0".utf8)
         else { return nil }
 
@@ -74,7 +74,7 @@ enum XCIValidDataSize {
         // 条目偏移相对数据区起点。
         let tableSize = 0x10 + entryCount * 0x40 + stringTableSize
         // Data 切片 startIndex 可能非零，归一化后下标才对齐。
-        guard let table = read(hfs0Offset, tableSize).map(Data.init)
+        guard let table = read(hfs0Offset, tableSize).map({ Data($0) })
         else { return nil }
         let dataOffset = hfs0Offset + UInt64(tableSize)
         let stringsStart = 0x10 + entryCount * 0x40
