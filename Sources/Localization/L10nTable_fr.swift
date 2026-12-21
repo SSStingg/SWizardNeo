@@ -1022,7 +1022,7 @@ extension L10nTable {
         "条目不在 SD 卡卷内，未删除": "L’élément n’est pas sur le volume de la carte SD ; non supprimé",
         "条目已变化或已换卡，未删除": "L’élément a changé ou la carte a été remplacée ; non supprimé",
         "没有选中要删除的条目。": "Aucun élément sélectionné pour suppression.",
-        "把 .nsp / .xci 文件或装着它们的文件夹拖到这里": "Déposez ici des fichiers .nsp / .xci, ou un dossier les contenant",
+        "把 .nsp / .nsz / .xci / .xcz 游戏包或装着它们的文件夹拖到这里": "Déposez ici des fichiers .nsp / .nsz / .xci / .xcz, ou un dossier les contenant",
         "文件太多，只扫描了前一部分，如有遗漏请分批拖入。": "Trop de fichiers ; seule la première partie a été analysée. Déposez le reste par lots si besoin.",
         "没有可上传的文件。": "Aucun fichier à envoyer.",
         "这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。": "Seuls les paquets de jeu .nsp / .nsz / .xci / .xcz peuvent être installés ici. Déposez un paquet de jeu (ou un dossier en contenant).",

@@ -52,7 +52,7 @@ struct DropZoneView: View {
                         lineWidth: 1)
                 )
                 .scaleEffect(isTargeted ? 1.08 : 1)
-            Text(tr("把 .nsp / .xci 文件或装着它们的文件夹拖到这里"))
+            Text(tr("把 .nsp / .nsz / .xci / .xcz 游戏包或装着它们的文件夹拖到这里"))
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(SWTheme.textPrimary)
             Button(tr("或浏览选择…")) { openFilePicker() }
