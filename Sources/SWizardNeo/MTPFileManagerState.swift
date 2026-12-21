@@ -185,6 +185,9 @@ final class MTPFileManagerState {
         let pathNames: [String]
         let parentID: UInt32
         let queueIDs: [UUID]
+        /// 入队时智能识别的提示（忽略了什么/该放哪），
+        /// 执行时显示到横幅，排队批也不丢。
+        var dropNotice: String? = nil
     }
 
     enum ConflictDecision: Equatable {
@@ -1421,6 +1424,23 @@ final class MTPFileManagerState {
                 ?? tr("当前分区不允许上传。")
             return
         }
+        // 安装入口入队前先展开：不管拖几层文件夹，队列里
+        // 只出现游戏包本身（与 DBIbackend / FTP 同一口径），
+        // 绝不拿顶层文件夹名当一条队列项。非游戏包丢弃并
+        // 按类型指路；一个游戏包都没有就不入队、直接提示。
+        var urls = urls
+        var dropNotice: String?
+        if storage.isInstallEntrance {
+            let result = DropFileFilter.resolveInstallDrop(urls)
+            dropNotice = DropFileFilter.installDropNotice(result)
+            guard !result.accepted.isEmpty else {
+                errorMessage = dropNotice
+                    ?? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
+                if let dropNotice { log(dropNotice, level: .warning) }
+                return
+            }
+            urls = result.accepted
+        }
         if !isProcessingUploadQueue, pendingUploads.isEmpty {
             uploadQueue = []
             uploadSummaryPrompt = nil
@@ -1437,7 +1457,7 @@ final class MTPFileManagerState {
             deviceSerial: deviceInfo?.serialNumber ?? "",
             connectionGeneration: connectGeneration,
             pathNames: currentPathNames, parentID: currentParentID,
-            queueIDs: queueIDs))
+            queueIDs: queueIDs, dropNotice: dropNotice))
         if isProcessingUploadQueue {
             log(trf("已加入队列 {0} 个文件", urls.count))
             return
@@ -1612,7 +1632,7 @@ final class MTPFileManagerState {
         // 拖放智能识别：受限分区只收该放的东西，错放的丢弃
         // 并按类型指路；SD 卡/自定义等普通目录不限文件类型。
         // 文件夹已在 expandUploadJobs 递归展开，这里只判文件。
-        var dropNotice: String?
+        var dropNotice: String? = pending.dropNotice
         let inModsAndCheats = storage.kind == .installedGames
             && targetPathNames.contains("Mods & Cheats")
         if storage.isInstallEntrance || storage.kind == .saves
@@ -1652,6 +1672,11 @@ final class MTPFileManagerState {
                             + " " + guidance
                 } else {
                     dropNotice = guidance
+                }
+                if let enqueueNotice = pending.dropNotice,
+                   let filterNotice = dropNotice,
+                   enqueueNotice != filterNotice {
+                    dropNotice = enqueueNotice + " " + filterNotice
                 }
                 log(dropNotice ?? "", level: .warning)
             }

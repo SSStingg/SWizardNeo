@@ -149,9 +149,52 @@ final class MTPFileManagerStateTests: XCTestCase {
             $0.storageID == sdInstall.id
                 && $0.parentID == MTPDaemonCodec.rootParentID
         })
+        XCTAssertEqual(Set(state.uploadQueue.map(\.name)),
+                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
         XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
         XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
         XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
+    }
+
+    /// 回归：拖上一级文件夹（里面再套 xci本体/upd/汉化 zip）
+    /// 到安装入口，上传队列只显 2 个游戏包，不显顶层文件夹名
+    /// （真机：队列显示「岩仓亚里亚」224 字节，看不出几个包）。
+    func testUploadParentFolderToSDInstallQueueShowsOnlyPackages() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
+        await state.selectStorage(sdInstall)
+        let parent = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("岩仓亚里亚")
+        let body = parent.appendingPathComponent("xci本体")
+        let upd = parent.appendingPathComponent("upd-v1.0.2")
+        let mod = parent.appendingPathComponent("010061701DB38000")
+        for dir in [body, upd, mod] {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+        }
+        try "body".write(to: body.appendingPathComponent("[010061701DB38800][v0].xci"),
+                         atomically: true, encoding: .utf8)
+        try "upd".write(to: upd.appendingPathComponent("[UPD][v1.0.2].nsz"),
+                        atomically: true, encoding: .utf8)
+        try "zip".write(to: parent.appendingPathComponent("1.0.2汉化补丁.zip"),
+                        atomically: true, encoding: .utf8)
+        try "mod".write(to: mod.appendingPathComponent("system.mpk"),
+                        atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(
+            at: parent.deletingLastPathComponent()) }
+        await state.upload(urls: [parent])
+        XCTAssertEqual(state.uploadQueue.count, 2)
+        XCTAssertEqual(Set(state.uploadQueue.map(\.name)),
+                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        XCTAssertFalse(state.uploadQueue.contains { $0.name == "岩仓亚里亚" })
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
+        XCTAssertTrue(daemon.mkdirs.isEmpty)
+        XCTAssertEqual(Set(daemon.uploads.map(\.name)),
+                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
 
     func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
