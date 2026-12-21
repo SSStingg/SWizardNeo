@@ -82,6 +82,8 @@ final class AppState {
     private var monitorTask: Task<Void, Never>?
     private let preferences: PreferencesStore
     private let ftpProbe: any FTPReachabilityProbing
+    /// FTP 首次连接失败后的自动重试间隔（测试可注入零延迟）。
+    private let ftpProbeRetryDelay: Duration
     private let appVersionProvider: any AppVersionProviding
     private let diagnosticsExportRunner: any DiagnosticsExportRunning
 
@@ -94,7 +96,8 @@ final class AppState {
         diagnosticsExportRunner: (any DiagnosticsExportRunning)? = nil,
         coordinator: InstallationCoordinator? = nil,
         fileDaemon: (any MTPFileDaemonProtocol)? = nil,
-        ftpProbe: any FTPReachabilityProbing = NWFTPReachabilityProbe()
+        ftpProbe: any FTPReachabilityProbing = NWFTPReachabilityProbe(),
+        ftpProbeRetryDelay: Duration = .seconds(1.5)
     ) {
         let flag = _isTransferActive
         let resolvedCoordinator = coordinator ?? InstallationCoordinator()
@@ -112,6 +115,7 @@ final class AppState {
         })
         self.preferences = preferences
         self.ftpProbe = ftpProbe
+        self.ftpProbeRetryDelay = ftpProbeRetryDelay
         self.appVersionProvider = appVersionProvider
         self.appUpdate = AppUpdateState(
             currentVersion: SemanticVersion.parseLoose(
@@ -396,7 +400,8 @@ final class AppState {
     private var ftpProbeTask: Task<Void, Never>?
     private var ftpProbeGeneration = 0
 
-    /// 点「连接」/进 FTP 页/选档案时调用：先查格式，再真连一次 TCP 探测。
+    /// 点「连接」/进 FTP 页/选档案时调用：先查格式，再真连 TCP 探测，
+    /// 失败自动重试 3 次，仍失败才报错等用户手动连接。
     /// 这样 macOS 本地网络权限弹窗在连接阶段就出现，不等首次传输失败；
     /// 「已就绪」也只在真连上后才显示。
     /// forceReprobe：进 FTP 页时即使已连接也复探一次，
@@ -429,9 +434,27 @@ final class AppState {
 
         ftpProbeTask = Task { [weak self] in
             guard let self else { return }
-            let result = await ftpProbe.probe(connection)
-            // 探测期间地址又被改/重新连接：旧结果作废
-            guard generation == ftpProbeGeneration, !Task.isCancelled else { return }
+            // 首次连接失败自动重试 3 次（连首次共探 4 次）：Switch 的 FTP
+            // 服务刚启动、Wi-Fi 刚唤醒时第一次常吃拒绝/超时，给它机会自愈；
+            // 3 次重试仍失败才报错，之后由用户手动再点连接。
+            var result: FTPProbeResult?
+            for retry in 0...3 {
+                result = await ftpProbe.probe(connection)
+                // 探测期间地址又被改/重新连接/切模式取消：旧结果作废，不再重试
+                guard generation == ftpProbeGeneration, !Task.isCancelled else { return }
+                if case .reachable = result { break }
+                guard retry < 3 else { break }
+                coordinator.log(
+                    trf("[FTP] 连接失败，正在自动重试（{0}/3）…", retry + 1),
+                    level: .warning)
+                do {
+                    try await Task.sleep(for: ftpProbeRetryDelay)
+                } catch {
+                    return
+                }
+                guard generation == ftpProbeGeneration, !Task.isCancelled else { return }
+            }
+            guard let result else { return }
             isFTPProbing = false
             switch result {
             case .reachable:

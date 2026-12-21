@@ -139,10 +139,12 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(state.ftpAddressValidated)
     }
 
-    func testClickConnect_Unreachable_ShowsErrorNotReady() async {
+    func testClickConnect_Unreachable_RetriesThreeTimesThenShowsErrorNotReady() async {
         let store = InMemoryPreferencesStore()
+        let probe = MockFTPProbe(result: .unreachable("连不上：测试"))
         let state = AppState(preferences: store,
-                             ftpProbe: MockFTPProbe(result: .unreachable("连不上：测试")))
+                             ftpProbe: probe,
+                             ftpProbeRetryDelay: .zero)
         state.coordinator.transportMode = .network
         state.coordinator.ftpAddress = "192.168.1.100:5000"
 
@@ -150,10 +152,59 @@ final class AppStateTests: XCTestCase {
         XCTAssertTrue(state.isFTPProbing)
         try? await Task.sleep(for: .seconds(0.3))
 
+        // 首次 + 自动重试 3 次，全部失败后才报错，等用户手动再连接
+        XCTAssertEqual(probe.probedAddresses.count, 4)
         XCTAssertFalse(state.isFTPProbing)
         XCTAssertFalse(state.ftpAddressValidated)
         XCTAssertEqual(state.ftpValidationError, "连不上：测试")
         XCTAssertNil(store.string(forKey: "swizard.ftp.lastAddress"))
+    }
+
+    func testClickConnect_FailsTwiceThenReachable_AutoRetryConnects() async {
+        let store = InMemoryPreferencesStore()
+        let probe = SequencedFTPProbe(results: [
+            .unreachable("连不上：第一次"),
+            .unreachable("连不上：第二次"),
+            .reachable,
+        ])
+        let state = AppState(preferences: store,
+                             ftpProbe: probe,
+                             ftpProbeRetryDelay: .zero)
+        state.coordinator.transportMode = .network
+        state.coordinator.ftpAddress = "192.168.1.100:5000"
+
+        state.validateFTPAddress()
+        try? await Task.sleep(for: .seconds(0.3))
+
+        XCTAssertEqual(probe.probedAddresses.count, 3)
+        XCTAssertFalse(state.isFTPProbing)
+        XCTAssertTrue(state.ftpAddressValidated)
+        XCTAssertNil(state.ftpValidationError)
+        XCTAssertEqual(store.string(forKey: "swizard.ftp.lastAddress"), "192.168.1.100:5000")
+    }
+
+    func testFTPProbeCancelDuringRetryDelay_StopsRetrying() async {
+        let store = InMemoryPreferencesStore()
+        let probe = SequencedFTPProbe(results: [
+            .unreachable("连不上：第一次"),
+            .reachable,
+        ])
+        let state = AppState(preferences: store,
+                             ftpProbe: probe,
+                             ftpProbeRetryDelay: .milliseconds(200))
+        state.coordinator.transportMode = .network
+        state.coordinator.ftpAddress = "192.168.1.100:5000"
+
+        state.validateFTPAddress()
+        // 等首次探测失败、进入重试间隔后取消
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(probe.probedAddresses.count, 1)
+        state.cancelFTPProbe()
+        try? await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertEqual(probe.probedAddresses.count, 1, "取消后不应再自动重试")
+        XCTAssertFalse(state.isFTPProbing)
+        XCTAssertFalse(state.ftpAddressValidated)
     }
 
     func testEnteringFTPMode_ProbesSavedAddress() async {
@@ -446,5 +497,20 @@ final class MockFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
         probedAddresses.append(connection.displayString)
         return result
+    }
+}
+
+/// FTP 探测 mock：按顺序返回预设结果，验证自动重试。
+final class SequencedFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
+    private var results: [FTPProbeResult]
+    private(set) var probedAddresses: [String] = []
+
+    init(results: [FTPProbeResult]) {
+        self.results = results
+    }
+
+    func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
+        probedAddresses.append(connection.displayString)
+        return results.isEmpty ? .unreachable("连不上：无预设结果") : results.removeFirst()
     }
 }

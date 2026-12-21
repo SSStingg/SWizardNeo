@@ -102,6 +102,7 @@ extension L10nTable {
         "[FTP] 已断开连接。": "[FTP] Desconectado.",
         "[FTP] 已连接 {0}，可通过 FTP 安装。": "[FTP] Conectado a {0}; instalação via FTP disponível.",
         "[FTP] 正在连接 {0}…": "[FTP] Conectando a {0}…",
+        "[FTP] 连接失败，正在自动重试（{0}/3）…": "[FTP] Falha na conexão; tentando novamente automaticamente ({0}/3)…",
         "[Hekate USB] SD 卡卷已消失（已弹出或断开）。": "[Hekate USB] O volume do cartão SD sumiu (ejetado ou desconectado).",
         "[Hekate USB] {0}超过 10 秒无响应，已中止传输。": "[Hekate USB] {0} sem resposta por mais de 10 segundos; transferência interrompida.",
         "[Hekate USB] 「{0}」已在目标位置，跳过自拷。": "[Hekate USB] “{0}” já está no destino; cópia para si mesmo ignorada.",
