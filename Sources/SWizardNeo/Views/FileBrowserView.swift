@@ -988,6 +988,9 @@ struct FileBrowserView: View {
                                 .frame(width: 72, alignment: .trailing)
                         }
                         .font(.system(size: 13))
+                        // 队列行太挤写不下原因，悬停可看；
+                        // 完成汇总弹窗会逐项写清。
+                        .help(item.skipReason ?? "")
                     }
                 }
             }
@@ -1241,6 +1244,24 @@ struct FileBrowserView: View {
                 Text(trf("已取消 {0} 个。", summary.cancelled))
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
+            }
+            if !summary.skippedItems.isEmpty {
+                Text(tr("跳过的文件及原因："))
+                    .font(.system(size: 15, weight: .semibold))
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(Array(summary.skippedItems.enumerated()),
+                                id: \.offset) { _, item in
+                            Label(item.reason,
+                                  systemImage: "forward.circle.fill")
+                                .font(.system(size: 14))
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: 180)
             }
             if !summary.failedNames.isEmpty {
                 Text(tr("失败的文件："))

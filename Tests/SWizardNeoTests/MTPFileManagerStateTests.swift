@@ -200,6 +200,35 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
 
+    /// 合并包已含更新时单独更新包跳过：完成汇总弹窗
+    /// 逐项写清原因，不只显「已跳过」。
+    func testSDInstallMergedPackageSkipReasonInSummary() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
+        await state.selectStorage(sdInstall)
+        let merged = try makeTempDataFile(
+            name: "merged.xci", data: Self.mergedXCIData())
+        let upd = try makeTempDataFile(
+            name: "upd.nsz", data: Self.updateNSZData())
+        defer { [merged, upd].forEach {
+            try? FileManager.default.removeItem(at: $0) } }
+        await state.upload(urls: [upd, merged])
+        XCTAssertEqual(daemon.uploads.map(\.name), ["merged.xci"])
+        XCTAssertEqual(state.uploadQueue.first { $0.name == "upd.nsz" }?.status,
+                       .skipped)
+        XCTAssertEqual(state.uploadQueue.first { $0.name == "merged.xci" }?.status,
+                       .done)
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 1)
+        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 1)
+        XCTAssertEqual(state.uploadSummaryPrompt?.skippedItems.map(\.name),
+                       ["upd.nsz"])
+        XCTAssertTrue(state.uploadSummaryPrompt?.skippedItems.first?
+            .reason.contains("主程序包内已包含此更新") == true)
+        XCTAssertTrue(state.uploadQueue.first { $0.name == "upd.nsz" }?
+            .skipReason?.contains("主程序包内已包含此更新") == true)
+    }
+
     /// 回归：安装入口第二包被 DBI 以 PTP 2002 拒绝（上一包
     /// 还在安装收尾）必须自动等待重试，不能直接判失败
     /// （真机：XCI 传完后 UPD NSZ 立即 2002 失败）。
@@ -355,6 +384,8 @@ final class MTPFileManagerStateTests: XCTestCase {
         state.resolveConflict(.skip)
         await uploadTask.value
         XCTAssertTrue(daemon.uploads.isEmpty)
+        XCTAssertTrue(state.uploadSummaryPrompt?.skippedItems.first?
+            .reason.contains("你选择跳过同名文件") == true)
     }
 
     func testUploadConflictKeepBothRenames() async throws {
@@ -742,6 +773,80 @@ final class MTPFileManagerStateTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    private func makeTempDataFile(name: String, data: Data) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory,
+                                                withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    /// 最小 PFS0：只放票据名，供 PackageTitleIDs 读 Title ID。
+    private static func pfs0Data(names: [String]) -> Data {
+        var strings = Data()
+        var offsets: [Int] = []
+        for name in names {
+            offsets.append(strings.count)
+            strings.append(Data(name.utf8)); strings.append(0)
+        }
+        var data = Data("PFS0".utf8)
+        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        le32(UInt32(names.count)); le32(UInt32(strings.count)); le32(0)
+        var offset: UInt64 = 0
+        for index in names.indices {
+            le64(offset); le64(16); le32(UInt32(offsets[index])); le32(0)
+            offset += 16
+        }
+        data.append(strings)
+        data.append(Data(count: names.count * 16))
+        return data
+    }
+
+    private static func hfs0Data(entries: [(String, Int)]) -> Data {
+        var strings = Data()
+        var offsets: [Int] = []
+        for (name, _) in entries {
+            offsets.append(strings.count)
+            strings.append(Data(name.utf8)); strings.append(0)
+        }
+        var data = Data("HFS0".utf8)
+        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        le32(UInt32(entries.count)); le32(UInt32(strings.count)); le32(0)
+        var offset: UInt64 = 0
+        for (index, entry) in entries.enumerated() {
+            le64(offset); le64(UInt64(entry.1))
+            le32(UInt32(offsets[index])); le32(0)
+            data.append(Data(count: 40))
+            offset += UInt64(entry.1)
+        }
+        data.append(strings)
+        return data
+    }
+
+    /// 合并 XCI：secure 分区含本体+更新两张票据。
+    private static func mergedXCIData() -> Data {
+        let secure = hfs0Data(entries: [
+            ("aaaa.nca", 16),
+            ("010061701db380000000000000000011.tik", 16),
+            ("010061701db388000000000000000011.tik", 16),
+        ]) + Data(count: 48)
+        let root = hfs0Data(entries: [("secure", secure.count)])
+        var header = Data(count: 0x200)
+        header.replaceSubrange(0x100..<0x104, with: Data("HEAD".utf8))
+        for i in 0..<8 {
+            header[0x130 + i] = UInt8((UInt64(0x200) >> (8 * i)) & 0xff)
+        }
+        return header + root + secure
+    }
+
+    private static func updateNSZData() -> Data {
+        pfs0Data(names: ["010061701db388000000000000000011.tik"])
+    }
 
     private func makeTempFile(name: String, contents: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory

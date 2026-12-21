@@ -114,6 +114,17 @@ extension DropFileFilterTests {
         XCTAssertNotNil(DropFileFilter.installDropNotice(result))
     }
 
+    func testQueueSkipReasonShownVerbatim() throws {
+        let root = try makeTree(["merged.xci"])
+        let result = DropFileFilter.resolveInstallDrop(
+            [root.appendingPathComponent("merged.xci")])
+        let reason = "已跳过 upd.nsz：主程序包内已包含此更新（已读包内票据核对），重复安装会被 DBI 拒绝。"
+        let notice = DropFileFilter.installDropNotice(
+            result, queuedCount: 1, queueSkippedReasons: [reason])
+        XCTAssertTrue(notice?.contains("主程序包内已包含此更新") == true)
+        XCTAssertFalse(notice?.contains("已在队列中") == true)
+    }
+
     func testPurePackageDropHasNoNotice() throws {
         let root = try makeTree(["game.nsp"])
         let result = DropFileFilter.resolveInstallDrop(

@@ -78,6 +78,11 @@ public final class InstallationCoordinator {
     /// 日志上限，防长会话无限增长拖慢界面。
     private static let maxLogEntries = 2000
     private var queuedURLs: [URL] = []
+    /// 入队时跳过的包及原因（完整句）：开始时横幅/日志
+    /// 说过一次，完成时再逐项写清，免得只剩「已跳过」
+    /// 莫名其妙。完成/取消/清队列后清除，失败保留供重试
+    /// 成功时再报。
+    private var pendingSkipReasons: [String] = []
     /// 本轮启动时的模式快照：cancel 按它判断怎么通知对端，
     /// 不读可能已被界面改掉的 transportMode。
     private var runningMode: TransportMode?
@@ -130,8 +135,18 @@ public final class InstallationCoordinator {
     /// 入队结果：实际新增 / 同名等原因跳过 / 传输中整批未入。
     /// 调用方横幅必须按实际新增对账，不能拿拖入数冒充已加入。
     public struct QueueResult: Equatable {
+        public struct SkippedItem: Equatable {
+            public let name: String
+            /// 完整一句（含文件名与跳过原因）。
+            public let reason: String
+            public init(name: String, reason: String) {
+                self.name = name
+                self.reason = reason
+            }
+        }
         public var added: [URL] = []
-        public var skippedNames: [String] = []
+        public var skippedItems: [SkippedItem] = []
+        public var skippedNames: [String] { skippedItems.map(\.name) }
         public var busy = false
     }
 
@@ -144,6 +159,7 @@ public final class InstallationCoordinator {
         }
         if state == .complete {
             removeAllQueued()
+            pendingSkipReasons = []
             state = .idle
         }
 
@@ -163,8 +179,13 @@ public final class InstallationCoordinator {
             }
             // FileServer keys by name, so a second file with the same name can't be served.
             guard !queuedURLs.contains(where: { $0.lastPathComponent == name }) else {
-                log(trf("已跳过 {0}：已在队列中", name), level: .warning)
-                result.skippedNames.append(name)
+                let reason = trf("已跳过 {0}：已在队列中", name)
+                log(reason, level: .warning)
+                result.skippedItems.append(
+                    QueueResult.SkippedItem(name: name, reason: reason))
+                if !pendingSkipReasons.contains(reason) {
+                    pendingSkipReasons.append(reason)
+                }
                 continue
             }
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
@@ -186,14 +207,21 @@ public final class InstallationCoordinator {
         if !redundant.isEmpty {
             for index in redundant.sorted(by: >) {
                 let url = queuedURLs[index]
-                log(trf("跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。",
-                        url.lastPathComponent),
-                    level: .warning)
+                let reason = PackageTitleIDs.redundantReason(
+                    name: url.lastPathComponent,
+                    titleSet: titleSets[index],
+                    titleSets: titleSets)
+                log(reason, level: .warning)
                 queuedURLs.remove(at: index)
                 fileServer.remove(fileName: url.lastPathComponent)
                 progress.remove(name: url.lastPathComponent)
                 result.added.removeAll { $0 == url }
-                result.skippedNames.append(url.lastPathComponent)
+                result.skippedItems.append(
+                    QueueResult.SkippedItem(
+                        name: url.lastPathComponent, reason: reason))
+                if !pendingSkipReasons.contains(reason) {
+                    pendingSkipReasons.append(reason)
+                }
             }
         }
 
@@ -207,6 +235,7 @@ public final class InstallationCoordinator {
     public func clearQueue() {
         guard !state.isBusy else { return }
         removeAllQueued()
+        pendingSkipReasons = []
         state = .idle
     }
 
@@ -349,6 +378,7 @@ public final class InstallationCoordinator {
         isCancelling = false
         state = .idle
         removeAllQueued()
+        pendingSkipReasons = []
         logs.removeAll()
         networkInfo = nil
     }
@@ -397,7 +427,20 @@ public final class InstallationCoordinator {
     private func finishClearingQueue(_ newState: State, generation: Int) {
         guard generation == installGeneration else { return }
         removeAllQueued()
+        if newState != .complete {
+            pendingSkipReasons = []
+        }
         state = newState
+    }
+
+    /// 完成时逐项复述跳过原因并清除：入队时的横幅容易
+    /// 被传输日志刷掉，完成只报「安装完成」用户会忘了
+    /// 那个包为什么没装。须在完成日志之后调用。
+    private func logCompletionSkipReasons() {
+        for reason in pendingSkipReasons {
+            log(reason, level: .warning)
+        }
+        pendingSkipReasons = []
     }
 
     /// 本轮只强制断开一次：看门狗、协议中止、取消与异常
@@ -477,6 +520,7 @@ public final class InstallationCoordinator {
                 progress.markAllComplete()
                 finishClearingQueue(.complete, generation: generation)
                 log(tr("安装完成！队列已自动清空。"), level: .info)
+                logCompletionSkipReasons()
             } else {
                 progress.markComplete(fileNames: installed)
                 var message = trf("部分完成：{0}/{1} 个文件已传输；",
@@ -650,6 +694,7 @@ public final class InstallationCoordinator {
 
             finishClearingQueue(.complete, generation: generation)
             log(tr("安装完成！队列已自动清空。"), level: .info)
+            logCompletionSkipReasons()
         } catch is CancellationError {
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，队列已自动清空。"), level: .warning)
@@ -719,6 +764,7 @@ public final class InstallationCoordinator {
 
             finishClearingQueue(.complete, generation: generation)
             log(tr("全部文件上传完成，以 Switch 显示为准。队列已自动清空。"), level: .info)
+            logCompletionSkipReasons()
             if generation == installGeneration {
                 onNetworkTransferEnded?(true)
             }

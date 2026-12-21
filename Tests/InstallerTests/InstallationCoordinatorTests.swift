@@ -517,7 +517,103 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.progress.files.map(\.name), ["update.nsp"])
     }
 
+    /// 合并包已含更新：入队跳过原因明说主程序包内已
+    /// 包含（不许写「已在队列中」），完成时日志再复述。
+    @MainActor
+    func testMergedPackageSkipReasonQueuedAndRepeatedOnComplete() async throws {
+        let session = MockMTPSession()
+        session.shouldSucceed = true
+        let coordinator = InstallationCoordinator(
+            transport: IdleMockTransport(), mtpSession: session)
+        coordinator.transportMode = .mtp
+        let merged = try createTempFile(
+            name: "merged_skip.xci", content: Self.mergedXCIData())
+        let upd = try createTempFile(
+            name: "upd_skip.nsz", content: Self.updateNSZData())
+        defer { cleanup(merged); cleanup(upd) }
+        let result = coordinator.queueFiles([upd, merged])
+        XCTAssertEqual(result.added, [merged])
+        XCTAssertEqual(result.skippedItems.map(\.name), ["upd_skip.nsz"])
+        XCTAssertTrue(result.skippedItems.first?.reason
+            .contains("主程序包内已包含此更新") == true)
+        XCTAssertFalse(result.skippedItems.first?.reason
+            .contains("已在队列中") == true)
+        coordinator.startInstallation()
+        await coordinator.waitForInstallToFinish()
+        XCTAssertEqual(coordinator.state, .complete)
+        let messages = coordinator.logs.map(\.message)
+        let completeIndex = try XCTUnwrap(messages.firstIndex {
+            $0.contains("安装完成")
+        })
+        XCTAssertTrue(messages[completeIndex...].contains {
+            $0.contains("upd_skip.nsz")
+                && $0.contains("主程序包内已包含此更新")
+        }, "完成时须再逐项写清跳过原因")
+    }
+
     // MARK: - Helpers
+
+    private static func pfs0Data(names: [String]) -> Data {
+        var strings = Data()
+        var offsets: [Int] = []
+        for name in names {
+            offsets.append(strings.count)
+            strings.append(Data(name.utf8)); strings.append(0)
+        }
+        var data = Data("PFS0".utf8)
+        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        le32(UInt32(names.count)); le32(UInt32(strings.count)); le32(0)
+        var offset: UInt64 = 0
+        for index in names.indices {
+            le64(offset); le64(16); le32(UInt32(offsets[index])); le32(0)
+            offset += 16
+        }
+        data.append(strings)
+        data.append(Data(count: names.count * 16))
+        return data
+    }
+
+    private static func hfs0Data(entries: [(String, Int)]) -> Data {
+        var strings = Data()
+        var offsets: [Int] = []
+        for (name, _) in entries {
+            offsets.append(strings.count)
+            strings.append(Data(name.utf8)); strings.append(0)
+        }
+        var data = Data("HFS0".utf8)
+        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
+        le32(UInt32(entries.count)); le32(UInt32(strings.count)); le32(0)
+        var offset: UInt64 = 0
+        for (index, entry) in entries.enumerated() {
+            le64(offset); le64(UInt64(entry.1))
+            le32(UInt32(offsets[index])); le32(0)
+            data.append(Data(count: 40))
+            offset += UInt64(entry.1)
+        }
+        data.append(strings)
+        return data
+    }
+
+    private static func mergedXCIData() -> Data {
+        let secure = hfs0Data(entries: [
+            ("aaaa.nca", 16),
+            ("010061701db380000000000000000011.tik", 16),
+            ("010061701db388000000000000000011.tik", 16),
+        ]) + Data(count: 48)
+        let root = hfs0Data(entries: [("secure", secure.count)])
+        var header = Data(count: 0x200)
+        header.replaceSubrange(0x100..<0x104, with: Data("HEAD".utf8))
+        for i in 0..<8 {
+            header[0x130 + i] = UInt8((UInt64(0x200) >> (8 * i)) & 0xff)
+        }
+        return header + root + secure
+    }
+
+    private static func updateNSZData() -> Data {
+        pfs0Data(names: ["010061701db388000000000000000011.tik"])
+    }
 
     private func createTempFile(name: String, content: Data) throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)

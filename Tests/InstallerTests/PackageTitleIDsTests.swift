@@ -113,6 +113,32 @@ final class PackageTitleIDsTests: XCTestCase {
             [])
     }
 
+    func testRedundantReasonWordingByTicketKind() {
+        let base = "010061701db38000"
+        let update = "010061701db38800"
+        let dlc = "010061701db38801"
+        // 更新被含本体的合并包覆盖：明说主程序包内已包含
+        XCTAssertTrue(PackageTitleIDs.redundantReason(
+            name: "upd.nsz", titleSet: [update],
+            titleSets: [[base, update], [update]])
+            .contains("主程序包内已包含此更新"))
+        // DLC / 相同包各说各的，不冒充更新
+        XCTAssertTrue(PackageTitleIDs.redundantReason(
+            name: "dlc.nsp", titleSet: [dlc],
+            titleSets: [[base, dlc], [dlc]])
+            .contains("已包含此 DLC"))
+        XCTAssertTrue(PackageTitleIDs.redundantReason(
+            name: "same.nsp", titleSet: [base],
+            titleSets: [[base], [base]])
+            .contains("同批已有相同游戏包"))
+        // 更新被不含本体的包覆盖：不许说主程序包
+        let generic = PackageTitleIDs.redundantReason(
+            name: "upd.nsz", titleSet: [update],
+            titleSets: [[update, dlc], [update]])
+        XCTAssertFalse(generic.contains("主程序包内已包含此更新"))
+        XCTAssertTrue(generic.contains("同批另一个包已包含它"))
+    }
+
     func testGarbageReturnsEmpty() {
         let data = Data(count: 1024)
         let ids = PackageTitleIDs.parse(

@@ -627,7 +627,7 @@ final class AppState {
         if let notice = DropFileFilter.installDropNotice(
             result,
             queuedCount: queueResult?.added.count,
-            queueSkippedNames: queueResult?.skippedNames ?? [],
+            queueSkippedReasons: queueResult?.skippedItems.map(\.reason) ?? [],
             queueBusy: queueResult?.busy ?? false) {
             installDropNotice = notice
             coordinator.log(notice, level: .warning)

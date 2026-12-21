@@ -160,15 +160,26 @@ final class MTPFileManagerState {
         let name: String
         let size: UInt64
         var status: Status = .waiting
+        /// 跳过原因（完整一句，含文件名）：队列行只显
+        /// 「已跳过」太挤，完成汇总弹窗逐项写清原因。
+        var skipReason: String? = nil
     }
 
-    /// 队列结束汇总弹窗：成功/失败/跳过数量 + 失败文件名逐个列出。
+    /// 队列结束汇总弹窗：成功/失败/跳过数量 + 失败文件名、
+    /// 跳过文件及原因逐个列出，不让用户对着「已跳过」猜。
     struct UploadSummary: Equatable {
+        struct SkippedItem: Equatable {
+            let name: String
+            /// 完整一句（含文件名），如「已跳过 X：主程序
+            /// 包内已包含此更新…」。
+            let reason: String
+        }
         let succeeded: Int
         let failed: Int
         let skipped: Int
         let cancelled: Int
         let failedNames: [String]
+        let skippedItems: [SkippedItem]
     }
 
     /// 待传批次：拖放当刻锁定目标分区/目录，排队期间用户
@@ -1390,11 +1401,19 @@ final class MTPFileManagerState {
     }
 
     private func setQueueStatus(_ ids: [UUID],
-                                _ status: UploadQueueItem.Status) {
+                                _ status: UploadQueueItem.Status,
+                                skipReason: String? = nil) {
         let wanted = Set(ids)
         for index in uploadQueue.indices
         where wanted.contains(uploadQueue[index].id) {
             uploadQueue[index].status = status
+            if status == .skipped {
+                uploadQueue[index].skipReason = skipReason
+                    ?? uploadQueue[index].skipReason
+                    ?? trf("已跳过 {0}：未上传。", uploadQueue[index].name)
+            } else if status != .waiting {
+                uploadQueue[index].skipReason = nil
+            }
         }
     }
 
@@ -1606,7 +1625,13 @@ final class MTPFileManagerState {
             failed: uploadQueue.filter { $0.status == .failed }.count,
             skipped: uploadQueue.filter { $0.status == .skipped }.count,
             cancelled: uploadQueue.filter { $0.status == .cancelled }.count,
-            failedNames: uploadQueue.filter { $0.status == .failed }.map(\.name))
+            failedNames: uploadQueue.filter { $0.status == .failed }.map(\.name),
+            skippedItems: uploadQueue.filter { $0.status == .skipped }.map {
+                UploadSummary.SkippedItem(
+                    name: $0.name,
+                    reason: $0.skipReason
+                        ?? trf("已跳过 {0}：未上传。", $0.name))
+            })
         if uploadQueue.count > 1 || summary.failed > 0 || summary.skipped > 0 {
             uploadSummaryPrompt = summary
         }
@@ -1659,15 +1684,17 @@ final class MTPFileManagerState {
         applyToAllDecision = nil
         let targetPathNames = pending.pathNames + (folder.map { [$0.name] } ?? [])
         guard storage.canUpload(path: targetPathNames) else {
-            setQueueStatus(pending.queueIDs, .skipped)
-            errorMessage = storage.restrictionHint(path: targetPathNames)
+            let reason = storage.restrictionHint(path: targetPathNames)
                 ?? tr("当前分区不允许上传。")
+            setQueueStatus(pending.queueIDs, .skipped, skipReason: reason)
+            errorMessage = reason
             return
         }
         var jobs = expandUploadJobs(urls: urls, queueIDs: pending.queueIDs)
         guard !jobs.isEmpty else {
-            setQueueStatus(pending.queueIDs, .skipped)
-            errorMessage = tr("所选文件展开后为空（可能不存在或读不到），未上传。")
+            let reason = tr("所选文件展开后为空（可能不存在或读不到），未上传。")
+            setQueueStatus(pending.queueIDs, .skipped, skipReason: reason)
+            errorMessage = reason
             log(tr("上传中止：展开后无文件。"), level: .error)
             return
         }
@@ -1677,6 +1704,9 @@ final class MTPFileManagerState {
         // 并按类型指路；SD 卡/自定义等普通目录不限文件类型。
         // 文件夹已在 expandUploadJobs 递归展开，这里只判文件。
         var dropNotice: String? = pending.dropNotice
+        // 每个队列项的跳过原因（完整句）：完成汇总逐项列，
+        // 不只在开始时横幅闪一下、队列里只剩「已跳过」。
+        var skipReasonsByQueueID: [UUID: [String]] = [:]
         let inModsAndCheats = storage.kind == .installedGames
             && targetPathNames.contains("Mods & Cheats")
         if storage.isInstallEntrance || storage.kind == .saves
@@ -1723,6 +1753,19 @@ final class MTPFileManagerState {
                     dropNotice = enqueueNotice + " " + filterNotice
                 }
                 log(dropNotice ?? "", level: .warning)
+                for file in rejectedFiles {
+                    let reason = DropFileFilter.guidance(for: [
+                        DropFileFilter.Rejected(
+                            name: file.name,
+                            kind: DropFileFilter.classify(file.source)),
+                    ]).joined(separator: " ")
+                    if !reason.isEmpty,
+                       !(skipReasonsByQueueID[file.queueID] ?? [])
+                           .contains(reason) {
+                        skipReasonsByQueueID[file.queueID, default: []]
+                            .append(reason)
+                    }
+                }
             }
             jobs = kept
             if storage.isInstallEntrance {
@@ -1757,9 +1800,11 @@ final class MTPFileManagerState {
                     titleSets: titleSets)
                 if !redundant.isEmpty {
                     for index in redundant.sorted() {
-                        let notice = trf(
-                            "跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。",
-                            jobs[index].name)
+                        let notice = PackageTitleIDs.redundantReason(
+                            name: jobs[index].name,
+                            titleSet: titleSets[index],
+                            titleSets: titleSets)
+                        skipReasonsByQueueID[jobs[index].queueID] = [notice]
                         log(notice, level: .warning)
                         dropNotice = dropNotice.map { $0 + " " + notice }
                             ?? notice
@@ -1772,8 +1817,13 @@ final class MTPFileManagerState {
             // 被过滤掉的条目标已跳过（文件夹里有文件被保留
             // 时 queueID 还在 kept 里，不误标）
             let keptIDs = Set(jobs.map(\.queueID))
-            setQueueStatus(pending.queueIDs.filter { !keptIDs.contains($0) },
-                           .skipped)
+            for queueID in pending.queueIDs
+            where !keptIDs.contains(queueID) {
+                setQueueStatus(
+                    [queueID], .skipped,
+                    skipReason: skipReasonsByQueueID[queueID]?
+                        .joined(separator: " "))
+            }
             guard !jobs.isEmpty else {
                 errorMessage = dropNotice
                     ?? tr("没有可上传的文件。")
@@ -1872,8 +1922,14 @@ final class MTPFileManagerState {
         var queueRemaining: [UUID: Int] = [:]
         for job in jobs { queueRemaining[job.queueID, default: 0] += 1 }
         var queueWorst: [UUID: UploadQueueItem.Status] = [:]
+        var queueSkipReasons: [UUID: [String]] = [:]
         func noteQueueJob(_ job: UploadJob,
-                          _ outcome: UploadQueueItem.Status) {
+                          _ outcome: UploadQueueItem.Status,
+                          skipReason: String? = nil) {
+            if outcome == .skipped, let skipReason,
+               !(queueSkipReasons[job.queueID] ?? []).contains(skipReason) {
+                queueSkipReasons[job.queueID, default: []].append(skipReason)
+            }
             let rank: [UploadQueueItem.Status: Int] =
                 [.done: 0, .skipped: 1, .cancelled: 2, .failed: 3]
             if (rank[outcome] ?? 0) > (rank[queueWorst[job.queueID] ?? .done] ?? 0) {
@@ -1881,8 +1937,13 @@ final class MTPFileManagerState {
             }
             queueRemaining[job.queueID, default: 1] -= 1
             if queueRemaining[job.queueID] == 0 {
-                setQueueStatus([job.queueID],
-                               queueWorst[job.queueID] ?? .done)
+                let finalStatus = queueWorst[job.queueID] ?? .done
+                setQueueStatus(
+                    [job.queueID], finalStatus,
+                    skipReason: finalStatus == .skipped
+                        ? queueSkipReasons[job.queueID]?
+                            .joined(separator: " ")
+                        : nil)
             }
         }
         // 分片睡：包间间隔/重试退避期间取消或切模式立即停，
@@ -1923,9 +1984,10 @@ final class MTPFileManagerState {
                 var overwrite = MTPOverwriteMode.fail
                 if let existing = listing[job.name.lowercased()] {
                     if existing.isDirectory {
-                        log(trf("跳过 {0}：设备上有同名文件夹。", job.name), level: .warning)
+                        let reason = trf("跳过 {0}：设备上有同名文件夹。", job.name)
+                        log(reason, level: .warning)
                         skipped += 1
-                        noteQueueJob(job, .skipped)
+                        noteQueueJob(job, .skipped, skipReason: reason)
                         continue
                     }
                     let decision = await askConflict(
@@ -1952,7 +2014,9 @@ final class MTPFileManagerState {
                     case .skip:
                         skipped += 1
                         batchCompletedBytes += job.size
-                        noteQueueJob(job, .skipped)
+                        noteQueueJob(
+                            job, .skipped,
+                            skipReason: trf("已跳过 {0}：你选择跳过同名文件。", job.name))
                         continue
                     case .replace:
                         overwrite = .replace
@@ -1962,9 +2026,10 @@ final class MTPFileManagerState {
                     }
                 }
                 if let invalid = MTPFileNameValidator.validate(remoteName) {
-                    log(trf("跳过 {0}：{1}", job.name, invalid), level: .warning)
+                    let reason = trf("跳过 {0}：{1}", job.name, invalid)
+                    log(reason, level: .warning)
                     skipped += 1
-                    noteQueueJob(job, .skipped)
+                    noteQueueJob(job, .skipped, skipReason: reason)
                     continue
                 }
                 guard let staging = daemon.stagingDirectory else {
@@ -2083,7 +2148,11 @@ final class MTPFileManagerState {
                     lastInstallPackageSentAt = ContinuousClock.now
                 }
                 batchCompletedBytes += job.size
-                noteQueueJob(job, result.skipped ? .skipped : .done)
+                noteQueueJob(
+                    job, result.skipped ? .skipped : .done,
+                    skipReason: result.skipped
+                        ? trf("已跳过 {0}：设备上已有同名文件。", job.name)
+                        : nil)
                 if result.skipped {
                     skipped += 1
                 } else {
@@ -2183,6 +2252,15 @@ final class MTPFileManagerState {
         } else if succeeded > 0 || skipped > 0 || failed > 0 {
             log(trf("上传完成：成功 {0}，跳过 {1}，失败 {2}。", succeeded, skipped, failed),
                 level: failed > 0 ? .warning : .info)
+            // 完成时再逐项写清跳过原因（汇总弹窗同样列）：
+            // 开始时的横幅容易被刷掉，只剩「已跳过」会莫名其妙。
+            for item in uploadQueue
+            where pending.queueIDs.contains(item.id)
+                && item.status == .skipped {
+                if let reason = item.skipReason {
+                    log(reason, level: .warning)
+                }
+            }
         }
         // 先清传输显示再刷新列表：刷新慢/卡住也不能让界面停在
         // 「正在传输」。

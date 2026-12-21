@@ -1,4 +1,5 @@
 import Foundation
+import Localization
 
 /// 游戏包内含的 Title ID 集合（读票据文件名，不解密）。
 ///
@@ -85,6 +86,47 @@ public enum PackageTitleIDs {
             }
         }
         return redundant
+    }
+
+    /// 跳过原因写清且只按票据核对结果说：更新被含
+    /// 本体的合并包覆盖才说「主程序包内已包含此更新」，
+    /// DLC / 相同包 / 其余子集各说各的，不拿更新文案
+    /// 冒充所有重复包。name 只用于拼完整一句。
+    public static func redundantReason(
+        name: String, titleSet: Set<String>,
+        titleSets: [Set<String>]
+    ) -> String {
+        let strictContainers = titleSets.filter {
+            titleSet.isStrictSubset(of: $0)
+        }
+        if !titleSet.isEmpty,
+           titleSet.allSatisfy({ $0.hasSuffix("800") }),
+           strictContainers.contains(where: { container in
+               titleSet.allSatisfy {
+                   container.contains(String($0.prefix(13)) + "000")
+               }
+           }) {
+            return trf(
+                "已跳过 {0}：主程序包内已包含此更新（已读包内票据核对），重复安装会被 DBI 拒绝。",
+                name)
+        }
+        if !titleSet.isEmpty,
+           titleSet.allSatisfy({
+               !$0.hasSuffix("000") && !$0.hasSuffix("800")
+           }),
+           !strictContainers.isEmpty {
+            return trf(
+                "已跳过 {0}：同批另一个包已包含此 DLC（已读包内票据核对），重复安装会被 DBI 拒绝。",
+                name)
+        }
+        if titleSets.filter({ $0 == titleSet }).count > 1 {
+            return trf(
+                "已跳过 {0}：同批已有相同游戏包，重复安装会被 DBI 拒绝。",
+                name)
+        }
+        return trf(
+            "跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。",
+            name)
     }
 
     private static func titleIDs(
