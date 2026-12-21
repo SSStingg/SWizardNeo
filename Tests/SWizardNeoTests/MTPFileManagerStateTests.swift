@@ -200,10 +200,13 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
 
-    /// 合并包已含更新时单独更新包跳过：完成汇总弹窗
-    /// 逐项写清原因，不只显「已跳过」。
-    func testSDInstallMergedPackageSkipReasonInSummary() async throws {
+    /// 不预先拒绝：合并包已含更新也两包都传先装；
+    /// 更新包被 DBI 拒绝失败后，汇总逐项写清原因
+    /// （主程序包内已包含此更新），不只显「失败」。
+    func testSDInstallMergedPackageFailureReasonInSummary() async throws {
         let (state, daemon, _) = makeState()
+        state.installRetryDelays = [.milliseconds(1)]
+        state.installPackageGap = .zero
         await state.connect()
         let sdInstall = state.storages.first { $0.kind == .sdInstall }!
         await state.selectStorage(sdInstall)
@@ -213,20 +216,23 @@ final class MTPFileManagerStateTests: XCTestCase {
             name: "upd.nsz", data: Self.updateNSZData())
         defer { [merged, upd].forEach {
             try? FileManager.default.removeItem(at: $0) } }
+        // 更新包被拒两次（首次+重试一次）后判失败
+        daemon.failUploadTimes = ["upd.nsz": 2]
         await state.upload(urls: [upd, merged])
-        XCTAssertEqual(daemon.uploads.map(\.name), ["merged.xci"])
+        // 本体先传、更新包也真传了（不预先跳过）
+        XCTAssertEqual(daemon.uploads.map(\.name),
+                       ["merged.xci", "upd.nsz", "upd.nsz"])
         XCTAssertEqual(state.uploadQueue.first { $0.name == "upd.nsz" }?.status,
-                       .skipped)
+                       .failed)
         XCTAssertEqual(state.uploadQueue.first { $0.name == "merged.xci" }?.status,
                        .done)
         XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 1)
-        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 1)
-        XCTAssertEqual(state.uploadSummaryPrompt?.skippedItems.map(\.name),
-                       ["upd.nsz"])
-        XCTAssertTrue(state.uploadSummaryPrompt?.skippedItems.first?
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 1)
+        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
+        XCTAssertTrue(state.uploadSummaryPrompt?.failedItems.first?
             .reason.contains("主程序包内已包含此更新") == true)
         XCTAssertTrue(state.uploadQueue.first { $0.name == "upd.nsz" }?
-            .skipReason?.contains("主程序包内已包含此更新") == true)
+            .failureReason?.contains("主程序包内已包含此更新") == true)
     }
 
     /// 回归：安装入口第二包被 DBI 以 PTP 2002 拒绝（上一包
@@ -831,8 +837,10 @@ final class MTPFileManagerStateTests: XCTestCase {
     /// 合并 XCI：secure 分区含本体+更新两张票据。
     private static func mergedXCIData() -> Data {
         let secure = hfs0Data(entries: [
-            ("aaaa.nca", 16),
-            ("010061701db380000000000000000011.tik", 16),
+            // 真机形态：本体无票据，只有更新票据；
+            // 本体+更新各一份 CNMT，共 2 份。
+            ("aaaa.cnmt.nca", 16),
+            ("bbbb.cnmt.nca", 16),
             ("010061701db388000000000000000011.tik", 16),
         ]) + Data(count: 48)
         let root = hfs0Data(entries: [("secure", secure.count)])
@@ -845,7 +853,8 @@ final class MTPFileManagerStateTests: XCTestCase {
     }
 
     private static func updateNSZData() -> Data {
-        pfs0Data(names: ["010061701db388000000000000000011.tik"])
+        pfs0Data(names: ["cccc.cnmt.nca",
+            "010061701db388000000000000000011.tik"])
     }
 
     private func makeTempFile(name: String, contents: String) throws -> URL {

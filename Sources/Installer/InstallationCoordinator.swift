@@ -83,6 +83,10 @@ public final class InstallationCoordinator {
     /// 莫名其妙。完成/取消/清队列后清除，失败保留供重试
     /// 成功时再报。
     private var pendingSkipReasons: [String] = []
+    /// 疑似被同批另一个包包含的包及失败原因（文件名→
+    /// 完整句）：不预先拒绝，照常入队先装；装失败/
+    /// 未完成时才把原因提示出来，装成功则静默清除。
+    private var containedFailureReasons: [String: String] = [:]
     /// 本轮启动时的模式快照：cancel 按它判断怎么通知对端，
     /// 不读可能已被界面改掉的 transportMode。
     private var runningMode: TransportMode?
@@ -160,6 +164,7 @@ public final class InstallationCoordinator {
         if state == .complete {
             removeAllQueued()
             pendingSkipReasons = []
+            containedFailureReasons = [:]
             state = .idle
         }
 
@@ -195,33 +200,31 @@ public final class InstallationCoordinator {
             result.added.append(url)
         }
 
-        // 同批重复包去重：合并包（本体+更新合一）已含
-        // 更新时，再单独装同版本更新包会被 DBI 确定性
-        // 拒绝。读各包票据 Title ID，被队列里另一个包
-        // 完全覆盖的移出队列并说明，不冒充失败。
-        let titleSets = queuedURLs.map {
-            PackageTitleIDs.titleIDs(url: $0)
+        // 同批包含判定只做标注、不预先拒绝：疑似被另
+        // 一个包包含的包照常入队先装（预判错了把主程
+        // 序跳掉代价更大，2026-12-21 真机 DBIbackend
+        // 跳 XCI 留更新包）；装失败/未完成时再用包内
+        // 核对结果提示原因，装成功静默。
+        // 本体→更新→DLC 排序：FTP/MTP 顺序安装时更新
+        // 包先于本体到达会被 DBI 拒绝；DBIbackend 清单
+        // 顺序也按此排。稳定排序，同级保持拖入顺序。
+        queuedURLs = queuedURLs.enumerated().sorted {
+            let rankL = PackageTitleIDs.installRank(
+                fileName: $0.element.lastPathComponent)
+            let rankR = PackageTitleIDs.installRank(
+                fileName: $1.element.lastPathComponent)
+            if rankL != rankR { return rankL < rankR }
+            return $0.offset < $1.offset
+        }.map(\.element)
+        let infos = queuedURLs.map {
+            PackageTitleIDs.info(url: $0)
         }
-        let redundant = PackageTitleIDs.redundantIndices(
-            titleSets: titleSets)
-        if !redundant.isEmpty {
-            for index in redundant.sorted(by: >) {
-                let url = queuedURLs[index]
-                let reason = PackageTitleIDs.redundantReason(
-                    name: url.lastPathComponent,
-                    titleSet: titleSets[index],
-                    titleSets: titleSets)
-                log(reason, level: .warning)
-                queuedURLs.remove(at: index)
-                fileServer.remove(fileName: url.lastPathComponent)
-                progress.remove(name: url.lastPathComponent)
-                result.added.removeAll { $0 == url }
-                result.skippedItems.append(
-                    QueueResult.SkippedItem(
-                        name: url.lastPathComponent, reason: reason))
-                if !pendingSkipReasons.contains(reason) {
-                    pendingSkipReasons.append(reason)
-                }
+        containedFailureReasons = [:]
+        for index in PackageTitleIDs.containedIndices(infos: infos) {
+            let name = queuedURLs[index].lastPathComponent
+            if let reason = PackageTitleIDs.failureReason(
+                name: name, info: infos[index], infos: infos) {
+                containedFailureReasons[name] = reason
             }
         }
 
@@ -236,6 +239,7 @@ public final class InstallationCoordinator {
         guard !state.isBusy else { return }
         removeAllQueued()
         pendingSkipReasons = []
+        containedFailureReasons = [:]
         state = .idle
     }
 
@@ -379,6 +383,7 @@ public final class InstallationCoordinator {
         state = .idle
         removeAllQueued()
         pendingSkipReasons = []
+        containedFailureReasons = [:]
         logs.removeAll()
         networkInfo = nil
     }
@@ -430,7 +435,21 @@ public final class InstallationCoordinator {
         if newState != .complete {
             pendingSkipReasons = []
         }
+        // 装成功/取消都不再提示疑似重复原因。
+        containedFailureReasons = [:]
         state = newState
+    }
+
+    /// 失败提示附疑似重复原因：只附指定文件（DBI
+    /// 未完成名单 / FTP·MTP 失败文件），没指定则附
+    /// 全部疑似包。装成功不调用、不提示。
+    private func appendingContainedReasons(
+        to message: String, fileNames: [String]? = nil
+    ) -> String {
+        let reasons = (fileNames ?? Array(containedFailureReasons.keys))
+            .compactMap { containedFailureReasons[$0] }
+        guard !reasons.isEmpty else { return message }
+        return message + " " + reasons.joined(separator: " ")
     }
 
     /// 完成时逐项复述跳过原因并清除：入队时的横幅容易
@@ -534,6 +553,11 @@ public final class InstallationCoordinator {
                                    insufficient.joined(separator: "、"))
                 }
                 message += tr("请在 Switch 上确认后重新安装未完成的文件。")
+                message = appendingContainedReasons(
+                    to: message,
+                    fileNames: notRequested + insufficient.map {
+                        String($0.split(separator: "（").first ?? "")
+                    })
                 setState(.error(message), generation: generation)
                 log(message, level: .warning)
             }
@@ -560,8 +584,10 @@ public final class InstallationCoordinator {
             if didConnect {
                 _ = await forceDisconnectOnce(generation: generation)
             }
-            setState(.error(error.localizedDescription), generation: generation)
-            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription), level: .error)
+            let message = appendingContainedReasons(
+                to: error.localizedDescription)
+            setState(.error(message), generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", message), level: .error)
         }
 
         try? await transport.disconnect()
@@ -699,8 +725,10 @@ public final class InstallationCoordinator {
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，队列已自动清空。"), level: .warning)
         } catch {
-            setState(.error(error.localizedDescription), generation: generation)
-            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription), level: .error)
+            let message = appendingContainedReasons(
+                to: error.localizedDescription)
+            setState(.error(message), generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", message), level: .error)
         }
     }
 
@@ -717,6 +745,7 @@ public final class InstallationCoordinator {
         }
 
         log(trf("正在连接 Switch FTP（{0}）…", connection.displayString), level: .info)
+        var currentFileName: String?
 
         do {
             setState(.transferring, generation: generation)
@@ -727,6 +756,7 @@ public final class InstallationCoordinator {
             for url in queuedURLs {
                 try Task.checkCancellation()
                 let fileName = url.lastPathComponent
+                currentFileName = fileName
                 // 重试跳过本轮已成功的文件，不重传已装好的。
                 if ftpCompletedFileNames.contains(fileName) {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
@@ -777,8 +807,11 @@ public final class InstallationCoordinator {
                 onNetworkTransferEnded?(false)
             }
         } catch {
-            setState(.error(error.localizedDescription), generation: generation)
-            log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", error.localizedDescription)
+            let message = appendingContainedReasons(
+                to: error.localizedDescription,
+                fileNames: currentFileName.map { [$0] })
+            setState(.error(message), generation: generation)
+            log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", message)
                 + tr("请在 Switch 上确认 DBI 已退出安装界面后再重试。"), level: .error)
             if generation == installGeneration {
                 onNetworkTransferEnded?(false)

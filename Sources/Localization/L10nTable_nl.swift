@@ -1047,5 +1047,9 @@ extension L10nTable {
         "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "“{0}” is homebrew (.nro). Zet het in de switch/-map van de SD-kaart, niet in een installatie-ingang.",
         "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "{0} spelpakket(ten) toegevoegd; {1} niet-gerelateerde bestand(en) genegeerd.",
         "文件夹「{0}」里没有找到游戏包。": "Geen spelpakket gevonden in map “{0}”.",
+        "{0} 未能安装：主程序包内已包含此更新（已读包内票据核对），重复安装被 DBI 拒绝。": "{0} kon niet worden geïnstalleerd: het basispakket bevat deze update al (geverifieerd via de pakkettickets); DBI heeft de dubbele installatie geweigerd.",
+        "{0} 未能安装：同批另一个包已包含此 DLC（已读包内票据核对），重复安装被 DBI 拒绝。": "{0} kon niet worden geïnstalleerd: een ander pakket in deze batch bevat deze DLC al (geverifieerd via de tickets); DBI heeft de dubbele installatie geweigerd.",
+        "{0} 未能安装：同批已有相同游戏包，重复安装被 DBI 拒绝。": "{0} kon niet worden geïnstalleerd: er zit al een identiek gamepakket in deze batch; DBI heeft de dubbele installatie geweigerd.",
+        "{0} 未能安装：同批另一个包已包含它（合并包常已含更新），重复安装被 DBI 拒绝。": "{0} kon niet worden geïnstalleerd: een ander pakket in deze batch bevat het al (samengevoegde pakketten bevatten vaak de update); DBI heeft de dubbele installatie geweigerd.",
     ]
 }

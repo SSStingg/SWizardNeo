@@ -517,10 +517,11 @@ final class InstallationCoordinatorTests: XCTestCase {
         XCTAssertEqual(coordinator.progress.files.map(\.name), ["update.nsp"])
     }
 
-    /// 合并包已含更新：入队跳过原因明说主程序包内已
-    /// 包含（不许写「已在队列中」），完成时日志再复述。
+    /// 不预先拒绝：合并包已含更新也两包都入队先装，
+    /// 装成功不提示疑似重复原因（失败才提示，见
+    /// PackageTitleIDs.failureReason 与 MTP 汇总测试）。
     @MainActor
-    func testMergedPackageSkipReasonQueuedAndRepeatedOnComplete() async throws {
+    func testMergedPackageNotPreSkippedBothQueued() async throws {
         let session = MockMTPSession()
         session.shouldSucceed = true
         let coordinator = InstallationCoordinator(
@@ -531,24 +532,16 @@ final class InstallationCoordinatorTests: XCTestCase {
         let upd = try createTempFile(
             name: "upd_skip.nsz", content: Self.updateNSZData())
         defer { cleanup(merged); cleanup(upd) }
+        // 更新包先拖入也不许把主程序跳掉：两包都入队
         let result = coordinator.queueFiles([upd, merged])
-        XCTAssertEqual(result.added, [merged])
-        XCTAssertEqual(result.skippedItems.map(\.name), ["upd_skip.nsz"])
-        XCTAssertTrue(result.skippedItems.first?.reason
-            .contains("主程序包内已包含此更新") == true)
-        XCTAssertFalse(result.skippedItems.first?.reason
-            .contains("已在队列中") == true)
+        XCTAssertEqual(Set(result.added), [merged, upd])
+        XCTAssertTrue(result.skippedItems.isEmpty)
         coordinator.startInstallation()
         await coordinator.waitForInstallToFinish()
         XCTAssertEqual(coordinator.state, .complete)
-        let messages = coordinator.logs.map(\.message)
-        let completeIndex = try XCTUnwrap(messages.firstIndex {
-            $0.contains("安装完成")
-        })
-        XCTAssertTrue(messages[completeIndex...].contains {
-            $0.contains("upd_skip.nsz")
-                && $0.contains("主程序包内已包含此更新")
-        }, "完成时须再逐项写清跳过原因")
+        XCTAssertFalse(coordinator.logs.contains {
+            $0.message.contains("主程序包内已包含此更新")
+        }, "装成功不提示疑似重复原因")
     }
 
     // MARK: - Helpers
@@ -598,8 +591,10 @@ final class InstallationCoordinatorTests: XCTestCase {
 
     private static func mergedXCIData() -> Data {
         let secure = hfs0Data(entries: [
-            ("aaaa.nca", 16),
-            ("010061701db380000000000000000011.tik", 16),
+            // 真机形态：本体无票据，只有更新票据；
+            // 本体+更新各一份 CNMT，共 2 份。
+            ("aaaa.cnmt.nca", 16),
+            ("bbbb.cnmt.nca", 16),
             ("010061701db388000000000000000011.tik", 16),
         ]) + Data(count: 48)
         let root = hfs0Data(entries: [("secure", secure.count)])
@@ -612,7 +607,8 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 
     private static func updateNSZData() -> Data {
-        pfs0Data(names: ["010061701db388000000000000000011.tik"])
+        pfs0Data(names: ["cccc.cnmt.nca",
+            "010061701db388000000000000000011.tik"])
     }
 
     private func createTempFile(name: String, content: Data) throws -> URL {

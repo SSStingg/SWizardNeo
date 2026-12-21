@@ -68,10 +68,11 @@ final class PackageTitleIDsTests: XCTestCase {
     }
 
     func testMergedXCIContainsBaseAndUpdate() {
-        // secure 分区含本体+更新两张票据的合并 XCI
+        // 真机合并 XCI：本体无票据，secure 分区只有
+        // 更新票据，但本体+更新各一份 CNMT（共 2 份）
         let secure = hfs0(entries: [
-            ("aaaa.nca", 16),
-            ("010061701db380000000000000000011.tik", 16),
+            ("aaaa.cnmt.nca", 16),
+            ("bbbb.cnmt.nca", 16),
             ("010061701db388000000000000000011.tik", 16),
         ])
         let secureData = secure + Data(count: 48)
@@ -89,7 +90,44 @@ final class PackageTitleIDsTests: XCTestCase {
             guard start + count <= data.count else { return nil }
             return Data(data[start..<(start + count)])
         }
-        XCTAssertEqual(ids, ["010061701db38000", "010061701db38800"])
+        XCTAssertEqual(ids, ["010061701db38800"])
+        let info = PackageTitleIDs.parseInfo(
+            ext: "xci", fileSize: UInt64(data.count)) { offset, count in
+            let start = Int(offset)
+            guard start + count <= data.count else { return nil }
+            return Data(data[start..<(start + count)])
+        }
+        XCTAssertEqual(info.contentMetaCount, 2)
+        XCTAssertTrue(info.isCartridgeImage)
+    }
+
+    /// 回归（2026-12-21 真机 DBIbackend）：合并 XCI
+    /// 与单独更新包票据集合相同，更新包先入队时旧
+    /// 逻辑按顺序留更新包、把含本体的 XCI 跳了。
+    /// 内容多者（CNMT 2 份的卡带镜像）必须胜出，
+    /// 与入队顺序无关，原因明说主程序包已包含更新。
+    func testMergedCartridgeWinsOverUpdateOnlyRegardlessOfOrder() {
+        let update = PackageTitleIDs.PackageInfo(
+            titleIDs: ["010061701db38800"], contentMetaCount: 1)
+        let merged = PackageTitleIDs.PackageInfo(
+            titleIDs: ["010061701db38800"], contentMetaCount: 2,
+            isCartridgeImage: true)
+        XCTAssertEqual(
+            PackageTitleIDs.redundantIndices(infos: [update, merged]),
+            [0])
+        XCTAssertEqual(
+            PackageTitleIDs.redundantIndices(infos: [merged, update]),
+            [1])
+        XCTAssertTrue(PackageTitleIDs.failureReason(
+            name: "upd.nsz", info: update, infos: [update, merged])?
+            .contains("主程序包内已包含此更新") == true)
+        // 没被包含的包不给原因，不猜
+        XCTAssertNil(PackageTitleIDs.failureReason(
+            name: "merged.xci", info: merged, infos: [update, merged]))
+        // 真相同包仍只留先到的一个
+        XCTAssertEqual(
+            PackageTitleIDs.redundantIndices(infos: [update, update]),
+            [1])
     }
 
     func testRedundantSubsetAndEqual() {

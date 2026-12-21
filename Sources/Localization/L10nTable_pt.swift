@@ -1047,5 +1047,9 @@ extension L10nTable {
         "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "“{0}” é homebrew (.nro). Coloque na pasta switch/ do SD, não em uma entrada de instalação.",
         "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "Adicionados {0} pacote(s) de jogo; ignorados {1} arquivo(s) sem relação.",
         "文件夹「{0}」里没有找到游戏包。": "Nenhum pacote de jogo encontrado na pasta “{0}”.",
+        "{0} 未能安装：主程序包内已包含此更新（已读包内票据核对），重复安装被 DBI 拒绝。": "{0} não pôde ser instalado: o pacote do jogo base já contém esta atualização (verificado nos tickets do pacote); o DBI recusou a instalação duplicada.",
+        "{0} 未能安装：同批另一个包已包含此 DLC（已读包内票据核对），重复安装被 DBI 拒绝。": "{0} não pôde ser instalado: outro pacote deste lote já contém este DLC (verificado nos tickets); o DBI recusou a instalação duplicada.",
+        "{0} 未能安装：同批已有相同游戏包，重复安装被 DBI 拒绝。": "{0} não pôde ser instalado: já existe um pacote de jogo idêntico neste lote; o DBI recusou a instalação duplicada.",
+        "{0} 未能安装：同批另一个包已包含它（合并包常已含更新），重复安装被 DBI 拒绝。": "{0} não pôde ser instalado: outro pacote deste lote já o contém (pacotes mesclados costumam incluir a atualização); o DBI recusou a instalação duplicada.",
     ]
 }

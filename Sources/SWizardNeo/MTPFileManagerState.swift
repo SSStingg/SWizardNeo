@@ -163,6 +163,9 @@ final class MTPFileManagerState {
         /// 跳过原因（完整一句，含文件名）：队列行只显
         /// 「已跳过」太挤，完成汇总弹窗逐项写清原因。
         var skipReason: String? = nil
+        /// 失败原因（完整一句）：汇总弹窗逐项写清，
+        /// 如重复安装被拒时明说主程序已包含此更新。
+        var failureReason: String? = nil
     }
 
     /// 队列结束汇总弹窗：成功/失败/跳过数量 + 失败文件名、
@@ -179,6 +182,7 @@ final class MTPFileManagerState {
         let skipped: Int
         let cancelled: Int
         let failedNames: [String]
+        let failedItems: [SkippedItem]
         let skippedItems: [SkippedItem]
     }
 
@@ -1626,6 +1630,11 @@ final class MTPFileManagerState {
             skipped: uploadQueue.filter { $0.status == .skipped }.count,
             cancelled: uploadQueue.filter { $0.status == .cancelled }.count,
             failedNames: uploadQueue.filter { $0.status == .failed }.map(\.name),
+            failedItems: uploadQueue.filter { $0.status == .failed }.map {
+                UploadSummary.SkippedItem(
+                    name: $0.name,
+                    reason: $0.failureReason ?? $0.name)
+            },
             skippedItems: uploadQueue.filter { $0.status == .skipped }.map {
                 UploadSummary.SkippedItem(
                     name: $0.name,
@@ -1643,24 +1652,7 @@ final class MTPFileManagerState {
     /// 依据文件名里的 16 位 Title ID 尾三位（000 本体、
     /// 800 更新、其余 DLC）与 [UPD] 标记。
     static func installPackageRank(_ fileName: String) -> Int {
-        let upper = fileName.uppercased()
-        if upper.contains("[UPD]") { return 1 }
-        var hexRun = ""
-        for character in upper {
-            if character.isHexDigit {
-                hexRun.append(character)
-                if hexRun.count == 16 {
-                    switch hexRun.suffix(3) {
-                    case "000": return 0
-                    case "800": return 1
-                    default: return 2
-                    }
-                }
-            } else {
-                hexRun = ""
-            }
-        }
-        return 3
+        PackageTitleIDs.installRank(fileName: fileName)
     }
 
     private func performUpload(_ pending: PendingUpload,
@@ -1707,6 +1699,9 @@ final class MTPFileManagerState {
         // 每个队列项的跳过原因（完整句）：完成汇总逐项列，
         // 不只在开始时横幅闪一下、队列里只剩「已跳过」。
         var skipReasonsByQueueID: [UUID: [String]] = [:]
+        // 疑似被同批另一个包包含：文件名→失败原因，
+        // 只在真失败时提示，不预先跳过。
+        var containedFailureReasons: [String: String] = [:]
         let inModsAndCheats = storage.kind == .installedGames
             && targetPathNames.contains("Mods & Cheats")
         if storage.isInstallEntrance || storage.kind == .saves
@@ -1788,30 +1783,20 @@ final class MTPFileManagerState {
                 for index in jobs.indices {
                     jobs[index].relativeDirectories = []
                 }
-                // 同批重复包去重：合并包（本体+更新合一）已
-                // 含更新时，再单独传同版本更新包会被 DBI
-                // 确定性拒绝（PTP 2002），重试无用。读各包
-                // 票据 Title ID，被同批另一个包完全覆盖的
-                // 直接跳过并说明，不冒充失败。
-                let titleSets = jobs.map {
-                    PackageTitleIDs.titleIDs(url: $0.source)
+                // 同批包含判定只做标注、不预先拒绝：疑似
+                // 被另一个包包含的包照常传先装（预判错了
+                // 把主程序跳掉代价更大）；被 DBI 拒绝失败
+                // 后再用包内核对结果提示原因，成功则静默。
+                let infos = jobs.map {
+                    PackageTitleIDs.info(url: $0.source)
                 }
-                let redundant = PackageTitleIDs.redundantIndices(
-                    titleSets: titleSets)
-                if !redundant.isEmpty {
-                    for index in redundant.sorted() {
-                        let notice = PackageTitleIDs.redundantReason(
-                            name: jobs[index].name,
-                            titleSet: titleSets[index],
-                            titleSets: titleSets)
-                        skipReasonsByQueueID[jobs[index].queueID] = [notice]
-                        log(notice, level: .warning)
-                        dropNotice = dropNotice.map { $0 + " " + notice }
-                            ?? notice
+                for index in PackageTitleIDs.containedIndices(
+                    infos: infos) {
+                    if let reason = PackageTitleIDs.failureReason(
+                        name: jobs[index].name,
+                        info: infos[index], infos: infos) {
+                        containedFailureReasons[jobs[index].name] = reason
                     }
-                    jobs = jobs.enumerated()
-                        .filter { !redundant.contains($0.offset) }
-                        .map(\.element)
                 }
             }
             // 被过滤掉的条目标已跳过（文件夹里有文件被保留
@@ -2209,11 +2194,19 @@ final class MTPFileManagerState {
                 if storage.isInstallEntrance,
                    daemonError?.code == "MTP_ERROR",
                    message.contains("2002") {
-                    // 重试一次仍被拒：多半不是忙，而是 DBI
-                    // 不收这个包（同版本已安装——合并包常已
-                    // 含更新——或包损坏）。确切原因只有
-                    // Switch 上 DBI 的显示知道，指路去看。
-                    message += tr("DBI 拒绝接收这个游戏包：同版本可能已安装（合并包常已含更新），或包已损坏。请看 Switch 上 DBI 显示的错误原因。")
+                    // 重试一次仍被拒才提示原因：包内核对
+                    // 确证被同批另一个包包含就明说（如主
+                    // 程序已含此更新），否则通用提示指路
+                    // 看 Switch 上 DBI 的显示，不猜。
+                    if let reason = containedFailureReasons[job.name] {
+                        message += reason
+                        if let index = uploadQueue.firstIndex(
+                            where: { $0.id == job.queueID }) {
+                            uploadQueue[index].failureReason = reason
+                        }
+                    } else {
+                        message += tr("DBI 拒绝接收这个游戏包：同版本可能已安装（合并包常已含更新），或包已损坏。请看 Switch 上 DBI 显示的错误原因。")
+                    }
                 }
                 errorMessage = message
                 log(trf("上传 {0} 失败：{1}", job.name, message), level: .error)

@@ -1268,13 +1268,14 @@ struct FileBrowserView: View {
                     .font(.system(size: 15, weight: .semibold))
                 ScrollView {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(summary.failedNames.enumerated()),
-                                id: \.offset) { _, name in
-                            Label(name, systemImage: "xmark.circle.fill")
+                        ForEach(Array(summary.failedItems.enumerated()),
+                                id: \.offset) { _, item in
+                            Label(item.reason,
+                                  systemImage: "xmark.circle.fill")
                                 .font(.system(size: 14))
                                 .foregroundStyle(.red)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+                                .fixedSize(horizontal: false,
+                                           vertical: true)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
