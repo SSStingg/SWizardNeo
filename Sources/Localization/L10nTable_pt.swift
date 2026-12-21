@@ -320,7 +320,6 @@ extension L10nTable {
         "删除": "Excluir",
         "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Falha ao eliminar «{0}»: {1}. Ignorado, a continuar a instalar os novos ficheiros; os itens antigos restantes não afetam a atualização.",
         "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} item(ns) antigo(s) que não foi possível eliminar foram ignorados; os restos não afetam a utilização",
-        "卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。": "Os itens ocultos do sistema no cartão ({0}) não são eliminados; deixá-los não afeta a Switch.",
         "删除不可恢复，建议先备份。": "A exclusão é irreversível; recomendamos fazer backup antes.",
         "删除失败：{0}": "Falha ao excluir: {0}",
         "删除完成，共 {0} 项。": "Exclusão concluída, {0} item(ns) no total.",

@@ -1204,12 +1204,6 @@ struct HekateBrowserView: View {
                             .foregroundStyle(SWTheme.warning)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if !preview.plan.ignoredSystemNames.isEmpty {
-                        Text(trf("卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。", preview.plan.ignoredSystemNames.joined(separator: "、")))
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
                     if !preview.plan.skippedPackKeepNames.isEmpty {
                         Text(trf("整合包内的 {0} 不放入，卡上原有保留。", preview.plan.skippedPackKeepNames.joined(separator: "、")))
                             .font(.system(size: 14))

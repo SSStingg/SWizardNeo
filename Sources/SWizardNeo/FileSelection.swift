@@ -108,8 +108,8 @@ struct SDCardUpgradePlan: Equatable, Sendable {
     var keepNames: [String] = []
     /// 整合包里有、但因保留规则跳过不放入的条目名。
     var skippedPackKeepNames: [String] = []
-    /// 卡上系统隐藏条目（.Spotlight-V100/.Trashes 等）：
-    /// 不删除、不放入，预览单独说明，留着不影响 Switch。
+    /// 卡上隐藏/系统条目（点开头全部 + Windows 系统目录）：
+    /// 不删除、不放入，预览不展示，留着不影响 Switch。
     var ignoredSystemNames: [String] = []
     /// 旧 atmosphere/contents 存在，升级时合并保留。
     var mergeContents: Bool = false
@@ -122,24 +122,21 @@ struct SDCardUpgradePlan: Equatable, Sendable {
             && lowered.contains("bootloader")
     }
 
-    /// macOS/Windows/Linux 在卷根自动生成的系统条目。
+    /// 一键升级绝不碰的条目：点开头的隐藏条目全部跳过
+    /// （.Spotlight-V100/.Trashes/.fseventsd/.DS_Store/._* 等，
+    /// 不管认不认识、以后系统再生成什么新的都一样），
+    /// 另加 Windows 在卷根生成的系统目录。
     /// .Spotlight-V100/.Trashes 等普通用户权限删不掉，
-    /// 一键升级绝不能把它们算进删除清单：删失败中止会
-    /// 把已删一半的大气层留在卡上，开机直接 fatal error。
-    /// 这些条目与 Switch 无关，跳过不删、留着无影响。
+    /// 算进删除清单曾让升级删一半中止、大气层残缺开机
+    /// fatal error；正常升级本来也不动隐藏条目，
+    /// 跳过不删不放入、留着无影响。
     static let systemEntryNames: Set<String> = [
-        ".spotlight-v100", ".spotlight", ".trashes", ".fseventsd",
-        ".ds_store", ".documentrevisions-v100", ".temporaryitems",
-        ".apdisk", ".appledouble", ".appledb", ".appledesktop",
-        ".lsoverflow", ".metadata_never_index",
         "system volume information", "$recycle.bin", "recycler",
     ]
 
     static func isSystemEntry(_ name: String) -> Bool {
-        let lowered = name.lowercased()
-        return systemEntryNames.contains(lowered)
-            || lowered.hasPrefix("._")
-            || lowered.hasPrefix(".trash-")
+        name.hasPrefix(".")
+            || systemEntryNames.contains(name.lowercased())
     }
 
     static func make(existingNames: [String], packNames: [String],

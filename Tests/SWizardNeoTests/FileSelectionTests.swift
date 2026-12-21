@@ -239,9 +239,10 @@ final class FileSelectionTests: XCTestCase {
             existingNames: ["switch", "atmosphere", "bootloader",
                             ".Spotlight-V100", ".Trashes", ".fseventsd",
                             ".DS_Store", "._payload.bin",
+                            ".some-unknown-hidden", ".config",
                             "System Volume Information", "$RECYCLE.BIN"],
             packNames: ["atmosphere", "bootloader", ".DS_Store",
-                        ".Spotlight-V100"],
+                        ".Spotlight-V100", ".hidden-in-pack"],
             oldHasContents: false)
         XCTAssertEqual(Set(plan.deleteNames),
                        ["atmosphere", "bootloader"])
@@ -250,9 +251,14 @@ final class FileSelectionTests: XCTestCase {
         XCTAssertEqual(Set(plan.ignoredSystemNames),
                        [".Spotlight-V100", ".Trashes", ".fseventsd",
                         ".DS_Store", "._payload.bin",
+                        ".some-unknown-hidden", ".config",
                         "System Volume Information", "$RECYCLE.BIN"])
+        // 点开头全部跳过，不靠名单认：没见过的隐藏条目也一样
         XCTAssertTrue(SDCardUpgradePlan.isSystemEntry(".trash-1000"))
+        XCTAssertTrue(SDCardUpgradePlan.isSystemEntry(".anything-new"))
+        XCTAssertTrue(SDCardUpgradePlan.isSystemEntry(".x"))
         XCTAssertFalse(SDCardUpgradePlan.isSystemEntry("atmosphere"))
+        XCTAssertFalse(SDCardUpgradePlan.isSystemEntry("payload.bin"))
     }
 
     func testOneClickUpgradeSkipsSystemEntriesAndUndeletable() async throws {
@@ -284,12 +290,14 @@ final class FileSelectionTests: XCTestCase {
         try write(sd, ".Spotlight-V100/Store-V2/index.dat", "index")
         try write(sd, ".Trashes/501/junk.dat", "junk")
         try write(sd, ".fseventsd/fseventsd-uuid", "uuid")
+        try write(sd, ".some-unknown-hidden/keep.dat", "hidden-keep")
         try write(sd, "lockedold/stuck.dat", "stuck")
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o555], ofItemAtPath: locked.path)
         // 整合包
         try write(pack, "atmosphere/package3", "new")
         try write(pack, "bootloader/update.bin", "new")
+        try write(pack, ".hidden-in-pack/skip.dat", "skip")
 
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
         state.adoptVolume(url: sd, name: "SWITCH SD")
@@ -298,7 +306,8 @@ final class FileSelectionTests: XCTestCase {
         XCTAssertEqual(Set(preview.plan.deleteNames),
                        ["atmosphere", "bootloader", "lockedold"])
         XCTAssertEqual(Set(preview.plan.ignoredSystemNames),
-                       [".Spotlight-V100", ".Trashes", ".fseventsd"])
+                       [".Spotlight-V100", ".Trashes", ".fseventsd",
+                        ".some-unknown-hidden"])
         state.requestUpgradeConfirm()
         state.requestUpgradeDangerConfirm()
         await state.confirmUpgrade()
@@ -313,6 +322,10 @@ final class FileSelectionTests: XCTestCase {
         XCTAssertEqual(read(sd, ".Spotlight-V100/Store-V2/index.dat"),
                        "index")
         XCTAssertEqual(read(sd, ".Trashes/501/junk.dat"), "junk")
+        // 没见过的点开头条目原样保留，整合包里的点开头不放入
+        XCTAssertEqual(read(sd, ".some-unknown-hidden/keep.dat"),
+                       "hidden-keep")
+        XCTAssertNil(read(sd, ".hidden-in-pack/skip.dat"))
         XCTAssertEqual(read(sd, "lockedold/stuck.dat"), "stuck")
     }
 
