@@ -78,15 +78,6 @@ public final class InstallationCoordinator {
     /// 日志上限，防长会话无限增长拖慢界面。
     private static let maxLogEntries = 2000
     private var queuedURLs: [URL] = []
-    /// 入队时跳过的包及原因（完整句）：开始时横幅/日志
-    /// 说过一次，完成时再逐项写清，免得只剩「已跳过」
-    /// 莫名其妙。完成/取消/清队列后清除，失败保留供重试
-    /// 成功时再报。
-    private var pendingSkipReasons: [String] = []
-    /// 疑似被同批另一个包包含的包及失败原因（文件名→
-    /// 完整句）：不预先拒绝，照常入队先装；装失败/
-    /// 未完成时才把原因提示出来，装成功则静默清除。
-    private var containedFailureReasons: [String: String] = [:]
     /// 本轮启动时的模式快照：cancel 按它判断怎么通知对端，
     /// 不读可能已被界面改掉的 transportMode。
     private var runningMode: TransportMode?
@@ -139,18 +130,8 @@ public final class InstallationCoordinator {
     /// 入队结果：实际新增 / 同名等原因跳过 / 传输中整批未入。
     /// 调用方横幅必须按实际新增对账，不能拿拖入数冒充已加入。
     public struct QueueResult: Equatable {
-        public struct SkippedItem: Equatable {
-            public let name: String
-            /// 完整一句（含文件名与跳过原因）。
-            public let reason: String
-            public init(name: String, reason: String) {
-                self.name = name
-                self.reason = reason
-            }
-        }
         public var added: [URL] = []
-        public var skippedItems: [SkippedItem] = []
-        public var skippedNames: [String] { skippedItems.map(\.name) }
+        public var skippedNames: [String] = []
         public var busy = false
     }
 
@@ -163,8 +144,6 @@ public final class InstallationCoordinator {
         }
         if state == .complete {
             removeAllQueued()
-            pendingSkipReasons = []
-            containedFailureReasons = [:]
             state = .idle
         }
 
@@ -184,13 +163,8 @@ public final class InstallationCoordinator {
             }
             // FileServer keys by name, so a second file with the same name can't be served.
             guard !queuedURLs.contains(where: { $0.lastPathComponent == name }) else {
-                let reason = trf("已跳过 {0}：已在队列中", name)
-                log(reason, level: .warning)
-                result.skippedItems.append(
-                    QueueResult.SkippedItem(name: name, reason: reason))
-                if !pendingSkipReasons.contains(reason) {
-                    pendingSkipReasons.append(reason)
-                }
+                log(trf("已跳过 {0}：已在队列中", name), level: .warning)
+                result.skippedNames.append(name)
                 continue
             }
             let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
@@ -198,34 +172,6 @@ public final class InstallationCoordinator {
             fileServer.register(files: [url])
             progress.register(name: name, totalBytes: size)
             result.added.append(url)
-        }
-
-        // 同批包含判定只做标注、不预先拒绝：疑似被另
-        // 一个包包含的包照常入队先装（预判错了把主程
-        // 序跳掉代价更大，2026-12-21 真机 DBIbackend
-        // 跳 XCI 留更新包）；装失败/未完成时再用包内
-        // 核对结果提示原因，装成功静默。
-        // 本体→更新→DLC 排序：FTP/MTP 顺序安装时更新
-        // 包先于本体到达会被 DBI 拒绝；DBIbackend 清单
-        // 顺序也按此排。稳定排序，同级保持拖入顺序。
-        queuedURLs = queuedURLs.enumerated().sorted {
-            let rankL = PackageTitleIDs.installRank(
-                fileName: $0.element.lastPathComponent)
-            let rankR = PackageTitleIDs.installRank(
-                fileName: $1.element.lastPathComponent)
-            if rankL != rankR { return rankL < rankR }
-            return $0.offset < $1.offset
-        }.map(\.element)
-        let infos = queuedURLs.map {
-            PackageTitleIDs.info(url: $0)
-        }
-        containedFailureReasons = [:]
-        for index in PackageTitleIDs.containedIndices(infos: infos) {
-            let name = queuedURLs[index].lastPathComponent
-            if let reason = PackageTitleIDs.failureReason(
-                name: name, info: infos[index], infos: infos) {
-                containedFailureReasons[name] = reason
-            }
         }
 
         if !result.added.isEmpty {
@@ -238,8 +184,6 @@ public final class InstallationCoordinator {
     public func clearQueue() {
         guard !state.isBusy else { return }
         removeAllQueued()
-        pendingSkipReasons = []
-        containedFailureReasons = [:]
         state = .idle
     }
 
@@ -382,8 +326,6 @@ public final class InstallationCoordinator {
         isCancelling = false
         state = .idle
         removeAllQueued()
-        pendingSkipReasons = []
-        containedFailureReasons = [:]
         logs.removeAll()
         networkInfo = nil
     }
@@ -432,34 +374,7 @@ public final class InstallationCoordinator {
     private func finishClearingQueue(_ newState: State, generation: Int) {
         guard generation == installGeneration else { return }
         removeAllQueued()
-        if newState != .complete {
-            pendingSkipReasons = []
-        }
-        // 装成功/取消都不再提示疑似重复原因。
-        containedFailureReasons = [:]
         state = newState
-    }
-
-    /// 失败提示附疑似重复原因：只附指定文件（DBI
-    /// 未完成名单 / FTP·MTP 失败文件），没指定则附
-    /// 全部疑似包。装成功不调用、不提示。
-    private func appendingContainedReasons(
-        to message: String, fileNames: [String]? = nil
-    ) -> String {
-        let reasons = (fileNames ?? Array(containedFailureReasons.keys))
-            .compactMap { containedFailureReasons[$0] }
-        guard !reasons.isEmpty else { return message }
-        return message + " " + reasons.joined(separator: " ")
-    }
-
-    /// 完成时逐项复述跳过原因并清除：入队时的横幅容易
-    /// 被传输日志刷掉，完成只报「安装完成」用户会忘了
-    /// 那个包为什么没装。须在完成日志之后调用。
-    private func logCompletionSkipReasons() {
-        for reason in pendingSkipReasons {
-            log(reason, level: .warning)
-        }
-        pendingSkipReasons = []
     }
 
     /// 本轮只强制断开一次：看门狗、协议中止、取消与异常
@@ -539,7 +454,6 @@ public final class InstallationCoordinator {
                 progress.markAllComplete()
                 finishClearingQueue(.complete, generation: generation)
                 log(tr("安装完成！队列已自动清空。"), level: .info)
-                logCompletionSkipReasons()
             } else {
                 progress.markComplete(fileNames: installed)
                 var message = trf("部分完成：{0}/{1} 个文件已传输；",
@@ -553,11 +467,7 @@ public final class InstallationCoordinator {
                                    insufficient.joined(separator: "、"))
                 }
                 message += tr("请在 Switch 上确认后重新安装未完成的文件。")
-                message = appendingContainedReasons(
-                    to: message,
-                    fileNames: notRequested + insufficient.map {
-                        String($0.split(separator: "（").first ?? "")
-                    })
+                message += dbiTitleModeFailureHint
                 setState(.error(message), generation: generation)
                 log(message, level: .warning)
             }
@@ -584,10 +494,10 @@ public final class InstallationCoordinator {
             if didConnect {
                 _ = await forceDisconnectOnce(generation: generation)
             }
-            let message = appendingContainedReasons(
-                to: error.localizedDescription)
-            setState(.error(message), generation: generation)
-            log(trf("错误：{0}。队列保留，可点「重试安装」。", message), level: .error)
+            setState(.error(error.localizedDescription + "\n" + dbiTitleModeFailureHint),
+                     generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription)
+                + dbiTitleModeFailureHint, level: .error)
         }
 
         try? await transport.disconnect()
@@ -720,15 +630,14 @@ public final class InstallationCoordinator {
 
             finishClearingQueue(.complete, generation: generation)
             log(tr("安装完成！队列已自动清空。"), level: .info)
-            logCompletionSkipReasons()
         } catch is CancellationError {
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，队列已自动清空。"), level: .warning)
         } catch {
-            let message = appendingContainedReasons(
-                to: error.localizedDescription)
-            setState(.error(message), generation: generation)
-            log(trf("错误：{0}。队列保留，可点「重试安装」。", message), level: .error)
+            setState(.error(error.localizedDescription + "\n" + dbiTitleModeFailureHint),
+                     generation: generation)
+            log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription)
+                + dbiTitleModeFailureHint, level: .error)
         }
     }
 
@@ -745,7 +654,6 @@ public final class InstallationCoordinator {
         }
 
         log(trf("正在连接 Switch FTP（{0}）…", connection.displayString), level: .info)
-        var currentFileName: String?
 
         do {
             setState(.transferring, generation: generation)
@@ -756,7 +664,6 @@ public final class InstallationCoordinator {
             for url in queuedURLs {
                 try Task.checkCancellation()
                 let fileName = url.lastPathComponent
-                currentFileName = fileName
                 // 重试跳过本轮已成功的文件，不重传已装好的。
                 if ftpCompletedFileNames.contains(fileName) {
                     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
@@ -794,7 +701,6 @@ public final class InstallationCoordinator {
 
             finishClearingQueue(.complete, generation: generation)
             log(tr("全部文件上传完成，以 Switch 显示为准。队列已自动清空。"), level: .info)
-            logCompletionSkipReasons()
             if generation == installGeneration {
                 onNetworkTransferEnded?(true)
             }
@@ -807,12 +713,11 @@ public final class InstallationCoordinator {
                 onNetworkTransferEnded?(false)
             }
         } catch {
-            let message = appendingContainedReasons(
-                to: error.localizedDescription,
-                fileNames: currentFileName.map { [$0] })
-            setState(.error(message), generation: generation)
-            log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", message)
-                + tr("请在 Switch 上确认 DBI 已退出安装界面后再重试。"), level: .error)
+            setState(.error(error.localizedDescription + "\n" + dbiTitleModeFailureHint),
+                     generation: generation)
+            log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", error.localizedDescription)
+                + tr("请在 Switch 上确认 DBI 已退出安装界面后再重试。")
+                + dbiTitleModeFailureHint, level: .error)
             if generation == installGeneration {
                 onNetworkTransferEnded?(false)
             }

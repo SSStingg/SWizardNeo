@@ -104,11 +104,6 @@ public final class TransferProgress: @unchecked Sendable {
         files.append(FileProgress(id: name, name: name, totalBytes: totalBytes))
     }
 
-    public func remove(name: String) {
-        files.removeAll { $0.name == name }
-        if currentFileName == name { currentFileName = nil }
-    }
-
     /// 按本轮模式调整进度分母：DBIbackend 随机读只请求
     /// 有效数据（未修剪 XCI 尾部填充永不传输），分母用
     /// 有效字节；MTP/FTP 整文件发送，分母恢复文件总大小。

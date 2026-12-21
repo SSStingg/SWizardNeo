@@ -285,11 +285,14 @@ final class AppState {
     var installHelpText: String {
         switch coordinator.transportMode {
         case .dbiBackend:
-            tr("在 Switch 上打开 DBI，选择「Run DBI backend」后再连接 USB。")
+            dbiTitleModeSetupHint + "\n"
+                + tr("在 Switch 上打开 DBI，选择「Run DBI backend」后再连接 USB。")
         case .mtp:
-            tr("在 Switch 上打开 DBI → 启动 MTP 连接（Run MTP responder）。SWizardNeo 会要求输入一次管理员密码，以便从 macOS 手中接管 USB。")
+            dbiTitleModeSetupHint + "\n"
+                + tr("在 Switch 上打开 DBI → 启动 MTP 连接（Run MTP responder）。SWizardNeo 会要求输入一次管理员密码，以便从 macOS 手中接管 USB。")
         case .network:
-            tr("在 Switch 上：DBI → 启动 FTP 服务（Start FTP）→ 安装到 SD 卡（Install on SD Card）。输入 Switch 上显示的 IP:端口。")
+            dbiTitleModeSetupHint + "\n"
+                + tr("在 Switch 上：DBI → 启动 FTP 服务（Start FTP）→ 安装到 SD 卡（Install on SD Card）。输入 Switch 上显示的 IP:端口。")
         case .hekateUSB:
             tr("Switch 进 hekate → Tools → USB Mass Storage → SD Card，插 USB 线连电脑。在 hekate 下连接，升级大气层整合包使用，不用拔卡、不用输管理员密码。")
         }
@@ -627,7 +630,7 @@ final class AppState {
         if let notice = DropFileFilter.installDropNotice(
             result,
             queuedCount: queueResult?.added.count,
-            queueSkippedReasons: queueResult?.skippedItems.map(\.reason) ?? [],
+            queueSkippedNames: queueResult?.skippedNames ?? [],
             queueBusy: queueResult?.busy ?? false) {
             installDropNotice = notice
             coordinator.log(notice, level: .warning)

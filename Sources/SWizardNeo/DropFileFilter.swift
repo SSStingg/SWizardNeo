@@ -221,16 +221,16 @@ enum DropFileFilter {
     static func installDropNotice(
         _ result: InstallDropResult,
         queuedCount: Int? = nil,
-        queueSkippedReasons: [String] = [],
+        queueSkippedNames: [String] = [],
         queueBusy: Bool = false
     ) -> String? {
         var parts: [String] = []
         if queueBusy {
             parts.append(tr("正在传输，文件未加入队列。"))
         }
-        // 原因完整句原样进横幅：同名在队列、主程序包
-        // 已含更新等各说各的，不许一律写「已在队列中」。
-        parts.append(contentsOf: queueSkippedReasons)
+        for name in queueSkippedNames {
+            parts.append(trf("已跳过 {0}：已在队列中", name))
+        }
         // 横幅计数按实际入队对账：同名包被跳过时不许报拖入数。
         let effectiveAccepted = queuedCount ?? result.accepted.count
         if result.accepted.isEmpty {

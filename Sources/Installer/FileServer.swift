@@ -21,10 +21,6 @@ public final class FileServer: FileServing, @unchecked Sendable {
         lock.withLock { files.removeAll() }
     }
 
-    public func remove(fileName: String) {
-        lock.withLock { files[fileName] = nil }
-    }
-
     public func fileList() -> String {
         let names = lock.withLock { files.keys.sorted() }
         guard !names.isEmpty else { return "" }

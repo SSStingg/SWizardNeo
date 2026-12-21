@@ -200,6 +200,31 @@ public func trf(_ zh: String, _ args: Any...) -> String {
     return result
 }
 
+/// DBI 安装前提示：相册模式内存不足，须完整高内存模式（Title Mode）启动。
+public var dbiTitleModeSetupHint: String {
+    tr("重要：DBI 必须用完整高内存模式（Title Mode）启动：按住 R 不放，随便选一个已安装程序按 A 启动（R 一直按住），进入相册页面后选择 DBI；不要直接从相册启动 DBI。")
+}
+
+/// DBI 安装失败提示：先排除未用完整高内存模式（Title Mode）启动这一真因。
+public var dbiTitleModeFailureHint: String {
+    tr("安装失败先按完整高内存模式（Title Mode）流程重试：① 退出 DBI；② 按住 R 不放，随便选一个已安装程序按 A 启动（R 一直按住）；③ 进入相册页面后选择 DBI；④ 重新选择 MTP / DBIbackend / FTP 后再装。不要直接从相册启动 DBI。")
+}
+
+/// 顶部小框大标题。
+public var dbiTitleModeTitle: String {
+    tr("完整高内存模式（Title Mode）")
+}
+
+/// 顶部小框小字教程。
+public var dbiTitleModeTutorialBody: String {
+    tr("① 按住 R 不放 → ② 随便选一个已安装程序按 A 启动（R 一直按住）→ ③ 进入相册页面后选择 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接从相册启动 DBI：相册模式内存不足，安装会失败。")
+}
+
+/// 顶部教程全文（无障碍朗读）。
+public var dbiTitleModeTutorial: String {
+    tr("完整高内存模式（Title Mode）教程：① 按住 R 不放 → ② 随便选一个已安装程序按 A 启动（R 一直按住）→ ③ 进入相册页面后选择 DBI → ④ 再选 MTP / DBIbackend / FTP。不要直接从相册启动 DBI：相册模式内存不足，安装会失败。")
+}
+
 /// 外部（守护进程）返回的中文消息翻译。
 public func trDynamic(_ message: String) -> String {
     L10n.translateDynamic(message, language: L10n.current)

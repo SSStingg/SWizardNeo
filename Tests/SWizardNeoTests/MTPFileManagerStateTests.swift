@@ -12,9 +12,6 @@ final class MTPFileManagerStateTests: XCTestCase {
         let state = MTPFileManagerState(
             daemon: daemon, preferences: store,
             devicePresenceCheck: { devicePresent })
-        // 默认关包间间隔，免得每个多包测试都真等 5 秒；
-        // 专测间隔的用例自己注入。
-        state.installPackageGap = .zero
         return (state, daemon, store)
     }
 
@@ -200,127 +197,19 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
 
-    /// 不预先拒绝：合并包已含更新也两包都传先装；
-    /// 更新包被 DBI 拒绝失败后，汇总逐项写清原因
-    /// （主程序包内已包含此更新），不只显「失败」。
-    func testSDInstallMergedPackageFailureReasonInSummary() async throws {
+    func testInstallEntranceFailureSummaryShowsTitleModeHint() async throws {
         let (state, daemon, _) = makeState()
-        state.installRetryDelays = [.milliseconds(1)]
-        state.installPackageGap = .zero
         await state.connect()
         let sdInstall = state.storages.first { $0.kind == .sdInstall }!
         await state.selectStorage(sdInstall)
-        let merged = try makeTempDataFile(
-            name: "merged.xci", data: Self.mergedXCIData())
-        let upd = try makeTempDataFile(
-            name: "upd.nsz", data: Self.updateNSZData())
-        defer { [merged, upd].forEach {
-            try? FileManager.default.removeItem(at: $0) } }
-        // 更新包被拒两次（首次+重试一次）后判失败
-        daemon.failUploadTimes = ["upd.nsz": 2]
-        await state.upload(urls: [upd, merged])
-        // 本体先传、更新包也真传了（不预先跳过）
-        XCTAssertEqual(daemon.uploads.map(\.name),
-                       ["merged.xci", "upd.nsz", "upd.nsz"])
-        XCTAssertEqual(state.uploadQueue.first { $0.name == "upd.nsz" }?.status,
-                       .failed)
-        XCTAssertEqual(state.uploadQueue.first { $0.name == "merged.xci" }?.status,
-                       .done)
-        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 1)
-        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 1)
-        XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
-        XCTAssertTrue(state.uploadSummaryPrompt?.failedItems.first?
-            .reason.contains("主程序包内已包含此更新") == true)
-        XCTAssertTrue(state.uploadQueue.first { $0.name == "upd.nsz" }?
-            .failureReason?.contains("主程序包内已包含此更新") == true)
-    }
-
-    /// 回归：安装入口第二包被 DBI 以 PTP 2002 拒绝（上一包
-    /// 还在安装收尾）必须自动等待重试，不能直接判失败
-    /// （真机：XCI 传完后 UPD NSZ 立即 2002 失败）。
-    func testSDInstallRetriesPackageRejectedWith2002() async throws {
-        let (state, daemon, _) = makeState()
-        state.installRetryDelays = [.milliseconds(1), .milliseconds(1)]
-        await state.connect()
-        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
-        await state.selectStorage(sdInstall)
-        daemon.failUploadTimes = ["[UPD][v1.0.2][010061701DB38800][v131072].nsz": 2]
-        let body = try makeTempFile(
-            name: "[010061701DB38800][v0].xci", contents: "body")
-        let upd = try makeTempFile(
-            name: "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
-            contents: "upd")
-        defer { [body, upd].forEach {
-            try? FileManager.default.removeItem(at: $0) } }
-        // 故意更新包排前面拖入：语义排序必须本体先传
-        await state.upload(urls: [upd, body])
-        XCTAssertEqual(daemon.uploads.map(\.name), [
-            "[010061701DB38800][v0].xci",
-            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
-            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
-            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
-        ])
-        XCTAssertEqual(Set(state.uploadQueue.map(\.status)), [.done])
-        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
-        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
-    }
-
-    /// 包间间隔 + 报错重试确认：上一包传完先等间隔再传
-    /// 下一包；等满仍被 2002 拒绝则退避重试，被接受才
-    /// 算收尾。紧接着再拖一批同样先等满间隔（跨批）。
-    func testSDInstallWaitsBetweenPackagesAndRetriesIfStillRejected() async throws {
-        let (state, daemon, _) = makeState()
-        state.installPackageGap = .milliseconds(300)
-        state.installRetryDelays = [.milliseconds(1)]
-        await state.connect()
-        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
-        await state.selectStorage(sdInstall)
-        daemon.failUploadTimes = ["[UPD][v1.0.2].nsz": 1]
-        let body = try makeTempFile(
-            name: "[010061701DB38800][v0].xci", contents: "body")
-        let upd = try makeTempFile(
-            name: "[UPD][v1.0.2].nsz", contents: "upd")
-        let dlc = try makeTempFile(
-            name: "[010061701DB38801][v0].nsp", contents: "dlc")
-        defer { [body, upd, dlc].forEach {
-            try? FileManager.default.removeItem(at: $0) } }
-        await state.upload(urls: [upd, body])
-        XCTAssertEqual(daemon.uploads.map(\.name), [
-            "[010061701DB38800][v0].xci",
-            "[UPD][v1.0.2].nsz",
-            "[UPD][v1.0.2].nsz",
-        ])
-        // 第二包首次试传距上一包传完至少隔了包间间隔
-        // （留 20ms 时钟容差）。
-        XCTAssertGreaterThanOrEqual(
-            daemon.uploads[1].startedAt
-                .timeIntervalSince(daemon.uploads[0].startedAt),
-            0.28)
-        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
-        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
-        // 跨批：上一批刚传完立刻再拖，同样先等满间隔。
-        await state.upload(urls: [dlc])
-        XCTAssertEqual(daemon.uploads.last?.name,
-                       "[010061701DB38801][v0].nsp")
-        XCTAssertGreaterThanOrEqual(
-            daemon.uploads[3].startedAt
-                .timeIntervalSince(daemon.uploads[2].startedAt),
-            0.28)
-        // 单文件成功不弹汇总，看队列状态。
-        XCTAssertEqual(state.uploadQueue.map(\.status), [.done])
-    }
-
-    /// 普通目录不重试：MTP_ERROR 直接失败，不重复撞墙。
-    func testSDCardUploadDoesNotRetryOnMTPError() async throws {
-        let (state, daemon, _) = makeState()
-        state.installRetryDelays = [.milliseconds(1)]
-        await state.connect()
-        daemon.failUploadTimes = ["a.txt": 1]
-        let file = try makeTempFile(name: "a.txt", contents: "a")
+        daemon.failUploadNames = ["game.nsz"]
+        let file = try makeTempFile(name: "game.nsz", contents: "game")
         defer { try? FileManager.default.removeItem(at: file) }
         await state.upload(urls: [file])
-        XCTAssertEqual(daemon.uploads.map(\.name), ["a.txt"])
-        XCTAssertEqual(state.uploadQueue.map(\.status), [.failed])
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 1)
+        XCTAssertEqual(state.uploadSummaryPrompt?.showTitleModeHint, true)
+        XCTAssertTrue(state.errorMessage?.contains("完整高内存模式（Title Mode）") == true)
+        XCTAssertTrue(state.errorMessage?.contains("按住 R") == true)
     }
 
     func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
@@ -340,6 +229,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadSummaryPrompt?.failed, 1)
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
         XCTAssertEqual(state.uploadSummaryPrompt?.failedNames, ["b.txt"])
+        XCTAssertEqual(state.uploadSummaryPrompt?.showTitleModeHint, false)
         state.dismissUploadSummary()
         XCTAssertNil(state.uploadSummaryPrompt)
     }
@@ -390,8 +280,6 @@ final class MTPFileManagerStateTests: XCTestCase {
         state.resolveConflict(.skip)
         await uploadTask.value
         XCTAssertTrue(daemon.uploads.isEmpty)
-        XCTAssertTrue(state.uploadSummaryPrompt?.skippedItems.first?
-            .reason.contains("你选择跳过同名文件") == true)
     }
 
     func testUploadConflictKeepBothRenames() async throws {
@@ -780,83 +668,6 @@ final class MTPFileManagerStateTests: XCTestCase {
 
     // MARK: - Helpers
 
-    private func makeTempDataFile(name: String, data: Data) throws -> URL {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: directory,
-                                                withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent(name)
-        try data.write(to: url)
-        return url
-    }
-
-    /// 最小 PFS0：只放票据名，供 PackageTitleIDs 读 Title ID。
-    private static func pfs0Data(names: [String]) -> Data {
-        var strings = Data()
-        var offsets: [Int] = []
-        for name in names {
-            offsets.append(strings.count)
-            strings.append(Data(name.utf8)); strings.append(0)
-        }
-        var data = Data("PFS0".utf8)
-        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
-        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
-        le32(UInt32(names.count)); le32(UInt32(strings.count)); le32(0)
-        var offset: UInt64 = 0
-        for index in names.indices {
-            le64(offset); le64(16); le32(UInt32(offsets[index])); le32(0)
-            offset += 16
-        }
-        data.append(strings)
-        data.append(Data(count: names.count * 16))
-        return data
-    }
-
-    private static func hfs0Data(entries: [(String, Int)]) -> Data {
-        var strings = Data()
-        var offsets: [Int] = []
-        for (name, _) in entries {
-            offsets.append(strings.count)
-            strings.append(Data(name.utf8)); strings.append(0)
-        }
-        var data = Data("HFS0".utf8)
-        func le32(_ v: UInt32) { for i in 0..<4 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
-        func le64(_ v: UInt64) { for i in 0..<8 { data.append(UInt8((v >> (8 * i)) & 0xff)) } }
-        le32(UInt32(entries.count)); le32(UInt32(strings.count)); le32(0)
-        var offset: UInt64 = 0
-        for (index, entry) in entries.enumerated() {
-            le64(offset); le64(UInt64(entry.1))
-            le32(UInt32(offsets[index])); le32(0)
-            data.append(Data(count: 40))
-            offset += UInt64(entry.1)
-        }
-        data.append(strings)
-        return data
-    }
-
-    /// 合并 XCI：secure 分区含本体+更新两张票据。
-    private static func mergedXCIData() -> Data {
-        let secure = hfs0Data(entries: [
-            // 真机形态：本体无票据，只有更新票据；
-            // 本体+更新各一份 CNMT，共 2 份。
-            ("aaaa.cnmt.nca", 16),
-            ("bbbb.cnmt.nca", 16),
-            ("010061701db388000000000000000011.tik", 16),
-        ]) + Data(count: 48)
-        let root = hfs0Data(entries: [("secure", secure.count)])
-        var header = Data(count: 0x200)
-        header.replaceSubrange(0x100..<0x104, with: Data("HEAD".utf8))
-        for i in 0..<8 {
-            header[0x130 + i] = UInt8((UInt64(0x200) >> (8 * i)) & 0xff)
-        }
-        return header + root + secure
-    }
-
-    private static func updateNSZData() -> Data {
-        pfs0Data(names: ["cccc.cnmt.nca",
-            "010061701db388000000000000000011.tik"])
-    }
-
     private func makeTempFile(name: String, contents: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
@@ -888,7 +699,6 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         let overwrite: MTPOverwriteMode
         let storageID: UInt32
         let parentID: UInt32
-        let startedAt: Date
     }
 
     private(set) var uploads: [UploadRecord] = []
@@ -900,9 +710,6 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     /// 上传挂起直到 cancelCurrent（模拟大文件传输中取消）。
     var uploadHangsUntilCancel = false
     var failUploadNames: Set<String> = []
-    /// 指定文件前 N 次上传抛 MTP_ERROR 2002（模拟 DBI 还在装
-    /// 上一包时拒绝接收下一包），之后成功。
-    var failUploadTimes: [String: Int] = [:]
     var cancelErrorCode = "CANCELLED"
     var cancelMessage = "已取消"
     /// mkdir 挂起，cancelCurrent 时以成功返回（模拟取消发生在
@@ -1122,20 +929,9 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
                 size: UInt64, overwrite: MTPOverwriteMode,
                 onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> (itemID: UInt32, replaced: Bool, skipped: Bool) {
         uploads.append(UploadRecord(name: name, overwrite: overwrite,
-                                    storageID: storageID, parentID: parentID,
-                                    startedAt: Date()))
+                                    storageID: storageID, parentID: parentID))
         if failUploadNames.contains(name) {
             throw MTPDaemonError(code: "IO_ERROR", message: "模拟失败")
-        }
-        if let remaining = failUploadTimes[name], remaining > 0 {
-            failUploadTimes[name] = remaining - 1
-            // 真机上 DBI 是收完数据才回 2002，进度早已报满；
-            // mock 必须同样先报满再抛，否则测不出「已发字节
-            // 守卫挡住重试」的回归。
-            onProgress(size, size)
-            throw MTPDaemonError(
-                code: "MTP_ERROR",
-                message: "上传失败：PTP Layer error 2002: Could not send object")
         }
         if uploadHangsUntilCancel {
             onProgress(size / 2, size)

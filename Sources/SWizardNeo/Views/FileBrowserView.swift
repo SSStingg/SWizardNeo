@@ -685,7 +685,8 @@ struct FileBrowserView: View {
                 .foregroundStyle(.secondary)
             Text(connectionTitle)
                 .font(.system(size: 17, weight: .semibold))
-            Text(tr("在 Switch 上打开 DBI，启动 MTP 连接（Run MTP responder），\n用 USB 数据线连接后点下面的连接按钮。\n连接后可浏览全部存储分区，传金手指、存档、相册等文件。"))
+            Text(dbiTitleModeSetupHint + "\n"
+                + tr("在 Switch 上打开 DBI，启动 MTP 连接（Run MTP responder），\n用 USB 数据线连接后点下面的连接按钮。\n连接后可浏览全部存储分区，传金手指、存档、相册等文件。"))
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -988,9 +989,6 @@ struct FileBrowserView: View {
                                 .frame(width: 72, alignment: .trailing)
                         }
                         .font(.system(size: 13))
-                        // 队列行太挤写不下原因，悬停可看；
-                        // 完成汇总弹窗会逐项写清。
-                        .help(item.skipReason ?? "")
                     }
                 }
             }
@@ -1245,42 +1243,30 @@ struct FileBrowserView: View {
                     .font(.system(size: 15))
                     .foregroundStyle(.secondary)
             }
-            if !summary.skippedItems.isEmpty {
-                Text(tr("跳过的文件及原因："))
+            if !summary.failedNames.isEmpty {
+                Text(tr("失败的文件："))
                     .font(.system(size: 15, weight: .semibold))
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(Array(summary.skippedItems.enumerated()),
-                                id: \.offset) { _, item in
-                            Label(item.reason,
-                                  systemImage: "forward.circle.fill")
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(summary.failedNames.enumerated()),
+                                id: \.offset) { _, name in
+                            Label(name, systemImage: "xmark.circle.fill")
                                 .font(.system(size: 14))
-                                .foregroundStyle(.orange)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 180)
             }
-            if !summary.failedNames.isEmpty {
-                Text(tr("失败的文件："))
-                    .font(.system(size: 15, weight: .semibold))
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(Array(summary.failedItems.enumerated()),
-                                id: \.offset) { _, item in
-                            Label(item.reason,
-                                  systemImage: "xmark.circle.fill")
-                                .font(.system(size: 14))
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false,
-                                           vertical: true)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 180)
+            if summary.showTitleModeHint {
+                Label(dbiTitleModeFailureHint,
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
                 Spacer()
