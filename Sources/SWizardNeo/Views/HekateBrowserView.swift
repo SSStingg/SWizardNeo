@@ -921,7 +921,8 @@ struct HekateBrowserView: View {
             || state.cancelTransferPrompt
             || state.ejectConfirmPrompt
             || state.upgradePreview != nil
-            || state.upgradeCompletedPrompt {
+            || state.upgradeCompletedPrompt
+            || state.backupCleanupPrompt {
             ZStack {
                 Color.black.opacity(0.35)
                     .ignoresSafeArea()
@@ -956,6 +957,8 @@ struct HekateBrowserView: View {
                        value: state.upgradeDangerConfirmPrompt)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.upgradeCompletedPrompt)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                       value: state.backupCleanupPrompt)
         }
     }
 
@@ -983,6 +986,8 @@ struct HekateBrowserView: View {
             }
         } else if state.upgradeCompletedPrompt {
             upgradeCompletedDialog
+        } else if state.backupCleanupPrompt {
+            backupCleanupDialog
         }
     }
 
@@ -1204,6 +1209,13 @@ struct HekateBrowserView: View {
                             .foregroundStyle(SWTheme.warning)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    Label(trf("升级前会自动备份将删除的旧文件到 Mac（{0} 个文件，{1}），备份校验通过才开始删除；升级失败会自动回滚到升级前状态。保留不动的 switch/Nintendo/emuMMC 不备份。",
+                              preview.backupFileCount,
+                              formatBytes(preview.backupBytes)),
+                          systemImage: "externaldrive.fill.badge.checkmark")
+                        .font(.system(size: 14))
+                        .foregroundStyle(SWTheme.modeGreen)
+                        .fixedSize(horizontal: false, vertical: true)
                     if !preview.plan.skippedPackKeepNames.isEmpty {
                         Text(trf("整合包内的 {0} 不放入，卡上原有保留。", preview.plan.skippedPackKeepNames.joined(separator: "、")))
                             .font(.system(size: 14))
@@ -1214,7 +1226,7 @@ struct HekateBrowserView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: 320)
-            Label(tr("试验功能，谨慎使用。删除不可恢复，建议先备份。"),
+            Label(tr("试验功能，谨慎使用。升级前会自动备份，失败会自动回滚。"),
                   systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(SWTheme.danger)
@@ -1268,6 +1280,26 @@ struct HekateBrowserView: View {
                 RoundedRectangle(cornerRadius: 12)
                     .stroke(SWTheme.warning.opacity(0.55), lineWidth: 1)
             }
+            if let backup = state.lastUpgradeBackup {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(trf("旧文件已自动备份到 Mac：「{0}」（{1}）。安全弹出后会弹出备份文件夹链接，确认开机正常后可自行删除。",
+                             backup.folderName,
+                             formatBytes(backup.bytes)))
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button {
+                        state.openUpgradeBackup()
+                    } label: {
+                        Label(backup.folderName,
+                              systemImage: "folder.fill")
+                            .font(.system(size: 14, weight: .semibold))
+                            .underline()
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(SWTheme.modeCyan)
+                }
+            }
             HStack {
                 Spacer()
                 Button(tr("关闭")) { state.dismissUpgradeCompleted() }
@@ -1282,12 +1314,64 @@ struct HekateBrowserView: View {
         .padding(20)
     }
 
+    /// 安全弹出成功后：备份文件夹链接（Backup-日期时间），
+    /// 确认开机正常后可自行删除（移到废纸篓）或保留。
+    private var backupCleanupDialog: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(tr("升级成功，备份可自行删除"),
+                  systemImage: "checkmark.circle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(SWTheme.modeGreen)
+            if let backup = state.lastUpgradeBackup {
+                Button {
+                    state.openUpgradeBackup()
+                } label: {
+                    Label("\(backup.folderName)（\(formatBytes(backup.bytes))）",
+                          systemImage: "folder.fill")
+                        .font(.system(size: 15, weight: .semibold))
+                        .underline()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(SWTheme.modeCyan)
+                Text(backup.directory.path)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(tr("确认 Switch 重启后开机正常，就可以删除这个备份文件夹了。不确定就先保留。"))
+                .font(.system(size: 15))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(tr("必须重启 Switch，不要直接进入虚拟系统！"))
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(SWTheme.warning)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button(tr("打开备份文件夹")) {
+                    state.openUpgradeBackup()
+                }
+                Spacer()
+                Button(tr("保留，关闭")) {
+                    state.dismissBackupCleanup()
+                }
+                Button(tr("删除备份"), role: .destructive) {
+                    state.deleteUpgradeBackup()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+        }
+        .padding(20)
+    }
+
     private var upgradeConfirmDialog: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label(tr("确认一键升级？"), systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.red)
-            Text(tr("确认一键升级吗？删除不可恢复，建议先备份。"))
+            Text(tr("确认一键升级吗？升级前会自动备份旧文件，失败会自动回滚。"))
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

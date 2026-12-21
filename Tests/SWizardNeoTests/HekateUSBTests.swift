@@ -844,6 +844,170 @@ final class HekateUSBTests: XCTestCase {
             atPath: sd.appendingPathComponent("extra.txt").path))
     }
 
+
+    // MARK: - 一键升级自动备份 / 失败回滚
+
+    private func makeBackupUpgradeFixture() throws
+        -> (sd: URL, pack: URL, backupRoot: URL) {
+        let base = try makeTempDirectory()
+        let sd = base.appendingPathComponent("sd", isDirectory: true)
+        let pack = base.appendingPathComponent("pack", isDirectory: true)
+        let backupRoot = base.appendingPathComponent(
+            "backups", isDirectory: true)
+        func write(_ root: URL, _ relative: String,
+                   _ contents: String) throws {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        try write(sd, "atmosphere/package3", "old-package3")
+        try write(sd, "atmosphere/contents/0100/cheats/old.txt", "old-cheat")
+        try write(sd, "bootloader/old.bin", "old-boot")
+        try write(sd, "payload.bin", "old-payload")
+        try write(sd, "switch/app.nro", "keep-switch")
+        try write(sd, "Nintendo/game.dat", "keep-nintendo")
+        try write(sd, "emuMMC/raw.bin", "keep-emummc")
+        try write(sd, ".Spotlight-V100/index.db", "system")
+        try write(pack, "atmosphere/package3", "new-package3")
+        try write(pack, "atmosphere/contents/0100/cheats/old.txt", "pack-cheat")
+        try write(pack, "atmosphere/contents/0100/cheats/new.txt", "new-cheat")
+        try write(pack, "bootloader/update.bin", "new-boot")
+        try write(pack, "payload.bin", "new-payload")
+        try write(pack, "config/new.ini", "new-config")
+        return (sd, pack, backupRoot)
+    }
+
+    private func read(_ url: URL) throws -> String {
+        try String(contentsOf: url, encoding: .utf8)
+    }
+
+    /// 升级成功：旧文件先备份到 Backup-日期时间 并校验，
+    /// 保留三文件夹与金手指不动，备份不含保留项。
+    func testUpgradeSuccessCreatesVerifiedBackup() async throws {
+        let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = backupRoot
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        let preview = try XCTUnwrap(state.upgradePreview)
+        XCTAssertGreaterThan(preview.backupFileCount, 0)
+        XCTAssertGreaterThan(preview.backupBytes, 0)
+        await state.confirmUpgrade()
+        XCTAssertTrue(state.upgradeCompletedPrompt)
+        XCTAssertNil(state.errorMessage)
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/package3")), "new-package3")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/old.txt")), "old-cheat")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/new.txt")), "new-cheat")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "switch/app.nro")), "keep-switch")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "Nintendo/game.dat")), "keep-nintendo")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "emuMMC/raw.bin")), "keep-emummc")
+        let backup = try XCTUnwrap(state.lastUpgradeBackup)
+        XCTAssertTrue(backup.folderName.hasPrefix("Backup-"))
+        let cardRoot = backup.directory.appendingPathComponent("card-root")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "atmosphere/package3")), "old-package3")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "bootloader/old.bin")), "old-boot")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "payload.bin")), "old-payload")
+        for kept in ["switch", "Nintendo", "emuMMC",
+                     "atmosphere/contents", ".Spotlight-V100"] {
+            XCTAssertFalse(FileManager.default.fileExists(
+                atPath: cardRoot.appendingPathComponent(kept).path),
+                "备份不应含 \(kept)")
+        }
+    }
+
+    /// 升级中途拷贝失败：自动回滚到升级前，新文件与
+    /// 新金手指清掉，旧文件全恢复，备份保留。
+    func testUpgradeFailureRollsBackAutomatically() async throws {
+        let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
+        let unreadable = pack.appendingPathComponent(
+            "atmosphere/package3")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
+        addTeardownBlock {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
+        }
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = backupRoot
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        XCTAssertNotNil(state.upgradePreview)
+        await state.confirmUpgrade()
+        XCTAssertFalse(state.upgradeCompletedPrompt)
+        XCTAssertTrue(state.errorMessage?.contains("已自动回滚") ?? false)
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/package3")), "old-package3")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "bootloader/old.bin")), "old-boot")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent("bootloader/update.bin").path))
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "payload.bin")), "old-payload")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent("config").path))
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/old.txt")), "old-cheat")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent(
+                "atmosphere/contents/0100/cheats/new.txt").path))
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "switch/app.nro")), "keep-switch")
+        let backup = try XCTUnwrap(state.lastUpgradeBackup)
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: backup.directory.path))
+    }
+
+    /// 备份失败：绝不删卡上文件，升级中止。
+    func testUpgradeBackupFailureDeletesNothing() async throws {
+        let (sd, pack, _) = try makeBackupUpgradeFixture()
+        let blocker = try makeTempDirectory()
+            .appendingPathComponent("not-a-directory")
+        try Data("x".utf8).write(to: blocker)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = blocker
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        XCTAssertNotNil(state.upgradePreview)
+        await state.confirmUpgrade()
+        XCTAssertFalse(state.upgradeCompletedPrompt)
+        XCTAssertTrue(state.errorMessage?.contains("自动备份失败") ?? false)
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/package3")), "old-package3")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "bootloader/old.bin")), "old-boot")
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "payload.bin")), "old-payload")
+    }
+
+    /// 备份清理窗删除备份：移到废纸篓，状态清掉。
+    func testDeleteUpgradeBackupTrashesFolder() async throws {
+        let root = try makeTempDirectory()
+        let backupDir = root.appendingPathComponent(
+            "Backup-20261221-213800", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: backupDir, withIntermediateDirectories: true)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.lastUpgradeBackup = UpgradeBackupInfo(
+            directory: backupDir, fileCount: 1, bytes: 1)
+        state.backupCleanupPrompt = true
+        state.deleteUpgradeBackup()
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: backupDir.path))
+        XCTAssertNil(state.lastUpgradeBackup)
+        XCTAssertFalse(state.backupCleanupPrompt)
+    }
+
     // MARK: - 取消无弹窗不误报 / 符号链接 mtime
 
     func testCancelWithoutConflictPromptLogsNoFalseStale() throws {
