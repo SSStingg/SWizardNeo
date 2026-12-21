@@ -1050,5 +1050,6 @@ extension L10nTable {
         "设备已断开，排队上传保留等待重连：重连后复验同一设备才自动继续，身份无法确认将作废需重新拖放，清除队列可放弃。": "Dispositivo desconectado; os uploads em fila foram mantidos aguardando reconexão: só continuarão automaticamente após reconectar se a reverificação confirmar o mesmo dispositivo; se a identidade não puder ser confirmada, serão descartados e precisarão ser arrastados novamente, ou limpe a fila para desistir.",
         "危险：再次确认一键升级？": "Perigo: confirmar novamente a atualização com um clique?",
         "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "Atualizar o Atmosphere com um clique traz o risco de danificar o sistema; julgue por si mesmo. Tem certeza de que deseja continuar a atualização?",
+        "本软件开源、免费。如您付费购买了本软件，请向卖家申请退款。": "Este software é de código aberto e gratuito. Se você pagou por este software, solicite um reembolso ao vendedor.",
     ]
 }

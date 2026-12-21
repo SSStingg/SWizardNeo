@@ -573,6 +573,15 @@ struct ContentView: View {
                     .font(.system(size: 17, weight: .semibold))
                 Text(trf("应用版本：{0}", appState.appVersionDisplay))
                     .font(.system(size: 15))
+                Label(tr("本软件开源、免费。如您付费购买了本软件，请向卖家申请退款。"),
+                      systemImage: "checkmark.seal.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(SWTheme.modeGreen.opacity(0.85),
+                                in: RoundedRectangle(cornerRadius: 10))
                 VStack(alignment: .leading, spacing: 4) {
                     Text(tr("GitHub 地址"))
                         .font(.system(size: 13.5))
