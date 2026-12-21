@@ -1,4 +1,5 @@
 import Foundation
+import Installer
 import Localization
 import NativeMTPTransport
 import DBIProtocol
@@ -286,12 +287,11 @@ final class MTPFileManagerState {
     private var deleteCancelRequested = false
     /// 安装入口被 DBI 拒绝接收（PTP 2002）时的自动重试间隔：
     /// 上一包传完不等于 DBI 装完，安装收尾期间下一包的
-    /// SendObject 会被拒。退避总窗口约 3 分钟盖住大包安装
-    /// 尾巴；测试可注入短间隔。
-    var installRetryDelays: [Duration] = [
-        .seconds(5), .seconds(10), .seconds(15), .seconds(20),
-        .seconds(30), .seconds(30), .seconds(30), .seconds(30),
-    ]
+    /// SendObject 会被拒。只重试一次（等 10 秒）：确定性
+    /// 拒绝（同版本已安装等）重试再多也一样，只会让用户
+    /// 干等；一次重试仍被拒就报失败并指路看 Switch 显示。
+    /// 测试可注入短间隔。
+    var installRetryDelays: [Duration] = [.seconds(10)]
     /// 安装入口包间间隔：上一包数据传完后先留几秒让 DBI
     /// 收尾，再传下一包，少撞一次拒绝。MTP 没有「安装
     /// 完成」回执，间隔只是保险；真正确认收尾靠下一包被
@@ -1745,6 +1745,29 @@ final class MTPFileManagerState {
                 for index in jobs.indices {
                     jobs[index].relativeDirectories = []
                 }
+                // 同批重复包去重：合并包（本体+更新合一）已
+                // 含更新时，再单独传同版本更新包会被 DBI
+                // 确定性拒绝（PTP 2002），重试无用。读各包
+                // 票据 Title ID，被同批另一个包完全覆盖的
+                // 直接跳过并说明，不冒充失败。
+                let titleSets = jobs.map {
+                    PackageTitleIDs.titleIDs(url: $0.source)
+                }
+                let redundant = PackageTitleIDs.redundantIndices(
+                    titleSets: titleSets)
+                if !redundant.isEmpty {
+                    for index in redundant.sorted() {
+                        let notice = trf(
+                            "跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。",
+                            jobs[index].name)
+                        log(notice, level: .warning)
+                        dropNotice = dropNotice.map { $0 + " " + notice }
+                            ?? notice
+                    }
+                    jobs = jobs.enumerated()
+                        .filter { !redundant.contains($0.offset) }
+                        .map(\.element)
+                }
             }
             // 被过滤掉的条目标已跳过（文件夹里有文件被保留
             // 时 queueID 还在 kept 里，不误标）
@@ -2117,10 +2140,11 @@ final class MTPFileManagerState {
                 if storage.isInstallEntrance,
                    daemonError?.code == "MTP_ERROR",
                    message.contains("2002") {
-                    // 自动重试窗口用完仍被拒：多半不是忙，而是
-                    // DBI 不收这个包（同版本已安装/包损坏），
-                    // 把判断依据给用户，不只甩原始错误。
-                    message += tr("DBI 多次拒绝接收这个游戏包：可能同版本已安装，或包已损坏，请以 Switch 显示为准。")
+                    // 重试一次仍被拒：多半不是忙，而是 DBI
+                    // 不收这个包（同版本已安装——合并包常已
+                    // 含更新——或包损坏）。确切原因只有
+                    // Switch 上 DBI 的显示知道，指路去看。
+                    message += tr("DBI 拒绝接收这个游戏包：同版本可能已安装（合并包常已含更新），或包已损坏。请看 Switch 上 DBI 显示的错误原因。")
                 }
                 errorMessage = message
                 log(trf("上传 {0} 失败：{1}", job.name, message), level: .error)

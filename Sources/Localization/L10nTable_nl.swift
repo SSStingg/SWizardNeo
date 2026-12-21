@@ -108,6 +108,8 @@ extension L10nTable {
         "上一包已传完，等待 {0} 秒让 Switch 收尾，再传 {1}；若仍被拒绝将自动重试确认…": "Vorige pakket verzonden; {0} s wachten tot de Switch klaar is voordat {1} wordt verzonden. Bij weigering wordt automatisch opnieuw geprobeerd…",
         "等待上一包收尾…": "Wachten tot het vorige pakket klaar is…",
         "DBI 多次拒绝接收这个游戏包：可能同版本已安装，或包已损坏，请以 Switch 显示为准。": "DBI heeft dit pakket herhaaldelijk geweigerd: dezelfde versie is mogelijk al geïnstalleerd of het pakket is beschadigd. Controleer wat de Switch toont.",
+        "跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。": "{0} overgeslagen: een ander pakket in deze batch bevat het al (samengevoegde pakketten bevatten vaak de update); DBI zou een dubbele installatie weigeren.",
+        "DBI 拒绝接收这个游戏包：同版本可能已安装（合并包常已含更新），或包已损坏。请看 Switch 上 DBI 显示的错误原因。": "DBI heeft dit pakket geweigerd: dezelfde versie is mogelijk al geïnstalleerd (samengevoegde pakketten bevatten vaak de update), of het pakket is beschadigd. Bekijk de fout die DBI op de Switch toont.",
         "[Hekate USB] SD 卡卷已消失（已弹出或断开）。": "[Hekate USB] Het SD-kaartvolume is verdwenen (uitgeworpen of losgekoppeld).",
         "[Hekate USB] {0}超过 10 秒无响应，已中止传输。": "[Hekate USB] {0} reageerde meer dan 10 seconden niet; de overdracht is afgebroken.",
         "[Hekate USB] 「{0}」已在目标位置，跳过自拷。": "[Hekate USB] ‘{0}’ staat al op de doellocatie; kopiëren naar zichzelf is overgeslagen.",

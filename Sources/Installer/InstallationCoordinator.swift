@@ -174,6 +174,29 @@ public final class InstallationCoordinator {
             result.added.append(url)
         }
 
+        // 同批重复包去重：合并包（本体+更新合一）已含
+        // 更新时，再单独装同版本更新包会被 DBI 确定性
+        // 拒绝。读各包票据 Title ID，被队列里另一个包
+        // 完全覆盖的移出队列并说明，不冒充失败。
+        let titleSets = queuedURLs.map {
+            PackageTitleIDs.titleIDs(url: $0)
+        }
+        let redundant = PackageTitleIDs.redundantIndices(
+            titleSets: titleSets)
+        if !redundant.isEmpty {
+            for index in redundant.sorted(by: >) {
+                let url = queuedURLs[index]
+                log(trf("跳过 {0}：同批另一个包已包含它（合并包常已含更新），重复安装会被 DBI 拒绝。",
+                        url.lastPathComponent),
+                    level: .warning)
+                queuedURLs.remove(at: index)
+                fileServer.remove(fileName: url.lastPathComponent)
+                progress.remove(name: url.lastPathComponent)
+                result.added.removeAll { $0 == url }
+                result.skippedNames.append(url.lastPathComponent)
+            }
+        }
+
         if !result.added.isEmpty {
             log(trf("已加入队列 {0} 个文件", result.added.count))
         }
