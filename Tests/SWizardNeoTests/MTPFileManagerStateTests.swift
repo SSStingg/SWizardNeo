@@ -1015,6 +1015,10 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         }
         if let remaining = failUploadTimes[name], remaining > 0 {
             failUploadTimes[name] = remaining - 1
+            // 真机上 DBI 是收完数据才回 2002，进度早已报满；
+            // mock 必须同样先报满再抛，否则测不出「已发字节
+            // 守卫挡住重试」的回归。
+            onProgress(size, size)
             throw MTPDaemonError(
                 code: "MTP_ERROR",
                 message: "上传失败：PTP Layer error 2002: Could not send object")

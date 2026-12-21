@@ -18,16 +18,6 @@ private final class DaemonItemCollector: @unchecked Sendable {
     }
 }
 
-/// 上传进度已发字节的线程安全记录（回调在守护进程队列上，
-/// 重试判定在 MainActor 上读）。
-private final class UploadSentBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sent: UInt64 = 0
-    func note(_ value: UInt64) { lock.withLock { sent = max(sent, value) } }
-    func reset() { lock.withLock { sent = 0 } }
-    var value: UInt64 { lock.withLock { sent } }
-}
-
 /// MTP 文件管理状态：浏览导航、传输队列、冲突/删除/确认弹窗。
 /// 与安装共用活动日志；守护进程占设备时由 AppState 在安装前暂停释放。
 @Observable
@@ -2007,22 +1997,24 @@ final class MTPFileManagerState {
                 }
                 uploadStarted = true
                 // 安装入口自动重试：DBI 还在装上一包时下一包会被
-                // PTP 2002 拒绝。守护进程回 MTP_ERROR 前已保证
-                // 会话恢复、未落地、半成品已清，重发不会重复
+                // PTP 2002 拒绝。注意拒绝发生在数据阶段之后：
+                // libmtp 先把整包数据写过去，DBI 收完才回 2002，
+                // 进度回调早已报满——绝不能用「已发字节为 0」
+                // 当重试条件，真机上那样一次都不会重试（2026-12-21
+                // UPD NSZ 传完被拒直接失败）。守护进程回
+                // MTP_ERROR 前已保证会话恢复、回查未落地、半成品
+                // 已清（落地完整则直接按成功回），重发不会重复
                 // 安装；退避等待本身就是就绪轮询。普通目录不
                 // 重试（失败多为真错误，重发只会重复撞墙）。
                 var attempt = 0
-                let sentBox = UploadSentBox()
                 let result: (itemID: UInt32, replaced: Bool, skipped: Bool)
                 while true {
-                    sentBox.reset()
                     do {
                         result = try await daemon.upload(
                             storageID: storage.id, parentID: parentID,
                             name: remoteName, stagingName: stagingName,
                             size: job.size, overwrite: overwrite
                         ) { [weak self] sent, total in
-                            sentBox.note(sent)
                             Task { @MainActor in
                                 self?.updateTransfer(sent: sent, total: total,
                                                      generation: generation)
@@ -2032,10 +2024,8 @@ final class MTPFileManagerState {
                     } catch let error as MTPDaemonError
                         where storage.isInstallEntrance
                             && error.code == "MTP_ERROR"
-                            // 只重试建对象阶段被拒（一个字节没发）：
-                            // 数据已发出后失败盲目重发有重复安装/
-                            // 同名冲突风险，那种失败直接报错。
-                            && sentBox.value == 0
+                            && (error.message.contains("2002")
+                                || error.message.contains("2019"))
                             && !batchCancelRequested
                             && attempt < installRetryDelays.count {
                         let delay = installRetryDelays[attempt]
