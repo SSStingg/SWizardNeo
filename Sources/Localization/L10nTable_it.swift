@@ -1020,5 +1020,18 @@ extension L10nTable {
         "条目不在 SD 卡卷内，未删除": "L’elemento non è sul volume della scheda SD; non eliminato",
         "条目已变化或已换卡，未删除": "L’elemento è cambiato o la scheda è stata sostituita; non eliminato",
         "没有选中要删除的条目。": "Nessun elemento selezionato per l’eliminazione.",
+        "把 .nsp / .xci 文件或装着它们的文件夹拖到这里": "Trascina qui file .nsp / .xci, o una cartella che li contiene",
+        "文件太多，只扫描了前一部分，如有遗漏请分批拖入。": "Troppi file; è stata scansionata solo la prima parte. Trascina il resto a lotti se manca qualcosa.",
+        "没有可上传的文件。": "Nessun file da caricare.",
+        "这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。": "Qui si possono installare solo pacchetti di gioco .nsp / .nsz / .xci / .xcz. Trascina un pacchetto di gioco (o una cartella che lo contiene).",
+        "选择要安装的游戏文件或装着它们的文件夹": "Scegli i file di gioco, o una cartella che li contiene, da installare",
+        "「{0}」不是游戏包，已忽略。": "«{0}» non è un pacchetto di gioco; ignorato.",
+        "「{0}」像是模组/汉化补丁，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或按补丁说明把 atmosphere 文件夹合并到 SD 卡根目录。": "«{0}» sembra una mod/patch di traduzione. Mettilo in MTP 4 · Giochi installati → il gioco → Mods & Cheats, o unisci la cartella atmosphere nella radice della SD secondo le istruzioni.",
+        "「{0}」像是金手指文件，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或 SD 卡 atmosphere/contents/游戏ID/cheats/。": "«{0}» sembra un file cheat. Mettilo in MTP 4 · Giochi installati → il gioco → Mods & Cheats, o SD atmosphere/contents/<ID titolo>/cheats/.",
+        "「{0}」是压缩包，请先解压，再把里面的游戏包拖进来。": "«{0}» è un archivio. Estrailo prima, poi trascina il pacchetto di gioco al suo interno.",
+        "「{0}」是游戏包，应放到安装入口（MTP 的 5 · SD 卡安装入口，或 DBIbackend / FTP 安装页）。": "«{0}» è un pacchetto di gioco. Mettilo in un ingresso di installazione (MTP 5 · Installazione SD, o pagina DBIbackend / FTP).",
+        "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "«{0}» è homebrew (.nro). Mettilo nella cartella switch/ della SD, non in un ingresso di installazione.",
+        "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "Aggiunti {0} pacchetti di gioco; ignorati {1} file non correlati.",
+        "文件夹「{0}」里没有找到游戏包。": "Nessun pacchetto di gioco trovato nella cartella «{0}».",
     ]
 }

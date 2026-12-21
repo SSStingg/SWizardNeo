@@ -655,7 +655,9 @@ struct FileBrowserView: View {
         }
         .onDrop(of: [.fileURL], delegate: FileURLDropDelegate(
             isTargeted: $isDropTargeted,
-            isEnabled: { state.canUploadCurrent },
+            // 只读/受限分区也接收拖放：upload() 会给出
+            // 限制说明横幅，绝不拖进去没反应。
+            isEnabled: { state.isConnected },
             onLocationChanged: { location in
                 updateDropFolder(at: location)
             },

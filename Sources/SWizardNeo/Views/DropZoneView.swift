@@ -52,7 +52,7 @@ struct DropZoneView: View {
                         lineWidth: 1)
                 )
                 .scaleEffect(isTargeted ? 1.08 : 1)
-            Text(tr("把 .nsp / .xci 文件拖到这里"))
+            Text(tr("把 .nsp / .xci 文件或装着它们的文件夹拖到这里"))
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(SWTheme.textPrimary)
             Button(tr("或浏览选择…")) { openFilePicker() }
@@ -70,20 +70,14 @@ struct DropZoneView: View {
     private func openFilePicker() {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
+        panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.allowedContentTypes = DropFileFilter.supportedExtensions.compactMap {
-            UTType(filenameExtension: $0)
-        }
-        panel.message = tr("选择要安装的游戏文件")
+        panel.message = tr("选择要安装的游戏文件或装着它们的文件夹")
 
         let handler = onDrop
         let completion: (NSApplication.ModalResponse) -> Void = { response in
-            guard response == .OK else { return }
-            let urls = panel.urls.filter {
-                DropFileFilter.supportedExtensions.contains($0.pathExtension.lowercased())
-            }
-            if !urls.isEmpty { handler(urls) }
+            guard response == .OK, !panel.urls.isEmpty else { return }
+            handler(panel.urls)
         }
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             panel.beginSheetModal(for: window, completionHandler: completion)
@@ -93,10 +87,9 @@ struct DropZoneView: View {
     }
 
     private func handleDrop(urls: [URL]) {
-        let supported = urls.filter {
-            DropFileFilter.supportedExtensions.contains($0.pathExtension.lowercased())
-        }
-        if !supported.isEmpty { onDrop(supported) }
+        // 不在这里过滤：文件夹递归/错放指路由上层统一处理，
+        // 过滤掉会变成拖进去没反应。
+        if !urls.isEmpty { onDrop(urls) }
     }
 }
 

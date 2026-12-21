@@ -1020,5 +1020,18 @@ extension L10nTable {
         "条目不在 SD 卡卷内，未删除": "L’élément n’est pas sur le volume de la carte SD ; non supprimé",
         "条目已变化或已换卡，未删除": "L’élément a changé ou la carte a été remplacée ; non supprimé",
         "没有选中要删除的条目。": "Aucun élément sélectionné pour suppression.",
+        "把 .nsp / .xci 文件或装着它们的文件夹拖到这里": "Déposez ici des fichiers .nsp / .xci, ou un dossier les contenant",
+        "文件太多，只扫描了前一部分，如有遗漏请分批拖入。": "Trop de fichiers ; seule la première partie a été analysée. Déposez le reste par lots si besoin.",
+        "没有可上传的文件。": "Aucun fichier à envoyer.",
+        "这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。": "Seuls les paquets de jeu .nsp / .nsz / .xci / .xcz peuvent être installés ici. Déposez un paquet de jeu (ou un dossier en contenant).",
+        "选择要安装的游戏文件或装着它们的文件夹": "Choisir les fichiers de jeu, ou un dossier les contenant, à installer",
+        "「{0}」不是游戏包，已忽略。": "« {0} » n'est pas un paquet de jeu ; ignoré.",
+        "「{0}」像是模组/汉化补丁，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或按补丁说明把 atmosphere 文件夹合并到 SD 卡根目录。": "« {0} » ressemble à un mod/patch de traduction. Placez-le dans MTP 4 · Jeux installés → le jeu → Mods & Cheats, ou fusionnez son dossier atmosphere à la racine de la carte SD selon les instructions.",
+        "「{0}」像是金手指文件，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或 SD 卡 atmosphere/contents/游戏ID/cheats/。": "« {0} » ressemble à un fichier de triche. Placez-le dans MTP 4 · Jeux installés → le jeu → Mods & Cheats, ou carte SD atmosphere/contents/<ID du titre>/cheats/.",
+        "「{0}」是压缩包，请先解压，再把里面的游戏包拖进来。": "« {0} » est une archive. Extrayez-la d'abord, puis déposez le paquet de jeu qu'elle contient.",
+        "「{0}」是游戏包，应放到安装入口（MTP 的 5 · SD 卡安装入口，或 DBIbackend / FTP 安装页）。": "« {0} » est un paquet de jeu. Placez-le dans une entrée d'installation (MTP 5 · Installation carte SD, ou page DBIbackend / FTP).",
+        "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "« {0} » est un homebrew (.nro). Placez-le dans le dossier switch/ de la carte SD, pas dans une entrée d'installation.",
+        "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "{0} paquet(s) de jeu ajouté(s) ; {1} fichier(s) sans rapport ignoré(s).",
+        "文件夹「{0}」里没有找到游戏包。": "Aucun paquet de jeu trouvé dans le dossier « {0} ».",
     ]
 }

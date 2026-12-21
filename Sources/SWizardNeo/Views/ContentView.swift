@@ -249,6 +249,27 @@ struct ContentView: View {
                 ftpAddressField
             }
 
+            if let notice = appState.installDropNotice {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(notice)
+                        .font(.system(size: 14))
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Button {
+                        appState.installDropNotice = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(SWTheme.warning.opacity(0.10))
+            }
+
             Divider()
 
             // 拖放区与队列列表上下各占一半等高：DBIbackend / FTP
@@ -258,7 +279,7 @@ struct ContentView: View {
                 let halfHeight = max((geo.size.height - spacing) / 2, 0)
                 VStack(spacing: spacing) {
                     DropZoneView { urls in
-                        appState.coordinator.queueFiles(urls)
+                        appState.handleInstallDrop(urls)
                     }
                     .frame(height: halfHeight)
 

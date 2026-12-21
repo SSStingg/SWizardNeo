@@ -1609,22 +1609,65 @@ final class MTPFileManagerState {
         }
         log(trf("准备上传 {0} 项到 {1}。", jobs.count, storage.displayTitle))
 
-        if storage.isInstallEntrance {
-            let packages = jobs.filter { !$0.isDirectory && MTPInstallPackage.isPackage(fileName: $0.name) }
-            let rejected = jobs.count - packages.count
-            if rejected > 0 {
-                log(trf("安装入口只接受游戏包，已跳过 {0} 个非包文件/文件夹。", rejected),
-                    level: .warning)
+        // 拖放智能识别：受限分区只收该放的东西，错放的丢弃
+        // 并按类型指路；SD 卡/自定义等普通目录不限文件类型。
+        // 文件夹已在 expandUploadJobs 递归展开，这里只判文件。
+        var dropNotice: String?
+        let inModsAndCheats = storage.kind == .installedGames
+            && targetPathNames.contains("Mods & Cheats")
+        if storage.isInstallEntrance || storage.kind == .saves
+            || inModsAndCheats {
+            let kept = jobs.filter { job in
+                if job.isDirectory { return !storage.isInstallEntrance }
+                let kind = DropFileFilter.classify(job.source)
+                if storage.isInstallEntrance {
+                    return kind == .gamePackage
+                }
+                // 存档区 / Mods & Cheats：游戏包和未解压的
+                // 压缩包放错了地方，其余（存档文件/金手指/
+                // 模组文件形态各异）不乱拦。
+                return kind != .gamePackage && kind != .archive
             }
-            jobs = packages
-            // 被安装入口过滤掉的条目标已跳过
+            let keptKeys = Set(kept.map {
+                "\($0.queueID.uuidString)|\($0.source.path)"
+            })
+            let rejectedFiles = jobs.filter {
+                !$0.isDirectory
+                    && !keptKeys.contains(
+                        "\($0.queueID.uuidString)|\($0.source.path)")
+            }
+            if !rejectedFiles.isEmpty {
+                let rejected = rejectedFiles.map {
+                    DropFileFilter.Rejected(
+                        name: $0.name,
+                        kind: DropFileFilter.classify($0.source))
+                }
+                let guidance = DropFileFilter.guidance(for: rejected)
+                    .joined(separator: " ")
+                if storage.isInstallEntrance {
+                    dropNotice = kept.isEmpty
+                        ? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
+                            + " " + guidance
+                        : trf("已加入 {0} 个游戏包，忽略 {1} 个不相关文件。", kept.count, rejectedFiles.count)
+                            + " " + guidance
+                } else {
+                    dropNotice = guidance
+                }
+                log(dropNotice ?? "", level: .warning)
+            }
+            jobs = kept
+            // 被过滤掉的条目标已跳过（文件夹里有文件被保留
+            // 时 queueID 还在 kept 里，不误标）
             let keptIDs = Set(jobs.map(\.queueID))
             setQueueStatus(pending.queueIDs.filter { !keptIDs.contains($0) },
                            .skipped)
             guard !jobs.isEmpty else {
-                errorMessage = tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
+                errorMessage = dropNotice
+                    ?? tr("没有可上传的文件。")
                 return
             }
+        }
+        if storage.isInstallEntrance {
             if storage.kind == .nandInstall {
                 let confirmed = await askConfirm(
                     title: tr("安装到机身内存？"),
@@ -1647,7 +1690,7 @@ final class MTPFileManagerState {
             }
         }
 
-        errorMessage = nil
+        errorMessage = dropNotice
         // 整批口径：总字节/起始时间整批一份，速度不按单文件重置
         batchTotalBytes = jobs.reduce(0) { $0 + $1.size }
         batchCompletedBytes = 0

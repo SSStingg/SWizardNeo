@@ -1020,5 +1020,18 @@ extension L10nTable {
         "条目不在 SD 卡卷内，未删除": "Het item staat niet op het SD-kaartvolume; niet verwijderd",
         "条目已变化或已换卡，未删除": "Het item is gewijzigd of de kaart is verwisseld; niet verwijderd",
         "没有选中要删除的条目。": "Geen items geselecteerd om te verwijderen.",
+        "把 .nsp / .xci 文件或装着它们的文件夹拖到这里": "Sleep .nsp- / .xci-bestanden, of een map daarmee, hierheen",
+        "文件太多，只扫描了前一部分，如有遗漏请分批拖入。": "Te veel bestanden; alleen het eerste deel is gescand. Sleep de rest in batches als er iets ontbreekt.",
+        "没有可上传的文件。": "Geen bestanden om te uploaden.",
+        "这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。": "Hier kunnen alleen spelpakketten .nsp / .nsz / .xci / .xcz worden geïnstalleerd. Sleep een spelpakket (of een map daarmee) hierheen.",
+        "选择要安装的游戏文件或装着它们的文件夹": "Kies te installeren spelbestanden, of een map daarmee",
+        "「{0}」不是游戏包，已忽略。": "“{0}” is geen spelpakket; genegeerd.",
+        "「{0}」像是模组/汉化补丁，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或按补丁说明把 atmosphere 文件夹合并到 SD 卡根目录。": "“{0}” lijkt een mod/vertaalpatch. Zet het in MTP 4 · Geïnstalleerde games → de game → Mods & Cheats, of voeg de atmosphere-map samen in de SD-root volgens de instructies.",
+        "「{0}」像是金手指文件，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或 SD 卡 atmosphere/contents/游戏ID/cheats/。": "“{0}” lijkt een cheatbestand. Zet het in MTP 4 · Geïnstalleerde games → de game → Mods & Cheats, of SD-kaart atmosphere/contents/<titel-ID>/cheats/.",
+        "「{0}」是压缩包，请先解压，再把里面的游戏包拖进来。": "“{0}” is een archief. Pak het eerst uit en sleep dan het spelpakket erin hierheen.",
+        "「{0}」是游戏包，应放到安装入口（MTP 的 5 · SD 卡安装入口，或 DBIbackend / FTP 安装页）。": "“{0}” is een spelpakket. Zet het in een installatie-ingang (MTP 5 · SD-kaartinstallatie, of DBIbackend- / FTP-installatiepagina).",
+        "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "“{0}” is homebrew (.nro). Zet het in de switch/-map van de SD-kaart, niet in een installatie-ingang.",
+        "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "{0} spelpakket(ten) toegevoegd; {1} niet-gerelateerde bestand(en) genegeerd.",
+        "文件夹「{0}」里没有找到游戏包。": "Geen spelpakket gevonden in map “{0}”.",
     ]
 }

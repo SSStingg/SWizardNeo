@@ -42,3 +42,83 @@ final class DropFileFilterTests: XCTestCase {
         XCTAssertNil(resolved)
     }
 }
+
+extension DropFileFilterTests {
+    private func makeTree(_ files: [String]) throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drop-\(UUID().uuidString)")
+        for file in files {
+            let url = root.appendingPathComponent(file)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: url)
+        }
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: root)
+        }
+        return root
+    }
+
+    func testFolderDropRecursivelyFindsPackagesAndIgnoresRest() throws {
+        let root = try makeTree([
+            "upd-v1.0.2/update.nsz",
+            "xci本体/game.xci",
+            "readme.txt",
+            "cover.jpg",
+        ])
+        let result = DropFileFilter.resolveInstallDrop([root])
+        XCTAssertEqual(result.accepted.map(\.lastPathComponent).sorted(),
+                       ["game.xci", "update.nsz"])
+        XCTAssertEqual(result.rejected.count, 2)
+        let notice = DropFileFilter.installDropNotice(result)
+        XCTAssertNotNil(notice)
+        XCTAssertTrue(notice?.contains("2") ?? false)
+    }
+
+    func testCheatFileGuidance() throws {
+        let root = try makeTree(["0100ABC/cheats/BUILDID.txt"])
+        let result = DropFileFilter.resolveInstallDrop(
+            [root.appendingPathComponent("0100ABC/cheats/BUILDID.txt")])
+        XCTAssertTrue(result.accepted.isEmpty)
+        XCTAssertEqual(result.rejected.first?.kind, .cheat)
+        XCTAssertTrue(DropFileFilter.installDropNotice(result)?
+            .contains("Mods & Cheats") ?? false)
+    }
+
+    func testPatchFolderGuidance() throws {
+        let root = try makeTree([
+            "汉化补丁/atmosphere/contents/0100ABC/romfs/data.bin",
+        ])
+        let result = DropFileFilter.resolveInstallDrop(
+            [root.appendingPathComponent("汉化补丁")])
+        XCTAssertTrue(result.accepted.isEmpty)
+        XCTAssertEqual(result.rejected.first?.kind, .modPatch)
+    }
+
+    func testArchiveAndHomebrewGuidance() {
+        XCTAssertEqual(DropFileFilter.classify(
+            URL(fileURLWithPath: "/tmp/game.zip")), .archive)
+        XCTAssertEqual(DropFileFilter.classify(
+            URL(fileURLWithPath: "/tmp/tool.nro")), .homebrew)
+        XCTAssertEqual(DropFileFilter.classify(
+            URL(fileURLWithPath: "/tmp/readme.txt")), .other)
+    }
+
+    func testEmptyFolderReported() throws {
+        let root = try makeTree(["empty/notes.md"])
+        let result = DropFileFilter.resolveInstallDrop(
+            [root.appendingPathComponent("empty")])
+        XCTAssertTrue(result.accepted.isEmpty)
+        XCTAssertEqual(result.emptyFolders, ["empty"])
+        XCTAssertNotNil(DropFileFilter.installDropNotice(result))
+    }
+
+    func testPurePackageDropHasNoNotice() throws {
+        let root = try makeTree(["game.nsp"])
+        let result = DropFileFilter.resolveInstallDrop(
+            [root.appendingPathComponent("game.nsp")])
+        XCTAssertEqual(result.accepted.count, 1)
+        XCTAssertNil(DropFileFilter.installDropNotice(result))
+    }
+}

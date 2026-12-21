@@ -1020,5 +1020,18 @@ extension L10nTable {
         "条目不在 SD 卡卷内，未删除": "The item is not on the SD card volume; not deleted",
         "条目已变化或已换卡，未删除": "The item has changed or the card was swapped; not deleted",
         "没有选中要删除的条目。": "No items selected for deletion.",
+        "把 .nsp / .xci 文件或装着它们的文件夹拖到这里": "Drop .nsp / .xci files, or a folder containing them, here",
+        "文件太多，只扫描了前一部分，如有遗漏请分批拖入。": "Too many files; only the first part was scanned. Drop the rest in batches if anything is missing.",
+        "没有可上传的文件。": "No files available to upload.",
+        "这里只能安装 .nsp / .nsz / .xci / .xcz 游戏包，请把游戏包（或装着游戏包的文件夹）拖进来。": "Only .nsp / .nsz / .xci / .xcz game packages can be installed here. Drop a game package (or a folder containing one).",
+        "选择要安装的游戏文件或装着它们的文件夹": "Choose game files, or a folder containing them, to install",
+        "「{0}」不是游戏包，已忽略。": "“{0}” is not a game package; ignored.",
+        "「{0}」像是模组/汉化补丁，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或按补丁说明把 atmosphere 文件夹合并到 SD 卡根目录。": "“{0}” looks like a mod/translation patch. Put it in MTP 4 · Installed games → the game → Mods & Cheats, or merge its atmosphere folder into the SD card root as the patch instructions say.",
+        "「{0}」像是金手指文件，应放到 MTP 的 4 · 已安装游戏 → 对应游戏 → Mods & Cheats，或 SD 卡 atmosphere/contents/游戏ID/cheats/。": "“{0}” looks like a cheat file. Put it in MTP 4 · Installed games → the game → Mods & Cheats, or SD card atmosphere/contents/<title ID>/cheats/.",
+        "「{0}」是压缩包，请先解压，再把里面的游戏包拖进来。": "“{0}” is an archive. Extract it first, then drop the game package inside.",
+        "「{0}」是游戏包，应放到安装入口（MTP 的 5 · SD 卡安装入口，或 DBIbackend / FTP 安装页）。": "“{0}” is a game package. Put it in an install entrance (MTP 5 · SD Card install, or the DBIbackend / FTP install page).",
+        "「{0}」是自制程序（.nro），应放到 SD 卡 switch/ 文件夹，不要放安装入口。": "“{0}” is homebrew (.nro). Put it in the SD card switch/ folder, not an install entrance.",
+        "已加入 {0} 个游戏包，忽略 {1} 个不相关文件。": "Added {0} game package(s); ignored {1} unrelated file(s).",
+        "文件夹「{0}」里没有找到游戏包。": "No game package found in folder “{0}”.",
     ]
 }

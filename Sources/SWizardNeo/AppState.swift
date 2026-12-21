@@ -79,6 +79,9 @@ final class AppState {
     var isDeviceConnected = false
     var showInstallHelp: Bool
     var diagnosticsExportStatusMessage: String?
+    /// 安装页拖放智能识别提示（错放文件指路/忽略汇总），
+    /// 显示在拖放区上方横幅，用户可关，绝不无声失败。
+    var installDropNotice: String?
     private var monitorTask: Task<Void, Never>?
     private let preferences: PreferencesStore
     private let ftpProbe: any FTPReachabilityProbing
@@ -611,6 +614,21 @@ final class AppState {
             selectedFTPProfileID = nil
         }
         persistFTPProfiles()
+    }
+
+    /// 安装页拖放/浏览选择统一入口：文件夹递归找游戏包，
+    /// 非游戏包丢弃并按类型指路（金手指/补丁/压缩包等）。
+    func handleInstallDrop(_ urls: [URL]) {
+        let result = DropFileFilter.resolveInstallDrop(urls)
+        if !result.accepted.isEmpty {
+            coordinator.queueFiles(result.accepted)
+        }
+        if let notice = DropFileFilter.installDropNotice(result) {
+            installDropNotice = notice
+            coordinator.log(notice, level: .warning)
+        } else {
+            installDropNotice = nil
+        }
     }
 
     /// Change transport mode（不持久化，下次打开仍默认 MTP）。
