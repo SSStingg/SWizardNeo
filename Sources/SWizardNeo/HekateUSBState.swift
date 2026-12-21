@@ -2225,7 +2225,7 @@ final class HekateUSBState {
                    ? trf("，金手指合并保留（跳过 {0} 个同名新文件）", skippedContents) : "")
                + (deleteWarningCount > 0
                    ? trf("。有 {0} 项旧条目删不掉已跳过，残留不影响使用", deleteWarningCount) : "")
-               + tr("。安全弹出 SD 卡后即可开机。"), level: .info,
+               + tr("。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。"), level: .info,
                completed: true)
     }
 

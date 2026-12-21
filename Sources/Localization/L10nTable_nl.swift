@@ -200,7 +200,6 @@ extension L10nTable {
         "{0}超过 10 秒无响应，已中止传输。SD 卡可能卡住，检查 hekate USB 连接后重试。": "{0} reageerde meer dan 10 seconden niet; de overdracht is afgebroken. De SD-kaart zit mogelijk vast; controleer de hekate USB-verbinding en probeer het opnieuw.",
         "{0}：{1} 项": "{0}: {1} items",
         "{0}：正在统计文件…": "{0}: bestanden tellen…",
-        "。安全弹出 SD 卡后即可开机。": ". Werp de SD-kaart veilig uit en je kunt opstarten.",
         "。注意：原文件已在覆盖前删除。": ". Let op: het oorspronkelijke bestand is vóór het overschrijven verwijderd.",
         "「{0}」不存在或读不到": "‘{0}’ bestaat niet of kan niet worden gelezen",
         "「{0}」在目标目录已有同名文件。DBI 不支持直接覆盖，替换会先删除旧文件再上传新文件；若上传失败，旧文件已经没了。": "In de doelmap staat al een bestand met de naam ‘{0}’. DBI ondersteunt geen rechtstreeks overschrijven; vervangen verwijdert eerst het oude bestand en uploadt daarna het nieuwe. Als het uploaden mislukt, is het oude bestand al weg.",
@@ -589,7 +588,6 @@ extension L10nTable {
         "数据通道断开，确认 Wi-Fi 稳定后重试": "Het gegevenskanaal is verbroken; controleer of Wi-Fi stabiel is en probeer het opnieuw",
         "整合包内的 {0} 不放入，卡上原有保留。": "{0} in het pakket wordt niet geplaatst; het bestaande bestand op de kaart blijft behouden.",
         "整合包在 SD 卡上，一键升级会删掉它。请先把整合包放到 Mac 上再选。": "Het pakket staat op de SD-kaart; de upgrade met één klik zou het verwijderen. Zet het pakket eerst op de Mac en selecteer het daarna.",
-        "整合包已放入 SD 卡。安全弹出 SD 卡后即可开机。": "Het pakket is op de SD-kaart geplaatst. Werp de SD-kaart veilig uit en je kunt opstarten.",
         "整合包有 {0} 项读不到，已中止（未删任何文件）：{1}{2}": "{0} items in het pakket kunnen niet worden gelezen; afgebroken (er zijn geen bestanden verwijderd): {1}{2}",
         "整合包检查失败，未做任何改动。": "Pakket controleren mislukt; er zijn geen wijzigingen aangebracht.",
         "整合包：{0} · 放入 {1} 个文件（{2}）": "Pakket: {0} · {1} bestanden plaatsen ({2})",
@@ -1053,5 +1051,8 @@ extension L10nTable {
         "危险：再次确认一键升级？": "Gevaar: upgrade met één klik opnieuw bevestigen?",
         "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "Atmosphere upgraden met één klik brengt het risico met zich mee dat het systeem beschadigd raakt; beoordeel dit zelf. Weet u zeker dat u de upgrade wilt voortzetten?",
         "本软件开源、免费。如您付费购买了本软件，请向卖家申请退款。": "Deze software is open source en gratis. Als u voor deze software hebt betaald, vraag dan een terugbetaling aan de verkoper.",
+        "必须重启 Switch，不要直接进入虚拟系统！": "Je moet de Switch opnieuw opstarten — start emuMMC niet direct!",
+        "整合包可能已替换 hekate。安全弹出 SD 卡后，回到 hekate 首页正常重启 Switch，再进入虚拟系统。不要直接启动虚拟系统。": "Het pakket heeft hekate mogelijk vervangen. Werp de SD-kaart veilig uit, ga terug naar het hekate-startscherm en start de Switch normaal opnieuw op; start daarna emuMMC. Start emuMMC niet direct.",
+        "。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。": ". Je moet de Switch opnieuw opstarten — start emuMMC niet direct! Werp de SD-kaart veilig uit, ga terug naar het hekate-startscherm, start normaal opnieuw op en start daarna emuMMC.",
     ]
 }

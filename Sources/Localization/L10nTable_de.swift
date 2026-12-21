@@ -200,7 +200,6 @@ extension L10nTable {
         "{0}超过 10 秒无响应，已中止传输。SD 卡可能卡住，检查 hekate USB 连接后重试。": "{0} seit über 10 Sekunden ohne Antwort; Übertragung abgebrochen. Die SD-Karte hängt möglicherweise; hekate-USB-Verbindung prüfen und erneut versuchen.",
         "{0}：{1} 项": "{0}: {1} Elemente",
         "{0}：正在统计文件…": "{0}: Dateien werden gezählt…",
-        "。安全弹出 SD 卡后即可开机。": ". Nach dem sicheren Auswerfen der SD-Karte kann das Gerät gestartet werden.",
         "。注意：原文件已在覆盖前删除。": ". Hinweis: Die Originaldatei wurde vor dem Überschreiben gelöscht.",
         "「{0}」不存在或读不到": "„{0}“ existiert nicht oder kann nicht gelesen werden",
         "「{0}」在目标目录已有同名文件。DBI 不支持直接覆盖，替换会先删除旧文件再上传新文件；若上传失败，旧文件已经没了。": "Im Zielordner gibt es bereits eine Datei mit dem Namen „{0}“. DBI unterstützt kein direktes Überschreiben; beim Ersetzen wird zuerst die alte Datei gelöscht und dann die neue hochgeladen. Schlägt der Upload fehl, ist die alte Datei bereits weg.",
@@ -589,7 +588,6 @@ extension L10nTable {
         "数据通道断开，确认 Wi-Fi 稳定后重试": "Datenkanal getrennt; Wi-Fi-Stabilität prüfen und erneut versuchen",
         "整合包内的 {0} 不放入，卡上原有保留。": "{0} aus dem Komplettpaket wird nicht abgelegt; das Original auf der Karte bleibt erhalten.",
         "整合包在 SD 卡上，一键升级会删掉它。请先把整合包放到 Mac 上再选。": "Das Komplettpaket liegt auf der SD-Karte; das Ein-Klick-Update würde es löschen. Bitte das Komplettpaket zuerst auf den Mac legen und dann auswählen.",
-        "整合包已放入 SD 卡。安全弹出 SD 卡后即可开机。": "Komplettpaket auf der SD-Karte abgelegt. Nach dem sicheren Auswerfen der SD-Karte kann das Gerät gestartet werden.",
         "整合包有 {0} 项读不到，已中止（未删任何文件）：{1}{2}": "{0} Elemente des Komplettpakets sind nicht lesbar; abgebrochen (keine Dateien gelöscht): {1}{2}",
         "整合包检查失败，未做任何改动。": "Prüfung des Komplettpakets fehlgeschlagen; keine Änderungen vorgenommen.",
         "整合包：{0} · 放入 {1} 个文件（{2}）": "Komplettpaket: {0} · {1} Dateien werden abgelegt ({2})",
@@ -1053,5 +1051,8 @@ extension L10nTable {
         "危险：再次确认一键升级？": "Gefahr: Ein-Klick-Update erneut bestätigen?",
         "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "Das Ein-Klick-Update von Atmosphere birgt das Risiko, das System zu beschädigen; bitte beurteilen Sie selbst. Möchten Sie das Update wirklich fortsetzen?",
         "本软件开源、免费。如您付费购买了本软件，请向卖家申请退款。": "Diese Software ist Open Source und kostenlos. Wenn Sie für diese Software bezahlt haben, beantragen Sie bitte eine Rückerstattung beim Verkäufer.",
+        "必须重启 Switch，不要直接进入虚拟系统！": "Switch muss neu gestartet werden – emuMMC nicht direkt starten!",
+        "整合包可能已替换 hekate。安全弹出 SD 卡后，回到 hekate 首页正常重启 Switch，再进入虚拟系统。不要直接启动虚拟系统。": "Das Paket hat möglicherweise hekate ersetzt. Werfen Sie die SD-Karte sicher aus, kehren Sie zum hekate-Startbildschirm zurück und starten Sie die Switch normal neu, bevor Sie emuMMC starten. Starten Sie emuMMC nicht direkt.",
+        "。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。": ". Switch muss neu gestartet werden – emuMMC nicht direkt starten! SD-Karte sicher auswerfen, zum hekate-Startbildschirm zurückkehren, normal neu starten und dann emuMMC starten.",
     ]
 }

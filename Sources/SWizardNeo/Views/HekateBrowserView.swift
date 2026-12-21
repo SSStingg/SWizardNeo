@@ -1250,10 +1250,24 @@ struct HekateBrowserView: View {
             Label(tr("一键升级完成"), systemImage: "checkmark.circle.fill")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(SWTheme.modeGreen)
-            Text(tr("整合包已放入 SD 卡。安全弹出 SD 卡后即可开机。"))
-                .font(.system(size: 15))
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Label(tr("必须重启 Switch，不要直接进入虚拟系统！"),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(SWTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(tr("整合包可能已替换 hekate。安全弹出 SD 卡后，回到 hekate 首页正常重启 Switch，再进入虚拟系统。不要直接启动虚拟系统。"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(14)
+            .background(SWTheme.warning.opacity(0.12),
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(SWTheme.warning.opacity(0.55), lineWidth: 1)
+            }
             HStack {
                 Spacer()
                 Button(tr("关闭")) { state.dismissUpgradeCompleted() }
