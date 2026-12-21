@@ -284,6 +284,14 @@ final class MTPFileManagerState {
     /// 删除弹窗占位代次：扫描/确认阶段都占 busy，取消后扫描作废。
     private var deleteOperationGeneration: Int?
     private var deleteCancelRequested = false
+    /// 安装入口被 DBI 拒绝接收（PTP 2002）时的自动重试间隔：
+    /// 上一包传完不等于 DBI 装完，安装收尾期间下一包的
+    /// SendObject 会被拒。退避总窗口约 3 分钟盖住大包安装
+    /// 尾巴；测试可注入短间隔。
+    var installRetryDelays: [Duration] = [
+        .seconds(5), .seconds(10), .seconds(15), .seconds(20),
+        .seconds(30), .seconds(30), .seconds(30), .seconds(30),
+    ]
     /// 整批传输口径：速度/进度按整批算，不按单个文件重置。
     private var batchTotalBytes: UInt64 = 0
     private var batchCompletedBytes: UInt64 = 0
@@ -1597,8 +1605,35 @@ final class MTPFileManagerState {
 
     /// 执行一批上传（队列逐批调用）。同名冲突逐个弹窗确认，
     /// 单个文件失败继续下一个，不停整批（会话级失败除外）。
+    /// 安装包语义排序等级：本体 0、更新 1、DLC 2、认不出 3。
+    /// 依据文件名里的 16 位 Title ID 尾三位（000 本体、
+    /// 800 更新、其余 DLC）与 [UPD] 标记。
+    static func installPackageRank(_ fileName: String) -> Int {
+        let upper = fileName.uppercased()
+        if upper.contains("[UPD]") { return 1 }
+        var hexRun = ""
+        for character in upper {
+            if character.isHexDigit {
+                hexRun.append(character)
+                if hexRun.count == 16 {
+                    switch hexRun.suffix(3) {
+                    case "000": return 0
+                    case "800": return 1
+                    default: return 2
+                    }
+                }
+            } else {
+                hexRun = ""
+            }
+        }
+        return 3
+    }
+
     private func performUpload(_ pending: PendingUpload,
-                               storage: MTPDaemonStorage) async {
+                               storage initialStorage: MTPDaemonStorage) async {
+        // var：安装入口重试前按 kind 刷新 storage id（守护进程
+        // 恢复会话重开后 id 理论上可能变化，旧 id 重发会误判）。
+        var storage = initialStorage
         let urls = pending.urls
         let folder = pending.folder
         guard isConnected else {
@@ -1681,6 +1716,17 @@ final class MTPFileManagerState {
                 log(dropNotice ?? "", level: .warning)
             }
             jobs = kept
+            if storage.isInstallEntrance {
+                // 本体→更新→DLC 语义排序：更新包先于本体到达
+                // DBI 会被拒（PTP 2002），字母序靠不住（[UPD]
+                // 开头排在 [0100…] 本体之后纯属运气）。
+                jobs.sort {
+                    let rankL = Self.installPackageRank($0.name)
+                    let rankR = Self.installPackageRank($1.name)
+                    if rankL != rankR { return rankL < rankR }
+                    return $0.name < $1.name
+                }
+            }
             if storage.isInstallEntrance {
                 // 安装入口只能往根目录传游戏包、不能建目录：
                 // 文件夹里提取出的游戏包必须拍平原文件夹层级，
@@ -1900,13 +1946,76 @@ final class MTPFileManagerState {
                                          total: batchTotalBytes,
                                          startedAt: transferStartedAt ?? Date())
                 uploadStarted = true
-                let result = try await daemon.upload(
-                    storageID: storage.id, parentID: parentID, name: remoteName,
-                    stagingName: stagingName, size: job.size, overwrite: overwrite
-                ) { [weak self] sent, total in
-                    Task { @MainActor in
-                        self?.updateTransfer(sent: sent, total: total,
-                                             generation: generation)
+                // 安装入口自动重试：DBI 还在装上一包时下一包会被
+                // PTP 2002 拒绝。守护进程回 MTP_ERROR 前已保证
+                // 会话恢复、未落地、半成品已清，重发不会重复
+                // 安装；退避等待本身就是就绪轮询。普通目录不
+                // 重试（失败多为真错误，重发只会重复撞墙）。
+                var attempt = 0
+                let result: (itemID: UInt32, replaced: Bool, skipped: Bool)
+                while true {
+                    do {
+                        result = try await daemon.upload(
+                            storageID: storage.id, parentID: parentID,
+                            name: remoteName, stagingName: stagingName,
+                            size: job.size, overwrite: overwrite
+                        ) { [weak self] sent, total in
+                            Task { @MainActor in
+                                self?.updateTransfer(sent: sent, total: total,
+                                                     generation: generation)
+                            }
+                        }
+                        break
+                    } catch let error as MTPDaemonError
+                        where storage.isInstallEntrance
+                            && error.code == "MTP_ERROR"
+                            && !batchCancelRequested
+                            && attempt < installRetryDelays.count {
+                        let delay = installRetryDelays[attempt]
+                        attempt += 1
+                        log(trf("Switch 正在安装上一包，{0} 等待后自动重试（{1}/{2}）…",
+                                remoteName, attempt,
+                                installRetryDelays.count),
+                            level: .warning)
+                        transfer = TransferState(
+                            title: trf("等待 Switch 安装上一包，自动重试 {0}…",
+                                       remoteName),
+                            sent: batchCompletedBytes,
+                            total: batchTotalBytes,
+                            startedAt: transferStartedAt ?? Date())
+                        // 分片睡：取消/切模式立即停，不等满退避。
+                        var remaining = delay
+                        while remaining > .zero {
+                            try checkOperationCurrent(generation)
+                            if batchCancelRequested {
+                                throw MTPDaemonError(
+                                    code: "CANCELLED",
+                                    message: tr("上传已取消。"))
+                            }
+                            let slice = min(remaining,
+                                            Duration.milliseconds(250))
+                            try await Task.sleep(for: slice)
+                            remaining -= slice
+                        }
+                        try checkOperationCurrent(generation)
+                        if batchCancelRequested {
+                            throw MTPDaemonError(
+                                code: "CANCELLED",
+                                message: tr("上传已取消。"))
+                        }
+                        // 会话已由守护进程恢复重开：按 kind 刷新
+                        // storage id 并清冲突列表缓存，防旧 id 重发。
+                        if let refreshed = try? await daemon.listStorages(),
+                           let match = refreshed.first(
+                               where: { $0.kind == storage.kind }) {
+                            storage = match
+                        }
+                        listings.removeAll()
+                        transfer = TransferState(
+                            title: trf("上传 {0}", remoteName),
+                            sent: batchCompletedBytes,
+                            total: batchTotalBytes,
+                            startedAt: transferStartedAt ?? Date())
                     }
                 }
                 batchCompletedBytes += job.size
@@ -1958,7 +2067,15 @@ final class MTPFileManagerState {
                 }
                 failed += 1
                 noteQueueJob(job, .failed)
-                let message = daemonError?.message ?? error.localizedDescription
+                var message = daemonError?.message ?? error.localizedDescription
+                if storage.isInstallEntrance,
+                   daemonError?.code == "MTP_ERROR",
+                   message.contains("2002") {
+                    // 自动重试窗口用完仍被拒：多半不是忙，而是
+                    // DBI 不收这个包（同版本已安装/包损坏），
+                    // 把判断依据给用户，不只甩原始错误。
+                    message += tr("DBI 多次拒绝接收这个游戏包：可能同版本已安装，或包已损坏，请以 Switch 显示为准。")
+                }
                 errorMessage = message
                 log(trf("上传 {0} 失败：{1}", job.name, message), level: .error)
                 if daemonError?.isSessionFailure == true {

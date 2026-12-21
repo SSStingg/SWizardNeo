@@ -197,6 +197,49 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
 
+    /// 回归：安装入口第二包被 DBI 以 PTP 2002 拒绝（上一包
+    /// 还在安装收尾）必须自动等待重试，不能直接判失败
+    /// （真机：XCI 传完后 UPD NSZ 立即 2002 失败）。
+    func testSDInstallRetriesPackageRejectedWith2002() async throws {
+        let (state, daemon, _) = makeState()
+        state.installRetryDelays = [.milliseconds(1), .milliseconds(1)]
+        await state.connect()
+        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
+        await state.selectStorage(sdInstall)
+        daemon.failUploadTimes = ["[UPD][v1.0.2][010061701DB38800][v131072].nsz": 2]
+        let body = try makeTempFile(
+            name: "[010061701DB38800][v0].xci", contents: "body")
+        let upd = try makeTempFile(
+            name: "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
+            contents: "upd")
+        defer { [body, upd].forEach {
+            try? FileManager.default.removeItem(at: $0) } }
+        // 故意更新包排前面拖入：语义排序必须本体先传
+        await state.upload(urls: [upd, body])
+        XCTAssertEqual(daemon.uploads.map(\.name), [
+            "[010061701DB38800][v0].xci",
+            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
+            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
+            "[UPD][v1.0.2][010061701DB38800][v131072].nsz",
+        ])
+        XCTAssertEqual(Set(state.uploadQueue.map(\.status)), [.done])
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
+    }
+
+    /// 普通目录不重试：MTP_ERROR 直接失败，不重复撞墙。
+    func testSDCardUploadDoesNotRetryOnMTPError() async throws {
+        let (state, daemon, _) = makeState()
+        state.installRetryDelays = [.milliseconds(1)]
+        await state.connect()
+        daemon.failUploadTimes = ["a.txt": 1]
+        let file = try makeTempFile(name: "a.txt", contents: "a")
+        defer { try? FileManager.default.removeItem(at: file) }
+        await state.upload(urls: [file])
+        XCTAssertEqual(daemon.uploads.map(\.name), ["a.txt"])
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.failed])
+    }
+
     func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
         let (state, daemon, _) = makeState()
         await state.connect()
@@ -694,6 +737,9 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     /// 上传挂起直到 cancelCurrent（模拟大文件传输中取消）。
     var uploadHangsUntilCancel = false
     var failUploadNames: Set<String> = []
+    /// 指定文件前 N 次上传抛 MTP_ERROR 2002（模拟 DBI 还在装
+    /// 上一包时拒绝接收下一包），之后成功。
+    var failUploadTimes: [String: Int] = [:]
     var cancelErrorCode = "CANCELLED"
     var cancelMessage = "已取消"
     /// mkdir 挂起，cancelCurrent 时以成功返回（模拟取消发生在
@@ -916,6 +962,12 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
                                     storageID: storageID, parentID: parentID))
         if failUploadNames.contains(name) {
             throw MTPDaemonError(code: "IO_ERROR", message: "模拟失败")
+        }
+        if let remaining = failUploadTimes[name], remaining > 0 {
+            failUploadTimes[name] = remaining - 1
+            throw MTPDaemonError(
+                code: "MTP_ERROR",
+                message: "上传失败：PTP Layer error 2002: Could not send object")
         }
         if uploadHangsUntilCancel {
             onProgress(size / 2, size)
