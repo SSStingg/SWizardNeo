@@ -37,8 +37,10 @@ public final class RetryableTransport: TransportProtocol, @unchecked Sendable {
         // 头部/载荷），从头重读必然与协议流错位。超时续读、
         // PIPE clearHalt 续读已在 USBTransport.read 内部
         // 完成；这里只做 stall 恢复后把错误抛给上层重连，
-        // 与 write 同理。零进展超时由会话空等循环重试，
-        // 那时一个字节都没消费，重读是安全的。
+        // 与 write 同理。零进展超时（USBError.timeout）由
+        // 会话空等循环重试，那时一个字节都没消费，重读
+        // 安全；半截读超时是 partialReadTimeout（isTimeout
+        // 为 false），空等循环不重试，会话失败收尾。
         do {
             return try await inner.read(maxLength: maxLength)
         } catch let error as USBError where error.requiresStallRecovery {

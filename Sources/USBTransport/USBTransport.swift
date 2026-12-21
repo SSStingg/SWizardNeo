@@ -233,11 +233,15 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                             return
                         }
                         // 已收半截又停滞：丢弃必错位，只能继续等；
-                        // 连续约 30 秒零进展才判超时（取消标志
-                        // 每轮都查，用户取消不等满）。
+                        // 连续约 30 秒零进展才放弃（取消标志
+                        // 每轮都查，用户取消不等满）。放弃时抛
+                        // partialReadTimeout 而非 timeout：已收
+                        // 字节被丢弃，上层若按零进展重试同一读，
+                        // 剩余字节会被当新头部，协议流错位。
                         stallCount += 1
                         if stallCount >= 30 {
-                            continuation.resume(throwing: USBError.timeout)
+                            continuation.resume(
+                                throwing: USBError.partialReadTimeout)
                             return
                         }
                         continue
@@ -270,7 +274,8 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         return
                     }
                     // 成功但零进展：原地续读只会打转，按超时抛；
-                    // 已收半截时同停滞处理，连续 30 次才放弃。
+                    // 已收半截时同停滞处理，连续 30 次才放弃，
+                    // 且同样抛 partialReadTimeout 防上层误重试。
                     guard count > 0 else {
                         if offset == 0 {
                             continuation.resume(throwing: USBError.timeout)
@@ -278,7 +283,8 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         }
                         stallCount += 1
                         if stallCount >= 30 {
-                            continuation.resume(throwing: USBError.timeout)
+                            continuation.resume(
+                                throwing: USBError.partialReadTimeout)
                             return
                         }
                         continue

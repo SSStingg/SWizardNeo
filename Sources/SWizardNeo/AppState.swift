@@ -156,11 +156,17 @@ final class AppState {
 
         // 更新与传输互斥：传输忙碌探针注入 AppUpdate，更新入口与
         // 重启前都查它；反向由 startInstallation 查 appUpdate.isUpdating。
+        // hekate 不能只看 isTransferring：手动递归删除/新建/改名
+        // 不占 transfer，升级/拷贝超时或取消后后台 worker 也还在
+        // 删/拷（writeInFlight > 0），弹出中（isEjecting）同样
+        // 不能重启更新。writeInFlight/isEjecting 本就是可读属性。
         appUpdate.isTransferBusy = { [weak self] in
             guard let self else { return false }
             return self.coordinator.state.isBusy
                 || fileManager.isTransferring
                 || hekateUSB.isTransferring
+                || hekateUSB.writeInFlight > 0
+                || hekateUSB.isEjecting
                 || isStartingInstallation
                 || isSwitchingMode
         }

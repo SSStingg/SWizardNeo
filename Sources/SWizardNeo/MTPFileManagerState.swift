@@ -176,6 +176,12 @@ final class MTPFileManagerState {
         let urls: [URL]
         let folder: MTPDaemonItem?
         let storage: MTPDaemonStorage
+        /// 排队当刻的设备序列号（未报告为空）：断开重连后复验，
+        /// 换了设备绝不把排队批传到新设备上。
+        let deviceSerial: String
+        /// 排队当刻的连接代次：与当前代次不同说明中间断开/暂停过，
+        /// 属跨会话恢复，身份复验走严格口径（见 validatedStorage）。
+        let connectionGeneration: Int
         let pathNames: [String]
         let parentID: UInt32
         let queueIDs: [UUID]
@@ -233,6 +239,14 @@ final class MTPFileManagerState {
     private(set) var uploadQueue: [UploadQueueItem] = []
     private var pendingUploads: [PendingUpload] = []
     private var isProcessingUploadQueue = false
+    /// 队列恢复调度已挂起（防 busy 释放/connect 多处重复调度）。
+    private var isUploadQueueResumeScheduled = false
+    /// suspend 打断队列：当前批取消、根目录排队批保留，
+    /// 恢复连接后复验续传（见 suspendForInstall）。
+    private var uploadQueueInterruptRequested = false
+    /// suspend 进行中计数：期间不许调度/启动队列处理，
+    /// 否则队列会与 SUSPEND 并发抢设备。
+    private var suspendInProgressCount = 0
     var isUploadQueueActive: Bool { isProcessingUploadQueue }
     var isBusyOperation = false // 内部可写，便于拦截逻辑测试
     var namePrompt: NamePrompt?
@@ -384,7 +398,12 @@ final class MTPFileManagerState {
     var canGoUp: Bool { !path.isEmpty }
     var isConnected: Bool { phase == .connected }
     /// 正在传输/执行批量操作（切换页面前拦截确认用）。
-    var isTransferring: Bool { isBusyOperation || transfer != nil }
+    /// 保留等待重连/busy 释放的排队批也算：它还没传完，
+    /// 更新重启/切模式必须先拦截确认，不能悄悄丢掉或打断。
+    var isTransferring: Bool {
+        isBusyOperation || transfer != nil || isProcessingUploadQueue
+            || !pendingUploads.isEmpty
+    }
     var daemonIsRunning: Bool { daemon.isRunning }
     var installDestinations: [MTPInstallDestination] { storages.installDestinations }
 
@@ -410,22 +429,25 @@ final class MTPFileManagerState {
     }
 
     var canDeleteSelection: Bool {
-        isConnected && !isBusyOperation && !selectedItems.isEmpty
+        isConnected && !isBusyOperation && !isProcessingUploadQueue
+            && !selectedItems.isEmpty
             && (currentStorage?.canDelete(path: currentPathNames) ?? false)
     }
 
     var canCreateFolderCurrent: Bool {
-        isConnected && !isBusyOperation
+        isConnected && !isBusyOperation && !isProcessingUploadQueue
             && (currentStorage?.canCreateFolder(path: currentPathNames) ?? false)
     }
 
     var canRenameSelection: Bool {
-        isConnected && !isBusyOperation && selectedItems.count == 1
+        isConnected && !isBusyOperation && !isProcessingUploadQueue
+            && selectedItems.count == 1
             && (currentStorage?.canRename(path: currentPathNames) ?? false)
     }
 
     var canDownloadSelection: Bool {
-        isConnected && !isBusyOperation && !selectedItems.isEmpty
+        isConnected && !isBusyOperation && !isProcessingUploadQueue
+            && !selectedItems.isEmpty
             && (currentStorage?.canDownload ?? false)
     }
 
@@ -488,7 +510,8 @@ final class MTPFileManagerState {
                 await restoreCurrentLocation()
             } else if let preferred = storages.first(where: { $0.kind == .sdCard })
                         ?? storages.first {
-                await selectStorage(preferred, recordHistory: false)
+                await selectStorage(preferred, recordHistory: false,
+                                    allowWhileQueueProcessing: true)
             }
             guard generation == connectGeneration, phase == .connected
             else { return }
@@ -499,6 +522,15 @@ final class MTPFileManagerState {
                 Task { await fetchAtmosphereVersion(generation: detailGeneration) },
                 Task { await fetchDeviceExtras(generation: detailGeneration) },
             ]
+            // 断开期间保留的根目录排队批：重连成功后恢复处理，
+            // 逐批复验设备/存储身份，不一致的作废不传（见队列处理）。
+            // 只调度不 await：队列可能传很久或停在冲突弹窗等用户，
+            // connect 若等它排空，模式切换/安装的串行链会被无限
+            // 拖住，suspend 永远轮不到。调度后 connect 立即返回，
+            // 后续 suspend 可打断队列（见 suspendForInstall）。
+            // 上传尾部重连时队列正在处理中，调度被守卫挡掉，
+            // 由外层队列循环接着处理下一批，不嵌套。
+            scheduleUploadQueueResume()
         } catch {
             // 已被 quit/设备消失/暂停作废的连接：失败收尾也不许
             // 把状态改成 failed 或触发自动重试重连。
@@ -715,13 +747,37 @@ final class MTPFileManagerState {
     /// 传输中被切换确认打断时，先等传输真正收尾再发 SUSPEND——
     /// 否则 SUSPEND 排在上传请求后面，状态永远卡在「正在传输」。
     func suspendForInstall() async {
+        suspendInProgressCount += 1
+        defer { suspendInProgressCount -= 1 }
+        if isProcessingUploadQueue {
+            // 打断队列而不是干等它传完：当前批取消，根目录排队批
+            // 保留（恢复连接后复验续传），锁定子目录的批 parentID
+            // 跨会话陈旧、作废标失败。只在批真正占 busy 时发取消，
+            // 批间/尾部刷新窗口不误伤列目录请求，循环顶自会停下。
+            uploadQueueInterruptRequested = true
+            if discardPendingUploads(status: .failed,
+                                     staleParentOnly: true) > 0 {
+                log(tr("暂停释放设备：排队中锁定子目录的上传已作废，请恢复后重新拖放。"),
+                    level: .warning)
+            }
+            if isBusyOperation {
+                batchCancelRequested = true
+                daemon.cancelCurrent()
+                if conflictPrompt != nil { resolveConflict(.stop) }
+                if confirmPrompt != nil { resolveConfirm(false) }
+            }
+            log(tr("暂停释放设备：已打断上传队列，根目录排队批保留，恢复连接后自动继续。"),
+                level: .warning)
+        }
         var waited = 0
-        // 取消后守护进程恢复会话约需数秒到十几秒，等足 60 秒
-        while isBusyOperation, waited < 600 {
+        // 取消后守护进程恢复会话约需数秒到十几秒，等足 60 秒；
+        // 队列处理中（含尾部 busy 已释放、正在重连的窗口）同样等，
+        // 否则 SUSPEND 会与队列下一批/重连并发抢设备。
+        while isBusyOperation || isProcessingUploadQueue, waited < 600 {
             try? await Task.sleep(for: .milliseconds(100))
             waited += 1
         }
-        if isBusyOperation {
+        if isBusyOperation || isProcessingUploadQueue {
             log(tr("传输取消后长时间未收尾，已强制清掉传输状态。"), level: .warning)
             // 弹窗与排队批一并清掉：旧操作迟到收尾/用户事后点
             // 旧弹窗，都不许拿陈旧 item_id 在新会话里继续传/删。
@@ -826,6 +882,7 @@ final class MTPFileManagerState {
         connectGeneration += 1
         batchCancelRequested = true
         deleteCancelRequested = true
+        discardPendingUploads(status: .cancelled)
         resolveConflict(.stop)
         resolveConfirm(false)
         cancelTransferPrompt = false
@@ -857,7 +914,7 @@ final class MTPFileManagerState {
     func waitForOperationToFinish(timeout: Duration = .seconds(10)) async -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
-        while isBusyOperation {
+        while isBusyOperation || isProcessingUploadQueue {
             if clock.now >= deadline { return false }
             try? await Task.sleep(for: .milliseconds(50))
         }
@@ -874,7 +931,8 @@ final class MTPFileManagerState {
     }
 
     func refresh(manual: Bool = false) async {
-        guard isConnected, !isBusyOperation else { return }
+        guard isConnected, !isBusyOperation, !isProcessingUploadQueue
+        else { return }
         if manual { logHandler(tr("[文件管理] 正在刷新当前目录…"), .info) }
         await refreshStorages()
         await listCurrent()
@@ -894,8 +952,11 @@ final class MTPFileManagerState {
         forwardStack.removeAll()
     }
 
-    func selectStorage(_ storage: MTPDaemonStorage, recordHistory: Bool = true) async {
-        guard !isBusyOperation else { return }
+    func selectStorage(_ storage: MTPDaemonStorage, recordHistory: Bool = true,
+                       allowWhileQueueProcessing: Bool = false) async {
+        guard !isBusyOperation,
+              allowWhileQueueProcessing || !isProcessingUploadQueue
+        else { return }
         if recordHistory, storage.id != selectedStorageID { pushHistory() }
         selectedStorageID = storage.id
         path = []
@@ -905,7 +966,8 @@ final class MTPFileManagerState {
     }
 
     func navigate(into item: MTPDaemonItem) async {
-        guard item.isDirectory, !isBusyOperation else { return }
+        guard item.isDirectory, !isBusyOperation, !isProcessingUploadQueue
+        else { return }
         pushHistory()
         path.append(Breadcrumb(name: item.name, itemID: item.id))
         selection = []
@@ -915,7 +977,7 @@ final class MTPFileManagerState {
 
     /// index 为 nil 表示回到存储根目录。
     func navigateToBreadcrumb(index: Int?) async {
-        guard !isBusyOperation else { return }
+        guard !isBusyOperation, !isProcessingUploadQueue else { return }
         pushHistory()
         if let index {
             path = Array(path.prefix(index + 1))
@@ -933,14 +995,14 @@ final class MTPFileManagerState {
     }
 
     func goBack() async {
-        guard !isBusyOperation,
+        guard !isBusyOperation, !isProcessingUploadQueue,
               let target = backStack.popLast(), let current = currentLocation else { return }
         forwardStack.append(current)
         await applyLocation(target)
     }
 
     func goForward() async {
-        guard !isBusyOperation,
+        guard !isBusyOperation, !isProcessingUploadQueue,
               let target = forwardStack.popLast(), let current = currentLocation else { return }
         backStack.append(current)
         await applyLocation(target)
@@ -1143,7 +1205,8 @@ final class MTPFileManagerState {
 
     /// 作废排队批并逐项标状态。staleParentOnly 时只作废锁定了
     /// 子目录/文件夹目标的批（其 parentID 跨会话陈旧），根目录批
-    /// （parentID 为稳定根 ID、无文件夹目标）保留待重连后继续。
+    /// （parentID 为稳定根 ID、无文件夹目标）保留等待重连，
+    /// 重连后逐批复验设备/存储身份才继续（见 processUploadQueue）。
     @discardableResult
     private func discardPendingUploads(
         status: UploadQueueItem.Status,
@@ -1210,6 +1273,11 @@ final class MTPFileManagerState {
         transferStartedAt = nil
         batchTotalBytes = 0
         batchCompletedBytes = 0
+        // busy 释放是排队批恢复的触发点：重连时因别的忙操作
+        // （删除扫描/确认等）保留下来的批，不必等下次拖放或
+        // 重连，当前操作一收尾就自动继续。队列处理中（批间
+        // 窗口）/未连接/suspend 中时调度守卫会挡掉，不误触发。
+        scheduleUploadQueueResume()
     }
 
     /// 本批操作是否仍是当前操作且未被取消。每个 job 与每个
@@ -1304,9 +1372,11 @@ final class MTPFileManagerState {
         }
     }
 
-    /// 清除已结束的队列结果（传输中不许清）。
+    /// 清除已结束的队列结果（传输中不许清）。断开期间保留等待
+    /// 重连的排队批一并放弃作废，绝不清除显示后又自己恢复传输。
     func clearUploadQueue() {
         guard !isProcessingUploadQueue else { return }
+        discardPendingUploads(status: .cancelled)
         uploadQueue = []
         uploadSummaryPrompt = nil
     }
@@ -1327,6 +1397,13 @@ final class MTPFileManagerState {
             log(tr("上传中止：未连接或无当前分区。"), level: .error)
             return
         }
+        guard suspendInProgressCount == 0 else {
+            // suspend 释放设备期间入队的批会跨会话保留，子目录
+            // parentID 恢复后已陈旧：直接拒绝，恢复后再拖。
+            errorMessage = tr("正在释放设备给安装让路，等恢复连接后再试。")
+            log(tr("上传中止：设备暂停释放中。"), level: .warning)
+            return
+        }
         guard !isBusyOperation || isProcessingUploadQueue else {
             errorMessage = tr("已有操作在进行，等它结束再试。")
             log(tr("上传中止：已有操作未结束。"), level: .warning)
@@ -1338,7 +1415,7 @@ final class MTPFileManagerState {
                 ?? tr("当前分区不允许上传。")
             return
         }
-        if !isProcessingUploadQueue {
+        if !isProcessingUploadQueue, pendingUploads.isEmpty {
             uploadQueue = []
             uploadSummaryPrompt = nil
         }
@@ -1351,23 +1428,134 @@ final class MTPFileManagerState {
         }
         pendingUploads.append(PendingUpload(
             urls: urls, folder: folder, storage: storage,
+            deviceSerial: deviceInfo?.serialNumber ?? "",
+            connectionGeneration: connectGeneration,
             pathNames: currentPathNames, parentID: currentParentID,
             queueIDs: queueIDs))
         if isProcessingUploadQueue {
             log(trf("已加入队列 {0} 个文件", urls.count))
             return
         }
+        await processUploadQueue()
+    }
+
+    /// 排队批与当前连接的设备/存储是否同一身份：返回当前连接里
+    /// 对应的新存储对象（不拿排队时的旧快照传），不一致返回 nil。
+    /// 同会话（排队后没断开过）只查双方都报告且不同即换了设备/卡。
+    /// 跨会话恢复（断开/暂停后重连）走严格口径，单侧缺失不许
+    /// 降级放行：序列号/卷标/容量任一字段只有一侧报告，说明
+    /// 身份证据对不上（排队时有、重连后读不到，或反之），直接
+    /// 作废；且至少要有一个字段双方都报告且一致作佐证，全缺失
+    /// 时仅靠存储 ID + 描述不足以证明是同一台设备/同一张卡，
+    /// 同样作废，用户确认后重新拖放。容量佐证较弱（同型号卡
+    /// 容量可相同），只在序列号/卷标双方均未报告时才轮到它。
+    private func validatedStorage(for pending: PendingUpload)
+        -> MTPDaemonStorage? {
+        guard let fresh = storages.first(where: { $0.id == pending.storage.id }),
+              fresh.kind == pending.storage.kind,
+              fresh.rawDescription == pending.storage.rawDescription
+        else { return nil }
+        let crossSession = pending.connectionGeneration != connectGeneration
+        var corroborated = false
+        // 字符串身份字段：双方都有须相等并计佐证；跨会话单侧
+        // 缺失作废；同会话单侧缺失不作证据（不误杀正常上传）。
+        func checkIdentity(_ queued: String, _ current: String) -> Bool {
+            let queued = queued.trimmingCharacters(in: .whitespacesAndNewlines)
+            let current = current.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !queued.isEmpty, !current.isEmpty {
+                guard queued == current else { return false }
+                corroborated = true
+                return true
+            }
+            return !(crossSession && queued.isEmpty != current.isEmpty)
+        }
+        guard checkIdentity(pending.deviceSerial,
+                            deviceInfo?.serialNumber ?? ""),
+              checkIdentity(pending.storage.volumeIdentifier,
+                            fresh.volumeIdentifier)
+        else { return nil }
+        if pending.storage.capacity > 0, fresh.capacity > 0 {
+            guard pending.storage.capacity == fresh.capacity else { return nil }
+            corroborated = true
+        } else if crossSession,
+                  (pending.storage.capacity > 0) != (fresh.capacity > 0) {
+            return nil
+        }
+        if crossSession, !corroborated { return nil }
+        return fresh
+    }
+
+    /// 调度队列恢复处理（不阻塞调用方）：connect 重连成功、
+    /// busy 操作收尾时调用。已连接、无忙操作、队列未在处理、
+    /// 不在 suspend 中且确有保留批才挂起一个任务；任务启动前
+    /// 等当前列目录收尾——删除等操作释放 busy 后还要刷新列表，
+    /// 队列若抢先启动，冲突判断会读到刷新中的半截列表。
+    /// 等待期间状态变了（断开/新忙操作/suspend/队列被清）就
+    /// 放弃本次调度，靠下一次 connect/busy 释放重新触发。
+    private func scheduleUploadQueueResume() {
+        guard isConnected, !isBusyOperation, !isProcessingUploadQueue,
+              suspendInProgressCount == 0, !pendingUploads.isEmpty,
+              !isUploadQueueResumeScheduled
+        else { return }
+        isUploadQueueResumeScheduled = true
+        Task { [weak self] in
+            guard let self else { return }
+            while isListing, isConnected, !pendingUploads.isEmpty,
+                  suspendInProgressCount == 0 {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            isUploadQueueResumeScheduled = false
+            guard isConnected, !isBusyOperation,
+                  suspendInProgressCount == 0
+            else { return }
+            await processUploadQueue()
+        }
+    }
+
+    /// 队列处理循环：逐批传。设备断开时保留排队批等待重连，
+    /// 绝不标失败作废（重连同一设备后由 connect 调度恢复，
+    /// 清除队列/取消/退出守护进程可放弃）；重连后逐批复验
+    /// 设备/存储身份，换了设备/卡的批作废标失败，绝不传到
+    /// 新设备上。汇总只在队列真正排空时弹。
+    private func processUploadQueue() async {
+        guard !isProcessingUploadQueue, !pendingUploads.isEmpty,
+              suspendInProgressCount == 0 else { return }
         isProcessingUploadQueue = true
-        while !pendingUploads.isEmpty {
-            let pending = pendingUploads.removeFirst()
-            if !isConnected {
+        while let pending = pendingUploads.first {
+            if uploadQueueInterruptRequested {
+                // suspend 打断：保留批停在这里，恢复连接后
+                // 由 connect 调度续传，不弹汇总。
+                break
+            }
+            guard isConnected else {
+                log(tr("设备已断开，排队上传保留等待重连：重连同一设备后自动继续，清除队列可放弃。"),
+                    level: .warning)
+                break
+            }
+            guard !isBusyOperation else {
+                // 重连恢复时别的忙操作（删除扫描等）还没收尾：
+                // 保留排队批，不与它并发；它释放 busy 时
+                // finishTransferOperation 会调度恢复，不用等
+                // 下次拖放或重连。
+                log(tr("已有操作在进行，排队上传保留，当前操作结束后自动继续。"),
+                    level: .warning)
+                break
+            }
+            guard let freshStorage = validatedStorage(for: pending) else {
+                pendingUploads.removeFirst()
                 setQueueStatus(pending.queueIDs, .failed)
-                log(tr("未连接 Switch，无法上传。"), level: .error)
+                log(tr("重连的设备/存储与排队时不一致，该批上传已作废，未向新设备传输；请确认后重新拖放。"),
+                    level: .error)
                 continue
             }
-            await performUpload(pending)
+            pendingUploads.removeFirst()
+            await performUpload(pending, storage: freshStorage)
         }
         isProcessingUploadQueue = false
+        uploadQueueInterruptRequested = false
+        // 还有保留等待重连的批：队列没结束，不弹汇总，
+        // 状态保持等待，重连排空后再汇总。
+        guard pendingUploads.isEmpty else { return }
         // 队列全部结束弹汇总：失败文件逐个列出，不用翻日志找。
         // 单文件成功不打扰；多文件或有失败/跳过才弹。
         let summary = UploadSummary(
@@ -1383,10 +1571,10 @@ final class MTPFileManagerState {
 
     /// 执行一批上传（队列逐批调用）。同名冲突逐个弹窗确认，
     /// 单个文件失败继续下一个，不停整批（会话级失败除外）。
-    private func performUpload(_ pending: PendingUpload) async {
+    private func performUpload(_ pending: PendingUpload,
+                               storage: MTPDaemonStorage) async {
         let urls = pending.urls
         let folder = pending.folder
-        let storage = pending.storage
         guard isConnected else {
             setQueueStatus(pending.queueIDs, .failed)
             errorMessage = tr("未连接 Switch，无法上传。")
@@ -1579,8 +1767,12 @@ final class MTPFileManagerState {
                     case .stop:
                         // 停止即停整个队列：排队批一并作废标已取消，
                         // 绝不只停本批、下一批又自己传起来。
+                        // 例外：suspend 打断时由它 resolve 的 stop
+                        // 不作废排队批，根目录批保留待恢复后续传。
                         batchCancelRequested = true
-                        discardPendingUploads(status: .cancelled)
+                        if !uploadQueueInterruptRequested {
+                            discardPendingUploads(status: .cancelled)
+                        }
                         noteQueueJob(job, .cancelled)
                         continue
                     case .skip:
@@ -1722,13 +1914,19 @@ final class MTPFileManagerState {
                 level: failed > 0 ? .warning : .info)
         }
         // 先清传输显示再刷新列表：刷新慢/卡住也不能让界面停在
-        // 「正在传输」；但 busy 保留到刷新/重连完成才由 defer
-        // 释放——批间窗口不许导航/删除/新操作插进来与下一批并发。
+        // 「正在传输」。
         transfer = nil
         isCancellingTransfer = false
         cancelTransferPrompt = false
         // 已被强制接管（suspend 超时等）的旧批不许再刷新/重连。
         guard generation == operationGeneration else { return }
+        // 重连/刷新前先释放 busy：busy 占着重连，connect 的初始
+        // 选分区会被 selectStorage 的 busy 守卫挡掉，换卡后选中
+        // 分区不存在、文件列表空。批间窗口不靠 busy 挡人——
+        // isProcessingUploadQueue 还在，导航/删除/下载/选分区
+        // 都被它挡住，不与下一批并发；defer 的迟到释放凭代次
+        // 不匹配自动作废。
+        finishTransferOperation(generation: generation)
         if reconnectAfterCancel, !autoReconnectSuppressed {
             // 取消后会话恢复失败但守护进程还在：自动重连恢复浏览，
             // 不用再输管理员密码；设备不在时 connect 前置检测会
@@ -1771,7 +1969,8 @@ final class MTPFileManagerState {
     // MARK: - 下载
 
     func download(items downloadItems: [MTPDaemonItem], to destination: URL) async {
-        guard let storage = currentStorage, isConnected, !isBusyOperation else { return }
+        guard let storage = currentStorage, isConnected, !isBusyOperation,
+              !isProcessingUploadQueue else { return }
         guard storage.canDownload else {
             errorMessage = tr("安装入口不能下载。")
             return
@@ -1924,7 +2123,8 @@ final class MTPFileManagerState {
     // MARK: - 删除
 
     func requestDelete(items deleteItems: [MTPDaemonItem]) async {
-        guard let storage = currentStorage, isConnected, !isBusyOperation else { return }
+        guard let storage = currentStorage, isConnected, !isBusyOperation,
+              !isProcessingUploadQueue else { return }
         guard storage.canDelete(path: currentPathNames) else {
             errorMessage = storage.restrictionHint(path: currentPathNames)
                 ?? tr("当前分区不允许删除。")
@@ -2074,12 +2274,14 @@ final class MTPFileManagerState {
     // MARK: - 新建文件夹 / 重命名
 
     func beginCreateFolder() {
-        guard !isBusyOperation, namePrompt == nil else { return }
+        guard !isBusyOperation, !isProcessingUploadQueue,
+              namePrompt == nil else { return }
         namePrompt = NamePrompt(kind: .createFolder, text: "")
     }
 
     func beginRename(_ item: MTPDaemonItem) {
-        guard !isBusyOperation, namePrompt == nil else { return }
+        guard !isBusyOperation, !isProcessingUploadQueue,
+              namePrompt == nil else { return }
         namePrompt = NamePrompt(kind: .rename(item), text: item.name)
     }
 
@@ -2097,7 +2299,7 @@ final class MTPFileManagerState {
             namePrompt = prompt
             return
         }
-        guard !isBusyOperation else { return }
+        guard !isBusyOperation, !isProcessingUploadQueue else { return }
         let generation = beginBusyOperation()
         let connection = connectGeneration
         defer { finishTransferOperation(generation: generation) }

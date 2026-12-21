@@ -444,6 +444,22 @@ final class HekateUSBState {
     /// 但弹出 SD 卡仍须等它真正收尾（文件句柄关掉）。
     private let writeCounter = InFlightCounter()
     var writeInFlight: Int { writeCounter.current }
+
+    /// 后台写未收尾闸门：一键升级/拷贝的删除、建目录等阶段
+    /// 超时或取消后界面已复位（transfer == nil），但 tracked
+    /// worker 还在后台删/拷同一棵树。此时放行任何新写操作，
+    /// 旧 worker 都可能把新文件一并删掉。writeInFlight > 0
+    /// 一律拒绝新写操作（调用方须先过 transfer/isEjecting
+    /// 检查，保留原有提示口径），界面报错 + 日志双反馈。
+    /// 返回 true 表示已拒绝。入口与 writeCounter.begin()
+    /// 之间无 await（MainActor 同步段），检查与占位原子。
+    private func rejectIfWriteInFlight(_ action: String) -> Bool {
+        guard writeInFlight > 0 else { return false }
+        errorMessage = trf("上一个写操作还没收尾，后台仍在处理 SD 卡文件，不能{0}。等它结束后再试，不要拔卡。", action)
+        logHandler(trf("[Hekate USB] {0}被拒绝：仍有 {1} 个后台写操作未收尾。", action, writeInFlight), .warning)
+        return true
+    }
+
     /// 手动指定卷（测试）：扫描不清除、不替换它。
     private var isAdoptedVolume = false
     private var conflictContinuation: CheckedContinuation<(ConflictDecision, Bool), Never>?
@@ -522,9 +538,12 @@ final class HekateUSBState {
 
     func scanVolumes() {
         // 传输中冻结切卷：卷消失/换卡都等传输收尾（copy 结束会再扫），
-        // 避免传输目标在脚下被换掉。
-        guard transfer == nil, !isAdoptedVolume, !isEjecting,
-              !isScanningVolumes else { return }
+        // 避免传输目标在脚下被换掉。后台写未收尾（超时/取消后
+        // worker 仍在删/拷）同样冻结：切卷/清弹窗会让旧 worker
+        // 在新卷同路径上继续动手。finish 时自带计数未减，本次
+        // 扫描跳过，监控循环 3 秒后计数归零再扫。
+        guard transfer == nil, writeInFlight == 0, !isAdoptedVolume,
+              !isEjecting, !isScanningVolumes else { return }
         isScanningVolumes = true
         let preferringUUID = volume?.volumeUUID
         let preferringPath = volume?.url.path
@@ -585,8 +604,10 @@ final class HekateUSBState {
                    volumesByPath: [String: HekateVolume]),
         preferringUUID: String?, preferringPath: String?) {
         isScanningVolumes = false
-        // 扫描期间状态变了（开始传输/弹出/手动指定卷）就丢弃结果
-        guard transfer == nil, !isAdoptedVolume, !isEjecting else { return }
+        // 扫描期间状态变了（开始传输/弹出/手动指定卷/后台写
+        // 未收尾）就丢弃结果，下轮监控再扫。
+        guard transfer == nil, writeInFlight == 0, !isAdoptedVolume,
+              !isEjecting else { return }
         let picked = HekateVolumeDetector.pick(
             result.candidates,
             preferringUUID: preferringUUID,
@@ -646,6 +667,10 @@ final class HekateUSBState {
 
     /// 测试与手动指定卷用：直接把某个目录当 SD 卡根。
     func adoptVolume(url: URL, name: String) {
+        guard writeInFlight == 0, !isEjecting else {
+            logHandler(trf("[Hekate USB] 指定卷被拒绝：仍有 {0} 个后台写操作未收尾或正在弹出。", writeInFlight), .warning)
+            return
+        }
         isAdoptedVolume = true
         volume = HekateVolume(url: url, name: name, totalBytes: 0,
                               freeBytes: 0, volumeUUID: nil)
@@ -819,8 +844,11 @@ final class HekateUSBState {
     }
 
     private func navigate(to url: URL, recordHistory: Bool = true) {
-        // 传输中冻结导航与切卷一致；目标必须在卷内且是存在的目录
-        guard volume != nil, transfer == nil, isWithinVolume(url) else { return }
+        // 传输中/后台写未收尾冻结导航与切卷一致（旧 worker 还在
+        // 删/拷当前树，导航后新操作的目标目录会漂移）；
+        // 目标必须在卷内且是存在的目录
+        guard volume != nil, transfer == nil, writeInFlight == 0,
+              isWithinVolume(url) else { return }
         // 存在性/目录校验在 refresh 后台做，主线程不碰慢速卷
         if recordHistory, let currentURL, currentURL != url {
             backStack.append(currentURL)
@@ -845,7 +873,7 @@ final class HekateUSBState {
     func goBack() {
         // 先校验后改栈：navigate 会拒绝时（传输中/目标出卷）
         // 历史栈原样保留，不丢目标、不误压反向栈。
-        guard transfer == nil, volume != nil,
+        guard transfer == nil, writeInFlight == 0, volume != nil,
               let target = backStack.last, let currentURL,
               isWithinVolume(target) else { return }
         backStack.removeLast()
@@ -855,7 +883,7 @@ final class HekateUSBState {
     }
 
     func goForward() {
-        guard transfer == nil, volume != nil,
+        guard transfer == nil, writeInFlight == 0, volume != nil,
               let target = forwardStack.last, let currentURL,
               isWithinVolume(target) else { return }
         forwardStack.removeLast()
@@ -865,7 +893,7 @@ final class HekateUSBState {
     }
 
     func navigateToBreadcrumb(index: Int?) {
-        guard let volume, transfer == nil else { return }
+        guard let volume, transfer == nil, writeInFlight == 0 else { return }
         if let index, index < 0 || index >= pathComponents.count { return }
         var target = volume.url
         if let index {
@@ -909,12 +937,14 @@ final class HekateUSBState {
 
     func beginCreateFolder() {
         guard isConnected, transfer == nil, !isEjecting else { return }
+        if rejectIfWriteInFlight(tr("新建文件夹")) { return }
         namePrompt = NamePrompt(title: tr("新建文件夹"), text: "", error: nil, target: nil)
     }
 
     func beginRename(_ item: HekateLocalItem) {
         guard isConnected, transfer == nil, !isEjecting,
               isWithinVolume(item.url) else { return }
+        if rejectIfWriteInFlight(tr("重命名")) { return }
         namePrompt = NamePrompt(title: tr("重命名"), text: item.name,
                                 error: nil, target: item.url)
     }
@@ -932,6 +962,14 @@ final class HekateUSBState {
         guard transfer == nil else {
             prompt.error = tr("传输中不能新建或改名，等传输结束再试。")
             namePrompt = prompt
+            return
+        }
+        // 弹窗挂着期间起了后台写（手动删除/超时 worker 未退）：
+        // 弹窗内报错，不关弹窗，等收尾后可直接再提交。
+        guard writeInFlight == 0 else {
+            prompt.error = tr("上一个写操作还没收尾，后台仍在处理 SD 卡文件，等它结束后再试，不要拔卡。")
+            namePrompt = prompt
+            logHandler(trf("[Hekate USB] 新建/改名被拒绝：仍有 {0} 个后台写操作未收尾。", writeInFlight), .warning)
             return
         }
         let name = prompt.text.trimmingCharacters(in: .whitespaces)
@@ -1051,6 +1089,7 @@ final class HekateUSBState {
             }
             return
         }
+        if rejectIfWriteInFlight(tr("删除")) { return }
         // 只删卷内条目，卷根自身永不删
         let inVolume = deleteItems.filter {
             isWithinVolume($0.url)
@@ -1095,6 +1134,12 @@ final class HekateUSBState {
 
     private func applyDeletePrompt(_ prompt: DeletePrompt) {
         guard transfer == nil else { return }
+        // 统计期间起了后台写（改名/手动删除/超时 worker 未退）：
+        // 旧弹窗作废，不在正在被改的树上确认删除。
+        guard writeInFlight == 0 else {
+            logHandler(trf("[Hekate USB] 删除统计完成但仍有 {0} 个后台写操作未收尾，删除弹窗已作废。", writeInFlight), .warning)
+            return
+        }
         // 统计期间换卡：旧弹窗作废，不在新卡上复活。
         guard isCapturedVolumeCurrent(url: prompt.volumeURL,
                                       uuid: prompt.volumeUUID) else {
@@ -1123,6 +1168,7 @@ final class HekateUSBState {
             logHandler(trf("[Hekate USB] 删除被拒绝：{0}", errorMessage ?? ""), .warning)
             return
         }
+        if rejectIfWriteInFlight(tr("删除")) { return }
         guard let volumeURL = volume?.url else { return }
         let items = prompt.items
         // 递归删除放后台，主线程不堵慢速卷；计入 writeInFlight，
@@ -1207,6 +1253,12 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 上传中止：正在弹出 SD 卡。"), .warning)
             return
         }
+        guard transfer == nil else {
+            errorMessage = tr("已有传输在进行，等它结束再试。")
+            logHandler(trf("[Hekate USB] 上传中止：已有传输「{0}」未结束。", transfer?.title ?? ""), .warning)
+            return
+        }
+        if rejectIfWriteInFlight(tr("上传")) { return }
         guard !urls.isEmpty else {
             errorMessage = tr("没有收到要上传的文件，请重试。")
             logHandler(tr("[Hekate USB] 上传中止：文件列表为空。"), .error)
@@ -1230,6 +1282,17 @@ final class HekateUSBState {
 
     func download(items downloadItems: [HekateLocalItem], to destination: URL) async {
         logHandler(trf("[Hekate USB] 收到下载请求：{0} 项到 {1}。", downloadItems.count, destination.path), .info)
+        guard !isEjecting else {
+            errorMessage = tr("正在弹出 SD 卡，不能下载。")
+            logHandler(tr("[Hekate USB] 下载中止：正在弹出 SD 卡。"), .warning)
+            return
+        }
+        guard transfer == nil else {
+            errorMessage = tr("已有传输在进行，等它结束再试。")
+            logHandler(trf("[Hekate USB] 下载中止：已有传输「{0}」未结束。", transfer?.title ?? ""), .warning)
+            return
+        }
+        if rejectIfWriteInFlight(tr("下载")) { return }
         guard downloadItems.allSatisfy({ isWithinVolume($0.url) }) else {
             errorMessage = tr("所选条目不在 SD 卡卷内，已拒绝下载。")
             logHandler(tr("[Hekate USB] 下载中止：所选条目不在卷内。"), .error)
@@ -1327,6 +1390,7 @@ final class HekateUSBState {
             logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .warning)
             return
         }
+        if rejectIfWriteInFlight(tr("一键升级")) { return }
         errorMessage = nil
         transferGeneration += 1
         let generation = transferGeneration
@@ -1612,12 +1676,16 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 一键升级中止：SD 卡卷已变化。"), .error)
             return
         }
-        guard transfer == nil, !isEjecting else {
+        guard transfer == nil, !isEjecting, writeInFlight == 0 else {
             // 只是忙：预览与清单原样保留，忙完可直接重试确认。
+            // writeInFlight > 0 多为上次升级/拷贝超时后后台
+            // worker 还在删旧树，此时执行会与它同树并发。
             upgradePreview = preview
             errorMessage = isEjecting
                 ? tr("正在弹出 SD 卡，一键升级预览已保留，稍后再确认。")
-                : tr("已有传输在进行，一键升级预览已保留，等它结束再确认。")
+                : transfer != nil
+                    ? tr("已有传输在进行，一键升级预览已保留，等它结束再确认。")
+                    : tr("上一个写操作还没收尾，后台仍在处理 SD 卡文件，一键升级预览已保留，等它结束再确认，不要拔卡。")
             logHandler(trf("[Hekate USB] 一键升级暂缓：{0}", errorMessage ?? ""), .warning)
             return
         }
@@ -1843,6 +1911,7 @@ final class HekateUSBState {
             logHandler(trf("[Hekate USB] 拷贝中止：已有传输「{0}」未结束。", transfer?.title ?? ""), .warning)
             return
         }
+        if rejectIfWriteInFlight(tr("拷贝")) { return }
         guard !sources.isEmpty else {
             errorMessage = tr("没有要拷贝的文件。")
             logHandler(tr("[Hekate USB] 拷贝中止：源列表为空。"), .error)

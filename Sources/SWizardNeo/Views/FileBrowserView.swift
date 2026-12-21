@@ -271,7 +271,8 @@ struct FileBrowserView: View {
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
-        .disabled(!state.isConnected || state.isBusyOperation)
+        .disabled(!state.isConnected || state.isBusyOperation
+                  || state.isUploadQueueActive)
     }
 
     /// 参考图存储行彩色图标：每类存储一个颜色。
@@ -863,7 +864,7 @@ struct FileBrowserView: View {
         .contextMenu {
             if item.isDirectory {
                 Button(tr("打开")) { Task { await state.navigate(into: item) } }
-                    .disabled(state.isBusyOperation)
+                    .disabled(state.isBusyOperation || state.isUploadQueueActive)
                 Button(tr("上传到此文件夹…")) { openUploadPanel(toFolder: item) }
                     .disabled(!state.canUpload(toFolder: item))
             }
@@ -872,26 +873,29 @@ struct FileBrowserView: View {
                 openDownloadPanel(items: items)
             }
             .disabled(!(state.currentStorage?.canDownload ?? false)
-                      || placeholder || state.isBusyOperation)
+                      || placeholder || state.isBusyOperation
+                      || state.isUploadQueueActive)
             Button(tr("重命名")) { state.beginRename(item) }
                 .disabled(!(state.currentStorage?.canRename(path: state.currentPathNames) ?? false)
-                          || placeholder || state.isBusyOperation)
+                          || placeholder || state.isBusyOperation
+                          || state.isUploadQueueActive)
             Divider()
             Button(tr("删除"), role: .destructive) {
                 let items = contextMenuItems(for: item)
                 Task { await state.requestDelete(items: items) }
             }
             .disabled(!(state.currentStorage?.canDelete(path: state.currentPathNames) ?? false)
-                      || placeholder || state.isBusyOperation)
+                      || placeholder || state.isBusyOperation
+                      || state.isUploadQueueActive)
         }
     }
 
-    /// 右键菜单作用范围：右键已选行保留多选、作用于全部选中；
-    /// 右键未选行才把它设为唯一选中（与访达一致）。
+    /// 右键菜单作用范围：只作用于右键这一项，并把它设为唯一
+    /// 选中。绝不扩大到全部选中——选中里可能含已被隐藏开关/
+    /// 过滤挡住看不见的条目、手动勾的 emuMMC 等保留文件夹，
+    /// 右键删/下载不该连带它们。多选批量删/下载走工具栏按钮
+    /// （明确作用于选中，删除弹窗逐个列名确认）。
     private func contextMenuItems(for item: MTPDaemonItem) -> [MTPDaemonItem] {
-        if state.selection.contains(item.id) {
-            return state.selectedItems
-        }
         state.selection = [item.id]
         return [item]
     }
