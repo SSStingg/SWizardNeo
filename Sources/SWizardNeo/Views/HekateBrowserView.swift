@@ -949,6 +949,8 @@ struct HekateBrowserView: View {
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.upgradeConfirmPrompt)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
+                       value: state.upgradeDangerConfirmPrompt)
+            .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.upgradeCompletedPrompt)
         }
     }
@@ -968,7 +970,9 @@ struct HekateBrowserView: View {
         } else if state.ejectConfirmPrompt {
             ejectDialog
         } else if let preview = state.upgradePreview {
-            if state.upgradeConfirmPrompt {
+            if state.upgradeDangerConfirmPrompt {
+                upgradeDangerConfirmDialog
+            } else if state.upgradeConfirmPrompt {
                 upgradeConfirmDialog
             } else {
                 upgradePreviewDialog(preview)
@@ -1270,6 +1274,36 @@ struct HekateBrowserView: View {
             HStack {
                 Spacer()
                 Button(tr("返回")) { state.dismissUpgradeConfirm() }
+                Button(tr("确认升级"), role: .destructive) {
+                    state.requestUpgradeDangerConfirm()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+            }
+        }
+        .padding(20)
+    }
+
+    /// 第二次确认：红底白字明说损坏系统风险，用户自行判断。
+    private var upgradeDangerConfirmDialog: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 10) {
+                Label(tr("危险：再次确认一键升级？"),
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+                Text(tr("一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？"))
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+            .background(SWTheme.dangerBackground,
+                        in: RoundedRectangle(cornerRadius: 12))
+            HStack {
+                Spacer()
+                Button(tr("返回")) { state.dismissUpgradeDangerConfirm() }
                 Button(tr("确认升级"), role: .destructive) {
                     Task { await state.confirmUpgrade() }
                 }

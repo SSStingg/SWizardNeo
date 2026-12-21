@@ -30,6 +30,8 @@ enum SWTheme {
     static let modeCyan = Color(red: 0.106, green: 0.780, blue: 0.820)
     /// 危险红。
     static let danger = Color(red: 0.973, green: 0.443, blue: 0.443)
+    /// 危险提示红底（配白字，深红保证对比度）。
+    static let dangerBackground = Color(red: 0.72, green: 0.08, blue: 0.08)
     /// 警告黄。
     static let warning = Color(red: 0.984, green: 0.749, blue: 0.141)
     /// 文件夹图标的暖黄（参考图文件夹为黄色）。

@@ -189,7 +189,21 @@ final class FileSelectionTests: XCTestCase {
 
         state.requestUpgradeConfirm()
         XCTAssertTrue(state.upgradeConfirmPrompt)
+        XCTAssertFalse(state.upgradeDangerConfirmPrompt)
+        // 第一遍确认不执行，进入第二次确认（危险提示）
+        state.requestUpgradeDangerConfirm()
+        XCTAssertFalse(state.upgradeConfirmPrompt)
+        XCTAssertTrue(state.upgradeDangerConfirmPrompt)
+        XCTAssertEqual(read(sd, "payload.bin"), "old")
+        // 危险提示返回第一遍确认，仍不执行
+        state.dismissUpgradeDangerConfirm()
+        XCTAssertTrue(state.upgradeConfirmPrompt)
+        XCTAssertFalse(state.upgradeDangerConfirmPrompt)
+        XCTAssertEqual(read(sd, "payload.bin"), "old")
+        state.requestUpgradeDangerConfirm()
+        XCTAssertTrue(state.upgradeDangerConfirmPrompt)
         await state.confirmUpgrade()
+        XCTAssertFalse(state.upgradeDangerConfirmPrompt)
         XCTAssertNil(state.upgradePreview)
         XCTAssertNil(state.transfer)
         XCTAssertNil(state.errorMessage)

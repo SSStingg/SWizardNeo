@@ -1048,5 +1048,7 @@ extension L10nTable {
         "暂停释放设备：已打断上传队列，根目录排队批保留，恢复连接后复验一致自动继续。": "Pausa para liberar el dispositivo: se interrumpió la cola de subida; los lotes en cola de la carpeta raíz se conservan y continuarán automáticamente tras reconectar cuando la reverificación coincida.",
         "统计期间 SD 卡文件已被其他写操作改动，删除弹窗已作废，请重新选择要删除的条目。": "Los archivos de la tarjeta SD fueron modificados por otra operación de escritura durante el recuento; el diálogo de eliminación se descartó. Vuelve a seleccionar los elementos que quieres eliminar.",
         "设备已断开，排队上传保留等待重连：重连后复验同一设备才自动继续，身份无法确认将作废需重新拖放，清除队列可放弃。": "Dispositivo desconectado; las subidas en cola se conservan esperando reconexión: solo continuarán automáticamente tras reconectar si la reverificación confirma el mismo dispositivo; si no se puede confirmar la identidad, se descartarán y habrá que volver a arrastrarlas, o borra la cola para abandonar.",
+        "危险：再次确认一键升级？": "Peligro: ¿confirmar de nuevo la actualización con un clic?",
+        "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "Actualizar Atmosphere con un clic conlleva el riesgo de dañar el sistema; júzguelo usted mismo. ¿Seguro que quiere continuar con la actualización?",
     ]
 }

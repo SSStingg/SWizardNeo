@@ -348,6 +348,9 @@ final class HekateUSBState {
 
     var upgradePreview: UpgradePreview?
     var upgradeConfirmPrompt = false
+    /// 第二次确认（危险提示）：第一遍确认后还要再确认一次，
+    /// 明说一键升级大气层有损坏系统的风险，确认后才执行。
+    var upgradeDangerConfirmPrompt = false
     /// 一键升级成功后弹窗，可直接安全弹出 SD 卡；失败/取消不弹。
     var upgradeCompletedPrompt = false
     private var pendingUpgradeJobs: [CopyJob] = []
@@ -1687,6 +1690,7 @@ final class HekateUSBState {
     func cancelUpgradePreview() {
         upgradePreview = nil
         upgradeConfirmPrompt = false
+        upgradeDangerConfirmPrompt = false
         pendingUpgradeJobs = []
         pendingUpgradeDirectories = []
         pendingUpgradeDeleteURLs = []
@@ -1713,11 +1717,33 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 一键升级预览写纪元对不上，已作废。"), .warning)
             return
         }
+        upgradeDangerConfirmPrompt = false
         upgradeConfirmPrompt = true
     }
 
     func dismissUpgradeConfirm() {
         upgradeConfirmPrompt = false
+        upgradeDangerConfirmPrompt = false
+    }
+
+    /// 第一遍确认后进入第二次确认（危险提示），不直接执行：
+    /// 一键升级大气层有损坏系统的风险，用户自行判断后再确认。
+    func requestUpgradeDangerConfirm() {
+        guard let preview = upgradePreview else { return }
+        guard preview.writeEpoch == writeEpoch else {
+            cancelUpgradePreview()
+            errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")
+            logHandler(tr("[Hekate USB] 一键升级预览写纪元对不上，已作废。"), .warning)
+            return
+        }
+        upgradeConfirmPrompt = false
+        upgradeDangerConfirmPrompt = true
+    }
+
+    /// 危险提示里点返回：回到第一遍确认，不执行、不作废预览。
+    func dismissUpgradeDangerConfirm() {
+        upgradeDangerConfirmPrompt = false
+        upgradeConfirmPrompt = true
     }
 
     func dismissUpgradeCompleted() {
@@ -1733,6 +1759,7 @@ final class HekateUSBState {
     func confirmUpgrade() async {
         guard let preview = upgradePreview else { return }
         upgradeConfirmPrompt = false
+        upgradeDangerConfirmPrompt = false
         guard preview.writeEpoch == writeEpoch else {
             cancelUpgradePreview()
             errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")

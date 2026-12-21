@@ -1048,5 +1048,7 @@ extension L10nTable {
         "暂停释放设备：已打断上传队列，根目录排队批保留，恢复连接后复验一致自动继续。": "Pausing to release the device: the upload queue was interrupted; queued root-folder batches are kept and will continue automatically after reconnecting once re-verification matches.",
         "统计期间 SD 卡文件已被其他写操作改动，删除弹窗已作废，请重新选择要删除的条目。": "SD card files were changed by another write operation during the scan; the deletion dialog has been discarded. Please select the items to delete again.",
         "设备已断开，排队上传保留等待重连：重连后复验同一设备才自动继续，身份无法确认将作废需重新拖放，清除队列可放弃。": "Device disconnected; queued uploads are kept waiting to reconnect: they will continue automatically only after re-verification confirms the same device; if the identity cannot be confirmed they will be discarded and must be dragged again, or clear the queue to give up.",
+        "危险：再次确认一键升级？": "Danger: confirm the one-click upgrade again?",
+        "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "One-click upgrading Atmosphere carries a risk of damaging the system; please judge for yourself. Are you sure you want to continue the upgrade?",
     ]
 }
