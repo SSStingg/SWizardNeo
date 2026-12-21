@@ -27,7 +27,9 @@ enum SDCardKeepHint {
         isEmuMMC(name: name) ? emuMMCText : text
     }
 
-    /// 根目录全选默认不勾的保留文件夹（手动勾选不受影响）。
+    /// 根目录全选默认不勾的保留文件夹。全选会把可见选择重置为
+    /// 全选目标（先前手动勾的保留文件夹一并取消，防全选后误删）；
+    /// 要删保留文件夹须在全选之后手动勾。
     static func isKeepFolder(name: String, isDirectory: Bool,
                              isRoot: Bool) -> Bool {
         shouldShow(name: name, isDirectory: isDirectory, isRoot: isRoot)

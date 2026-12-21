@@ -42,22 +42,27 @@ final class FileSelectionTests: XCTestCase {
         try FileManager.default.createDirectory(
             at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        for name in ["switch", "Nintendo", "emuMMC", "atmosphere"] {
+        // 两个非保留项（atmosphere/bootloader）：只有一个时勾前
+        // 两项就已含全部全选目标，表头状态按目标口径是 .all，
+        // 测不出「部分选中」的 .some。
+        for name in ["switch", "Nintendo", "emuMMC", "atmosphere",
+                     "bootloader"] {
             try FileManager.default.createDirectory(
                 at: root.appendingPathComponent(name),
                 withIntermediateDirectories: true)
         }
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
         state.adoptVolume(url: root, name: "SWITCH SD")
-        for _ in 0..<100 where state.visibleItems.count != 4 {
+        for _ in 0..<100 where state.visibleItems.count != 5 {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(state.visibleItems.count, 4)
+        XCTAssertEqual(state.visibleItems.count, 5)
         XCTAssertEqual(state.visibleSelectionState, .none)
 
-        // 勾选框逐个勾：不互斥
-        let first = state.visibleItems[0]
-        let second = state.visibleItems[1]
+        // 勾选框逐个勾：不互斥。按名取（排序后前两项恰是两个
+        // 非保留项，全勾上表头就是 .all 而非 .some）
+        let first = state.visibleItems.first { $0.name == "atmosphere" }!
+        let second = state.visibleItems.first { $0.name == "emuMMC" }!
         state.toggleCheckboxSelection(first)
         state.toggleCheckboxSelection(second)
         XCTAssertEqual(state.selectedVisibleCount, 2)
@@ -65,15 +70,17 @@ final class FileSelectionTests: XCTestCase {
         state.toggleCheckboxSelection(first)
         XCTAssertEqual(state.selectedVisibleCount, 1)
 
-        // 表头全选：根目录默认不勾 switch/Nintendo/emuMMC
+        // 表头全选：根目录默认不勾 switch/Nintendo/emuMMC；
+        // 先前手动勾的 emuMMC 也被重置掉，不混进全选结果
         state.toggleSelectAllVisible()
-        XCTAssertEqual(state.selectedVisibleCount, 1)
-        XCTAssertEqual(state.selectedItems.map(\.name), ["atmosphere"])
+        XCTAssertEqual(state.selectedVisibleCount, 2)
+        XCTAssertEqual(state.selectedItems.map(\.name),
+                       ["atmosphere", "bootloader"])
         XCTAssertEqual(state.visibleSelectionState, .all)
         // 手动可勾保留文件夹
         let emuMMC = state.visibleItems.first { $0.name == "emuMMC" }!
         state.toggleCheckboxSelection(emuMMC)
-        XCTAssertEqual(state.selectedVisibleCount, 2)
+        XCTAssertEqual(state.selectedVisibleCount, 3)
         // 取消全选：可见项全清，含手动勾的保留文件夹
         state.toggleSelectAllVisible()
         XCTAssertEqual(state.selectedVisibleCount, 0)

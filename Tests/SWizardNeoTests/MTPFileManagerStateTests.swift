@@ -20,7 +20,11 @@ final class MTPFileManagerStateTests: XCTestCase {
         await state.connect()
         XCTAssertEqual(state.phase, .connected)
         XCTAssertEqual(state.currentStorage?.kind, .sdCard)
-        XCTAssertEqual(state.storages.count, 4)
+        // DBI MTP 共 8 个分区（1 SD 卡～8 相册；9 卡带无卡不出现）
+        XCTAssertEqual(state.storages.count, 8)
+        XCTAssertEqual(state.storages.map(\.kind),
+                       [.sdCard, .nandUser, .nandSystem, .installedGames,
+                        .sdInstall, .nandInstall, .saves, .album])
         XCTAssertTrue(state.items.contains { $0.name == "atmosphere" && $0.isDirectory })
         // 安装目标来自真实存储 ID
         XCTAssertEqual(state.installDestinations.map(\.storageID), [65541, 65542])
@@ -639,6 +643,12 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     private let storages: [MTPDaemonStorage] = [
         MTPDaemonStorage(id: 65537, accessCapability: 0, capacity: 100_000,
                          freeSpace: 40_000, rawDescription: "1: SD Card",
+                         volumeIdentifier: ""),
+        MTPDaemonStorage(id: 65538, accessCapability: 1, capacity: 50_000,
+                         freeSpace: 20_000, rawDescription: "2: Nand USER",
+                         volumeIdentifier: ""),
+        MTPDaemonStorage(id: 65539, accessCapability: 1, capacity: 10_000,
+                         freeSpace: 5_000, rawDescription: "3: Nand SYSTEM",
                          volumeIdentifier: ""),
         MTPDaemonStorage(id: 65540, accessCapability: 1, capacity: 0,
                          freeSpace: 0, rawDescription: "4: Installed games",

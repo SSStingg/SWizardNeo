@@ -1,9 +1,14 @@
 import XCTest
 import DBIProtocol
 import Installer
+import Localization
 @testable import SWizardNeo
 
 final class PlainTextDiagnosticsFormatterTests: XCTestCase {
+
+    // 报告文案（含日志级别标签）走本地化，断言按简体中文原文写，
+    // 先钉住语言，免得受系统语言或其他用例改语言的影响。
+    override func setUp() { super.setUp(); L10n.setCurrent(.zhHans) }
 
     func testReportIncludesMetadataAndLogs() {
         let formatter = PlainTextDiagnosticsFormatter(timestampFormatter: { _ in "TIME" })
@@ -25,8 +30,8 @@ final class PlainTextDiagnosticsFormatterTests: XCTestCase {
         XCTAssertTrue(report.contains("应用版本：1.2.3"))
         XCTAssertTrue(report.contains("传输模式：MTP"))
         XCTAssertTrue(report.contains("安装状态：idle"))
-        XCTAssertTrue(report.contains("[TIME] [INFO] Started"))
-        XCTAssertTrue(report.contains("[TIME] [ERROR] Oops"))
+        XCTAssertTrue(report.contains("[TIME] [信息] Started"))
+        XCTAssertTrue(report.contains("[TIME] [错误] Oops"))
     }
 
     func testReportMarksEmptyLogList() {
@@ -41,7 +46,7 @@ final class PlainTextDiagnosticsFormatterTests: XCTestCase {
         let report = formatter.makeReport(context: context, entries: [])
 
         XCTAssertTrue(report.contains("日志："))
-        XCTAssertTrue(report.contains("(no log entries)"))
+        XCTAssertTrue(report.contains("（无日志条目）"))
     }
 
     func testReportEscapesMultilineMessages() {
@@ -56,6 +61,6 @@ final class PlainTextDiagnosticsFormatterTests: XCTestCase {
 
         let report = formatter.makeReport(context: context, entries: entries)
 
-        XCTAssertTrue(report.contains("[TIME] [WARNING] line1\\nline2"))
+        XCTAssertTrue(report.contains("[TIME] [警告] line1\\nline2"))
     }
 }

@@ -370,7 +370,7 @@ final class MTPFileManagerState {
     }
 
     /// 全选目标：SD 卡根目录默认不勾 switch/Nintendo/emuMMC
-    /// （升级保留文件夹），手动勾选不受影响。
+    /// （升级保留文件夹）；全选后仍可手动勾保留文件夹。
     var selectAllVisibleItems: [MTPDaemonItem] {
         selectableVisibleItems.filter {
             !SDCardKeepHint.isKeepFolder(
@@ -1112,8 +1112,10 @@ final class MTPFileManagerState {
         toggleSelection(item, extend: true)
     }
 
-    /// 表头全选：SD 卡根目录默认不勾保留文件夹，手动可勾；
-    /// 已全选时取消全选（可见项全清，含手动勾的保留文件夹）。
+    /// 表头全选：SD 卡根目录默认不勾保留文件夹；全选把可见选择
+    /// 重置为全选目标，先前手动勾的保留文件夹一并取消（防全选
+    /// 后误删），全选后仍可手动勾。已全选时取消全选（可见项
+    /// 全清，含手动勾的保留文件夹）。
     func toggleSelectAllVisible() {
         let selectable = selectableVisibleItems
         let targets = selectAllVisibleItems
@@ -1123,6 +1125,10 @@ final class MTPFileManagerState {
         if visibleSelectionState == .all {
             selection.subtract(selectable.map(\.id))
         } else {
+            // 重置可见选择为全选目标：不能只 formUnion，否则先前
+            // 手动勾的保留文件夹会混进全选结果，违背排除规则。
+            // 不可见项（被过滤/隐藏）的既有选择保留不动。
+            selection.subtract(selectable.map(\.id))
             selection.formUnion(targets.map(\.id))
         }
     }

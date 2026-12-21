@@ -10,8 +10,10 @@ final class InstallControlsTests: XCTestCase {
 
     func testClearQueueIsHiddenAndModeLockedWhileWaitingForSwitch() async throws {
         let coordinator = InstallationCoordinator(transport: SilentSwitchTransport())
-        coordinator.transportMode = .dbiBackend
         let state = AppState(preferences: InMemoryPreferencesStore(), coordinator: coordinator)
+        // AppState 初始化强制默认 MTP 模式，预设会被冲掉，
+        // 必须在它之后再切到 DBIbackend。
+        coordinator.transportMode = .dbiBackend
         let game = try makeGame()
         defer { try? FileManager.default.removeItem(at: game) }
 
@@ -24,7 +26,16 @@ final class InstallControlsTests: XCTestCase {
         XCTAssertTrue(state.isTransferActive, "Mode picker is locked while the Switch is choosing")
 
         coordinator.cancel()
-        try await waitUntil { coordinator.state == .idle }
+        // Switch 一直不发命令时协议中止送不出去，靠 6 秒
+        // 看门狗强制断开收尾，等待上限须盖过它。
+        try await waitUntil(timeout: .seconds(10)) {
+            coordinator.state == .idle
+        }
+        // 取消自动清空队列，不用手动点「清空队列」
+        XCTAssertTrue(coordinator.progress.files.isEmpty)
+        XCTAssertFalse(state.canClearQueue)
+
+        coordinator.queueFiles([game])
         XCTAssertTrue(state.canClearQueue)
     }
 

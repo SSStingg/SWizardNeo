@@ -371,7 +371,7 @@ final class HekateUSBState {
     }
 
     /// 全选目标：根目录默认不勾 switch/Nintendo/emuMMC
-    /// （升级保留文件夹），手动勾选不受影响。
+    /// （升级保留文件夹）；全选后仍可手动勾保留文件夹。
     var selectAllVisibleItems: [HekateLocalItem] {
         visibleItems.filter {
             !SDCardKeepHint.isKeepFolder(
@@ -959,8 +959,10 @@ final class HekateUSBState {
         toggleSelection(item, extend: true)
     }
 
-    /// 表头全选：根目录默认不勾保留文件夹，手动可勾；
-    /// 已全选时取消全选（可见项全清，含手动勾的保留文件夹）。
+    /// 表头全选：根目录默认不勾保留文件夹；全选把可见选择重置
+    /// 为全选目标，先前手动勾的保留文件夹一并取消（防全选后
+    /// 误删），全选后仍可手动勾。已全选时取消全选（可见项
+    /// 全清，含手动勾的保留文件夹）。
     /// 全选目标为空（可见项只剩保留文件夹）时状态不是「全选」，
     /// 不许把手动勾选当取消全选清掉，与 MTP 版口径一致。
     func toggleSelectAllVisible() {
@@ -973,6 +975,10 @@ final class HekateUSBState {
         if visibleSelectionState == .all {
             selection.subtract(visibleItems.map(\.url))
         } else {
+            // 重置可见选择为全选目标：不能只 formUnion，否则先前
+            // 手动勾的保留文件夹会混进全选结果，违背排除规则。
+            // 不可见项（被过滤/隐藏）的既有选择保留不动。
+            selection.subtract(visibleItems.map(\.url))
             selection.formUnion(targets.map(\.url))
         }
     }
@@ -1752,14 +1758,11 @@ final class HekateUSBState {
         if cancelFlag.isCancelled { return }
         let name = source.lastPathComponent
         if name == ".DS_Store" || name.hasPrefix("._") { return }
-        let attributes: [FileAttributeKey: Any]
-        do {
-            attributes = try FileManager.default
-                .attributesOfItem(atPath: source.path)
-        } catch {
+        guard let target = collectTarget(of: source) else {
             errors.append(trf("「{0}」不存在或读不到", name))
             return
         }
+        let attributes = target.attributes
         let relative = relativeComponents + [name.lowercased()]
         let inContents = relative.count >= 2
             && relative[0] == "atmosphere" && relative[1] == "contents"
@@ -1770,7 +1773,8 @@ final class HekateUSBState {
                 errors.append(trf("「{0}」是符号链接且指向 SD 卡目标目录，已中止", name))
                 return
             }
-            let identity = fileIdentity(source)
+            // 身份按解析后的目标算，链接自身的 inode 认不出环
+            let identity = fileIdentity(target.url)
             if let identity {
                 if ancestors.contains(identity) {
                     errors.append(trf("「{0}」形成符号链接环，已中止", name))
@@ -1787,7 +1791,7 @@ final class HekateUSBState {
             let children: [URL]
             do {
                 children = try FileManager.default.contentsOfDirectory(
-                    at: source, includingPropertiesForKeys: nil)
+                    at: target.url, includingPropertiesForKeys: nil)
             } catch {
                 errors.append(trf("文件夹「{0}」读不到：{1}", name, error.localizedDescription))
                 return
@@ -2525,7 +2529,11 @@ final class HekateUSBState {
         var ancestor = destination.standardizedFileURL
         while true {
             if fileIdentity(ancestor) == sourceIdentity { return true }
+            // 根目录的 deletingLastPathComponent 是 "/.." 而非
+            // 自身，不标准化就永远走不到头、无限循环；
+            // 标准化后 "/.." 归一为 "/"，与自身相等即到顶。
             let parent = ancestor.deletingLastPathComponent()
+                .standardizedFileURL
             if parent.path == ancestor.path { return false }
             ancestor = parent
         }
@@ -2574,13 +2582,11 @@ final class HekateUSBState {
             result.cancelled = true
             return
         }
-        let attributes: [FileAttributeKey: Any]
-        do {
-            attributes = try FileManager.default.attributesOfItem(atPath: source.path)
-        } catch {
+        guard let target = collectTarget(of: source) else {
             result.errors.append(trf("「{0}」不存在或读不到", source.lastPathComponent))
             return
         }
+        let attributes = target.attributes
         let type = attributes[.type] as? FileAttributeType
         if type == .typeDirectory {
             if symlinkLoopsIntoDestination(
@@ -2590,7 +2596,8 @@ final class HekateUSBState {
             }
             // 防符号链接环：目录（设备+inode）已在当前祖先链里
             // 说明绕回来了；不在祖先链的重复目录照常收集。
-            let identity = fileIdentity(source)
+            // 身份按解析后的目标算，链接自身的 inode 认不出环。
+            let identity = fileIdentity(target.url)
             if let identity {
                 if ancestorDirectories.contains(identity) {
                     result.errors.append(trf("「{0}」形成符号链接环，已中止", source.lastPathComponent))
@@ -2606,8 +2613,10 @@ final class HekateUSBState {
             result.directories.append(targetDirectory)
             let children: [URL]
             do {
+                // 列解析后的目录：contentsOfDirectory 对指向
+                // 目录的链接 URL 直接报 ENOTDIR。
                 children = try FileManager.default.contentsOfDirectory(
-                    at: source, includingPropertiesForKeys: nil)
+                    at: target.url, includingPropertiesForKeys: nil)
             } catch {
                 result.errors.append(trf("文件夹「{0}」读不到：{1}", source.lastPathComponent, error.localizedDescription))
                 return
@@ -2624,10 +2633,28 @@ final class HekateUSBState {
                                        destinationDirectory: destinationDirectory,
                                        size: size))
         } else {
-            // 符号链接已由 attributesOfItem 跟随到目标类型；
+            // 符号链接已在 collectTarget 解析到目标类型；
             // 到这里的是管道/设备/套接字等特殊文件，拷不了，明说。
             result.errors.append(trf("「{0}」是特殊文件，无法拷贝", source.lastPathComponent))
         }
+    }
+
+    /// 收集用目标解析：attributesOfItem 不跟随符号链接，返回
+    /// 的是链接自身的类型与 inode。链接先解析到真实目标再
+    /// 按目标类型收集（拷贝时读链接路径即读目标内容，落位
+    /// 名仍是链接名）；不存在/断链返回 nil 由调用方报错。
+    nonisolated private static func collectTarget(
+        of source: URL) -> (url: URL, attributes: [FileAttributeKey: Any])? {
+        guard let attributes = try? FileManager.default
+            .attributesOfItem(atPath: source.path) else { return nil }
+        guard (attributes[.type] as? FileAttributeType)
+            == .typeSymbolicLink else {
+            return (source, attributes)
+        }
+        let resolved = URL(fileURLWithPath: canonicalPath(source))
+        guard let targetAttributes = try? FileManager.default
+            .attributesOfItem(atPath: resolved.path) else { return nil }
+        return (resolved, targetAttributes)
     }
 
     /// 拷到目标目录内的临时名，写完同步后原子落位：

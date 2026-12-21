@@ -609,8 +609,10 @@ final class HekateUSBTests: XCTestCase {
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
         state.adoptVolume(url: root, name: "SWITCH SD")
         await state.upload(urls: [sourceDir])
+        // collect 与下载共用，文案是通用「目标目录」；
+        // 带 SD 卡字样的是升级包收集那条。
         XCTAssertTrue(
-            state.errorMessage?.contains("符号链接且指向 SD 卡目标目录") ?? false)
+            state.errorMessage?.contains("符号链接且指向目标目录") ?? false)
         XCTAssertNil(state.transfer)
     }
 
@@ -649,7 +651,7 @@ final class HekateUSBTests: XCTestCase {
         state.transfer = nil
     }
 
-    func testSwitchInterceptedWhileHekateTransferring() {
+    func testSwitchInterceptedWhileHekateTransferring() async {
         let store = InMemoryPreferencesStore()
         let state = AppState(preferences: store, fileDaemon: MockFileDaemon())
         state.setTransportMode(.hekateUSB)
@@ -667,6 +669,8 @@ final class HekateUSBTests: XCTestCase {
         state.setTransportMode(.network)
         XCTAssertNotNil(state.pendingSwitch)
         state.confirmPendingSwitch()
+        // 确认切换是异步的：先取消传输、等收尾才真正切模式
+        await waitUntil { state.pendingSwitch == nil }
         XCTAssertNil(state.pendingSwitch)
         XCTAssertEqual(state.coordinator.transportMode, .network)
     }

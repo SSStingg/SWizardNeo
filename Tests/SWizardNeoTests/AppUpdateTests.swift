@@ -131,13 +131,17 @@ final class AppUpdateTests: XCTestCase {
         let nested = root.appendingPathComponent("SWizardNeo-v1.1.0")
             .appendingPathComponent("SWizardNeo.app")
         try fm.createDirectory(at: nested, withIntermediateDirectories: true)
-        XCTAssertEqual(AppUpdateState.findAppBundle(in: root)?.path,
-                       nested.path)
+        // contentsOfDirectory 返回的路径已解析符号链接（/var → /private/var），
+        // 与 temporaryDirectory 拼出的路径字面不同，比较前两边都解析。
+        XCTAssertEqual(AppUpdateState.findAppBundle(in: root)?
+                           .resolvingSymlinksInPath().path,
+                       nested.resolvingSymlinksInPath().path)
 
         let direct = root.appendingPathComponent("SWizardNeo.app")
         try fm.createDirectory(at: direct, withIntermediateDirectories: true)
-        XCTAssertEqual(AppUpdateState.findAppBundle(in: root)?.path,
-                       direct.path)
+        XCTAssertEqual(AppUpdateState.findAppBundle(in: root)?
+                           .resolvingSymlinksInPath().path,
+                       direct.resolvingSymlinksInPath().path)
     }
 
     func testValidateRejectsVersionMismatchAndMissingExecutable() throws {
@@ -157,12 +161,23 @@ final class AppUpdateTests: XCTestCase {
         try Data("#!/bin/sh\n".utf8).write(to: executable)
         try fm.setAttributes([.posixPermissions: 0o755],
                              ofItemAtPath: executable.path)
-        let plist: [String: Any] = ["CFBundleShortVersionString": "1.0.0"]
-        let plistData = try PropertyListSerialization.data(
-            fromPropertyList: plist, format: .xml, options: 0)
-        try plistData.write(
-            to: app.appendingPathComponent("Contents/Info.plist"))
+        func writePlist(bundleID: String, version: String) throws {
+            let plist: [String: Any] = [
+                "CFBundleIdentifier": bundleID,
+                "CFBundleShortVersionString": version
+            ]
+            let plistData = try PropertyListSerialization.data(
+                fromPropertyList: plist, format: .xml, options: 0)
+            try plistData.write(
+                to: app.appendingPathComponent("Contents/Info.plist"))
+        }
 
+        // Bundle ID 不是本应用（冒名包）→ 校验失败，哪怕版本对得上
+        try writePlist(bundleID: "com.example.other", version: "1.0.0")
+        XCTAssertThrowsError(try AppUpdateState.validate(
+            appURL: app, expectedVersion: SemanticVersion("1.0.0")!))
+
+        try writePlist(bundleID: "com.swizardneo.app", version: "1.0.0")
         // 包内版本与 Release tag 不一致 → 校验失败，不许替换
         XCTAssertThrowsError(try AppUpdateState.validate(
             appURL: app, expectedVersion: SemanticVersion("1.1.0")!))
