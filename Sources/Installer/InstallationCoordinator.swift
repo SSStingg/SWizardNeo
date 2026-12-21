@@ -83,9 +83,10 @@ public final class InstallationCoordinator {
     private var forceDisconnectGeneration: Int?
     private var forceDisconnectTask: Task<Bool, Never>?
     /// DBI 完成判定覆盖率门槛：EXIT 只说明会话结束，
-    /// 文件已发送区间覆盖率达到此比例才算装完（留 10%
-    /// 给 DBI 不请求的填充区）；只探了尾部元数据一小块
-    /// 的文件覆盖率远低于此，报未完成不冒充装完。
+    /// 文件已发送区间覆盖率达到此比例才算装完（分母是
+    /// 有效数据，见 XCIValidDataSize；留 10% 给 DBI
+    /// 不请求的区段）；只探了尾部元数据一小块的文件
+    /// 覆盖率远低于此，报未完成不冒充装完。
     private static let dbiInstalledCoverageThreshold = 0.9
     /// FTP 传输结束通知（true 成功）：取消/失败后 AppState
     /// 失效已连接状态，要求确认 Switch 就绪后重新连接。
@@ -189,6 +190,18 @@ public final class InstallationCoordinator {
         // 模式/地址在占位时快照，任务跑起来后外界改动不影响本轮
         let mode = transportMode
         runningMode = mode
+        // 进度分母按模式定：DBIbackend 只请求有效数据
+        // （未修剪 XCI 尾部填充不传），其余模式整文件发送。
+        // 重试换模式时在这里重新校准，不留上一轮口径。
+        for url in queuedURLs {
+            let size = (try? FileManager.default
+                .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            progress.updateTotalBytes(
+                fileName: url.lastPathComponent,
+                totalBytes: mode == .dbiBackend
+                    ? XCIValidDataSize.effectiveBytes(url: url, fileSize: size)
+                    : size)
+        }
         sessionDelegateAdapter.resetChunkedFileNames()
         session.clearAbort()
         let address = ftpAddress
@@ -371,8 +384,13 @@ public final class InstallationCoordinator {
             var insufficient: [String] = []
             for url in queuedURLs {
                 let name = url.lastPathComponent
-                let size = (try? FileManager.default
+                let fileSize = (try? FileManager.default
                     .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                // 分母用有效数据而非文件总大小：未修剪 XCI
+                // 尾部填充 DBI 永不请求，按总大小算覆盖率
+                // 装完也只有七成多，会误报未完成（真机实测）。
+                let size = XCIValidDataSize.effectiveBytes(
+                    url: url, fileSize: fileSize)
                 let coverage = sessionDelegateAdapter.coverageBytes(fileName: name)
                 if coverage == 0 {
                     notRequested.append(name)

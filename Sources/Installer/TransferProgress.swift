@@ -6,7 +6,7 @@ public final class TransferProgress: @unchecked Sendable {
     public struct FileProgress: Identifiable, Sendable {
         public let id: String
         public let name: String
-        public let totalBytes: UInt64
+        public var totalBytes: UInt64
         public var transferredBytes: UInt64 = 0
 
         public var fraction: Double {
@@ -84,6 +84,18 @@ public final class TransferProgress: @unchecked Sendable {
 
     public func register(name: String, totalBytes: UInt64) {
         files.append(FileProgress(id: name, name: name, totalBytes: totalBytes))
+    }
+
+    /// 按本轮模式调整进度分母：DBIbackend 随机读只请求
+    /// 有效数据（未修剪 XCI 尾部填充永不传输），分母用
+    /// 有效字节；MTP/FTP 整文件发送，分母恢复文件总大小。
+    /// 已传字节封顶到新分母，进度不超 100%。
+    public func updateTotalBytes(fileName: String, totalBytes: UInt64) {
+        guard let index = files.firstIndex(where: { $0.name == fileName })
+        else { return }
+        files[index].totalBytes = totalBytes
+        files[index].transferredBytes = min(
+            files[index].transferredBytes, totalBytes)
     }
 
     public func updateProgress(fileName: String, transferredBytes: UInt64) {
