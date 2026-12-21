@@ -12,6 +12,9 @@ final class MTPFileManagerStateTests: XCTestCase {
         let state = MTPFileManagerState(
             daemon: daemon, preferences: store,
             devicePresenceCheck: { devicePresent })
+        // 默认关包间间隔，免得每个多包测试都真等 5 秒；
+        // 专测间隔的用例自己注入。
+        state.installPackageGap = .zero
         return (state, daemon, store)
     }
 
@@ -225,6 +228,51 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(Set(state.uploadQueue.map(\.status)), [.done])
         XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
         XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
+    }
+
+    /// 包间间隔 + 报错重试确认：上一包传完先等间隔再传
+    /// 下一包；等满仍被 2002 拒绝则退避重试，被接受才
+    /// 算收尾。紧接着再拖一批同样先等满间隔（跨批）。
+    func testSDInstallWaitsBetweenPackagesAndRetriesIfStillRejected() async throws {
+        let (state, daemon, _) = makeState()
+        state.installPackageGap = .milliseconds(300)
+        state.installRetryDelays = [.milliseconds(1)]
+        await state.connect()
+        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
+        await state.selectStorage(sdInstall)
+        daemon.failUploadTimes = ["[UPD][v1.0.2].nsz": 1]
+        let body = try makeTempFile(
+            name: "[010061701DB38800][v0].xci", contents: "body")
+        let upd = try makeTempFile(
+            name: "[UPD][v1.0.2].nsz", contents: "upd")
+        let dlc = try makeTempFile(
+            name: "[010061701DB38801][v0].nsp", contents: "dlc")
+        defer { [body, upd, dlc].forEach {
+            try? FileManager.default.removeItem(at: $0) } }
+        await state.upload(urls: [upd, body])
+        XCTAssertEqual(daemon.uploads.map(\.name), [
+            "[010061701DB38800][v0].xci",
+            "[UPD][v1.0.2].nsz",
+            "[UPD][v1.0.2].nsz",
+        ])
+        // 第二包首次试传距上一包传完至少隔了包间间隔
+        // （留 20ms 时钟容差）。
+        XCTAssertGreaterThanOrEqual(
+            daemon.uploads[1].startedAt
+                .timeIntervalSince(daemon.uploads[0].startedAt),
+            0.28)
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
+        // 跨批：上一批刚传完立刻再拖，同样先等满间隔。
+        await state.upload(urls: [dlc])
+        XCTAssertEqual(daemon.uploads.last?.name,
+                       "[010061701DB38801][v0].nsp")
+        XCTAssertGreaterThanOrEqual(
+            daemon.uploads[3].startedAt
+                .timeIntervalSince(daemon.uploads[2].startedAt),
+            0.28)
+        // 单文件成功不弹汇总，看队列状态。
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.done])
     }
 
     /// 普通目录不重试：MTP_ERROR 直接失败，不重复撞墙。
@@ -726,6 +774,7 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         let overwrite: MTPOverwriteMode
         let storageID: UInt32
         let parentID: UInt32
+        let startedAt: Date
     }
 
     private(set) var uploads: [UploadRecord] = []
@@ -959,7 +1008,8 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
                 size: UInt64, overwrite: MTPOverwriteMode,
                 onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> (itemID: UInt32, replaced: Bool, skipped: Bool) {
         uploads.append(UploadRecord(name: name, overwrite: overwrite,
-                                    storageID: storageID, parentID: parentID))
+                                    storageID: storageID, parentID: parentID,
+                                    startedAt: Date()))
         if failUploadNames.contains(name) {
             throw MTPDaemonError(code: "IO_ERROR", message: "模拟失败")
         }

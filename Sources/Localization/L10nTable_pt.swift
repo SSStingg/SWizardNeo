@@ -105,6 +105,8 @@ extension L10nTable {
         "[FTP] 连接失败，正在自动重试（{0}/3）…": "[FTP] Falha na conexão; tentando novamente automaticamente ({0}/3)…",
         "Switch 正在安装上一包，{0} 等待后自动重试（{1}/{2}）…": "O Switch ainda está instalando o pacote anterior; {0} será tentado novamente automaticamente ({1}/{2})…",
         "等待 Switch 安装上一包，自动重试 {0}…": "Aguardando o Switch concluir a instalação do pacote anterior; tentando {0} novamente…",
+        "上一包已传完，等待 {0} 秒让 Switch 收尾，再传 {1}；若仍被拒绝将自动重试确认…": "Pacote anterior enviado; aguardando {0}s para o Switch concluir antes de enviar {1}. Se ainda for recusado, tentará novamente automaticamente…",
+        "等待上一包收尾…": "Aguardando a conclusão do pacote anterior…",
         "DBI 多次拒绝接收这个游戏包：可能同版本已安装，或包已损坏，请以 Switch 显示为准。": "O DBI recusou este pacote várias vezes: a mesma versão pode já estar instalada ou o pacote pode estar corrompido. Verifique o que o Switch mostra.",
         "[Hekate USB] SD 卡卷已消失（已弹出或断开）。": "[Hekate USB] O volume do cartão SD sumiu (ejetado ou desconectado).",
         "[Hekate USB] {0}超过 10 秒无响应，已中止传输。": "[Hekate USB] {0} sem resposta por mais de 10 segundos; transferência interrompida.",

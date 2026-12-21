@@ -302,6 +302,15 @@ final class MTPFileManagerState {
         .seconds(5), .seconds(10), .seconds(15), .seconds(20),
         .seconds(30), .seconds(30), .seconds(30), .seconds(30),
     ]
+    /// 安装入口包间间隔：上一包数据传完后先留几秒让 DBI
+    /// 收尾，再传下一包，少撞一次拒绝。MTP 没有「安装
+    /// 完成」回执，间隔只是保险；真正确认收尾靠下一包被
+    /// 接受——若仍被 PTP 2002 拒绝，installRetryDelays
+    /// 退避重试直到被接受为止。测试可注入短间隔。
+    var installPackageGap: Duration = .seconds(5)
+    /// 上一游戏包传完（或发出后失败、DBI 可能已在装）的
+    /// 时刻：跨批也算，紧接着再拖一批同样先等满间隔。
+    private var lastInstallPackageSentAt: ContinuousClock.Instant?
     /// 整批传输口径：速度/进度按整批算，不按单个文件重置。
     private var batchTotalBytes: UInt64 = 0
     private var batchCompletedBytes: UInt64 = 0
@@ -1863,6 +1872,18 @@ final class MTPFileManagerState {
                                queueWorst[job.queueID] ?? .done)
             }
         }
+        // 分片睡：包间间隔/重试退避期间取消或切模式立即停，
+        // 不等满等待时长。
+        func waitCancellable(_ duration: Duration) async throws {
+            var remaining = duration
+            while remaining > .zero {
+                try checkOperationCurrent(generation)
+                let slice = min(remaining, Duration.milliseconds(250))
+                try await Task.sleep(for: slice)
+                remaining -= slice
+            }
+            try checkOperationCurrent(generation)
+        }
         for job in jobs {
             if !isOperationCurrent(generation) {
                 batchCancelled = true
@@ -1955,6 +1976,35 @@ final class MTPFileManagerState {
                                          sent: batchCompletedBytes,
                                          total: batchTotalBytes,
                                          startedAt: transferStartedAt ?? Date())
+                // 包间间隔：上一包传完先等几秒让 DBI 收尾再
+                // 传下一包（暂存拷贝耗时也算在间隔内）。等满
+                // 仍被拒绝不算失败，下面的退避重试继续等到
+                // 被接受——被接受才是收尾确认。
+                if storage.isInstallEntrance,
+                   let lastSentAt = lastInstallPackageSentAt {
+                    let remaining = installPackageGap
+                        - lastSentAt.duration(to: ContinuousClock.now)
+                    if remaining > .zero {
+                        let seconds = max(1, Int(ceil(
+                            Double(remaining.components.seconds)
+                                + Double(remaining.components.attoseconds)
+                                    / 1e18)))
+                        log(trf("上一包已传完，等待 {0} 秒让 Switch 收尾，再传 {1}；若仍被拒绝将自动重试确认…",
+                                seconds, remoteName),
+                            level: .info)
+                        transfer = TransferState(
+                            title: tr("等待上一包收尾…"),
+                            sent: batchCompletedBytes,
+                            total: batchTotalBytes,
+                            startedAt: transferStartedAt ?? Date())
+                        try await waitCancellable(remaining)
+                        transfer = TransferState(
+                            title: trf("上传 {0}", remoteName),
+                            sent: batchCompletedBytes,
+                            total: batchTotalBytes,
+                            startedAt: transferStartedAt ?? Date())
+                    }
+                }
                 uploadStarted = true
                 // 安装入口自动重试：DBI 还在装上一包时下一包会被
                 // PTP 2002 拒绝。守护进程回 MTP_ERROR 前已保证
@@ -2000,26 +2050,7 @@ final class MTPFileManagerState {
                             sent: batchCompletedBytes,
                             total: batchTotalBytes,
                             startedAt: transferStartedAt ?? Date())
-                        // 分片睡：取消/切模式立即停，不等满退避。
-                        var remaining = delay
-                        while remaining > .zero {
-                            try checkOperationCurrent(generation)
-                            if batchCancelRequested {
-                                throw MTPDaemonError(
-                                    code: "CANCELLED",
-                                    message: tr("上传已取消。"))
-                            }
-                            let slice = min(remaining,
-                                            Duration.milliseconds(250))
-                            try await Task.sleep(for: slice)
-                            remaining -= slice
-                        }
-                        try checkOperationCurrent(generation)
-                        if batchCancelRequested {
-                            throw MTPDaemonError(
-                                code: "CANCELLED",
-                                message: tr("上传已取消。"))
-                        }
+                        try await waitCancellable(delay)
                         // 会话已由守护进程恢复重开：按 kind 刷新
                         // storage id 并清冲突列表缓存，防旧 id 重发。
                         if let refreshed = try? await daemon.listStorages(),
@@ -2034,6 +2065,9 @@ final class MTPFileManagerState {
                             total: batchTotalBytes,
                             startedAt: transferStartedAt ?? Date())
                     }
+                }
+                if storage.isInstallEntrance, !result.skipped {
+                    lastInstallPackageSentAt = ContinuousClock.now
                 }
                 batchCompletedBytes += job.size
                 noteQueueJob(job, result.skipped ? .skipped : .done)
@@ -2081,6 +2115,11 @@ final class MTPFileManagerState {
                             && generation == operationGeneration
                     }
                     break
+                }
+                if storage.isInstallEntrance, uploadStarted {
+                    // 数据可能已发出、DBI 可能已在装：下一包
+                    // 同样先等间隔、被拒再重试，不紧贴着撞。
+                    lastInstallPackageSentAt = ContinuousClock.now
                 }
                 failed += 1
                 noteQueueJob(job, .failed)
