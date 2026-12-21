@@ -16,7 +16,7 @@ INSTALL_TO_APPLICATIONS=false
 # 版本号唯一真源是代码里的 AppVersionInfo.current（界面/更新比较同源），
 # 不再取 git tag；发版时改常量，或用 --version=x.y.z 覆盖。
 APP_VERSION="$(sed -n 's/.*static let current = "\([0-9][0-9.]*\)".*/\1/p' "$ROOT_DIR/Sources/SWizardNeo/AppUpdate.swift" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.0.1}"
+APP_VERSION="${APP_VERSION:-1.0.2}"
 
 for arg in "$@"; do
     case "$arg" in

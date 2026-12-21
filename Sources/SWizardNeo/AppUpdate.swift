@@ -6,7 +6,7 @@ import Observation
 /// 应用版本唯一真源：界面、Info.plist（构建脚本读此常量）、更新比较都以它为准。
 /// 发新版时只改这里（或构建时 --version 覆盖），不要再从 git tag 推版本号。
 enum AppVersionInfo {
-    static let current = "1.0.1"
+    static let current = "1.0.2"
     static let githubURL = URL(string: "https://github.com/SSStingg/SWizardNeo")!
     static let latestReleaseAPIURL = URL(
         string: "https://api.github.com/repos/SSStingg/SWizardNeo/releases/latest")!
