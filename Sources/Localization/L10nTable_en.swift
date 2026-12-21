@@ -1064,6 +1064,7 @@ extension L10nTable {
         "删除备份": "Delete backup",
         "保留，关闭": "Keep, close",
         "删除备份失败：{0}。备份文件夹还在：{1}": "Failed to delete backup: {0}. The backup folder is still there: {1}",
+        "移到废纸篓后原文件夹仍存在": "the original folder still exists after moving it to the Trash",
         "[Hekate USB] 备份文件夹「{0}」已移到废纸篓。": "[Hekate USB] Backup folder “{0}” has been moved to the Trash.",
         "[Hekate USB] 已请求取消一键升级：将停止升级并自动回滚，请不要拔卡。": "[Hekate USB] Cancellation of the one-click upgrade requested: the upgrade will stop and automatically roll back. Please do not remove the card.",
         "[Hekate USB] 正在自动回滚，不能取消，请不要拔卡，等回滚完成。": "[Hekate USB] Automatic rollback in progress; it cannot be cancelled. Please do not remove the card until the rollback completes.",

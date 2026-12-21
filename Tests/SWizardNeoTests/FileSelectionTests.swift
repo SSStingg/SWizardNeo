@@ -177,6 +177,9 @@ final class FileSelectionTests: XCTestCase {
         try write(pack, "Nintendo/evil.txt", "skip")
 
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        // 备份必须写临时目录，绝不污染真实 Backups 文件夹
+        state.upgradeBackupRootOverride = base.appendingPathComponent(
+            "backups", isDirectory: true)
         state.adoptVolume(url: sd, name: "SWITCH SD")
         await state.prepareUpgrade(packURL: pack)
         let preview = try XCTUnwrap(state.upgradePreview)
@@ -300,6 +303,8 @@ final class FileSelectionTests: XCTestCase {
         try write(pack, ".hidden-in-pack/skip.dat", "skip")
 
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = base.appendingPathComponent(
+            "backups", isDirectory: true)
         state.adoptVolume(url: sd, name: "SWITCH SD")
         await state.prepareUpgrade(packURL: pack)
         let preview = try XCTUnwrap(state.upgradePreview)

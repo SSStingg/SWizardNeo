@@ -1064,6 +1064,7 @@ extension L10nTable {
         "删除备份": "Excluir backup",
         "保留，关闭": "Manter, fechar",
         "删除备份失败：{0}。备份文件夹还在：{1}": "Falha ao excluir o backup: {0}. A pasta de backup ainda está lá: {1}",
+        "移到废纸篓后原文件夹仍存在": "a pasta original continua a existir depois de movida para o Lixo",
         "[Hekate USB] 备份文件夹「{0}」已移到废纸篓。": "[Hekate USB] A pasta de backup “{0}” foi movida para a Lixeira.",
         "[Hekate USB] 已请求取消一键升级：将停止升级并自动回滚，请不要拔卡。": "[Hekate USB] Cancelamento da atualização com um clique solicitado: a atualização será interrompida e revertida automaticamente, não remova o cartão.",
         "[Hekate USB] 正在自动回滚，不能取消，请不要拔卡，等回滚完成。": "[Hekate USB] Reversão automática em andamento, não é possível cancelar; não remova o cartão até a reversão terminar.",

@@ -1064,6 +1064,7 @@ extension L10nTable {
         "删除备份": "Eliminar copia",
         "保留，关闭": "Conservar, cerrar",
         "删除备份失败：{0}。备份文件夹还在：{1}": "Error al eliminar la copia: {0}. La carpeta de copia sigue ahí: {1}",
+        "移到废纸篓后原文件夹仍存在": "la carpeta original sigue existiendo después de moverla a la papelera",
         "[Hekate USB] 备份文件夹「{0}」已移到废纸篓。": "[Hekate USB] La carpeta de copia «{0}» se ha movido a la Papelera.",
         "[Hekate USB] 已请求取消一键升级：将停止升级并自动回滚，请不要拔卡。": "[Hekate USB] Se ha solicitado cancelar la actualización con un clic: la actualización se detendrá y se revertirá automáticamente, no retire la tarjeta.",
         "[Hekate USB] 正在自动回滚，不能取消，请不要拔卡，等回滚完成。": "[Hekate USB] Reversión automática en curso, no se puede cancelar; no retire la tarjeta hasta que termine la reversión.",

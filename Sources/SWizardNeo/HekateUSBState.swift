@@ -1804,8 +1804,19 @@ final class HekateUSBState {
             return
         }
         do {
-            try FileManager.default.trashItem(
-                at: backup.directory, resultingItemURL: nil)
+            if FileManager.default.fileExists(atPath: backup.directory.path) {
+                try FileManager.default.trashItem(
+                    at: backup.directory, resultingItemURL: nil)
+            }
+            // 移完复验：原地还在就不算删干净，明说不关窗
+            guard !FileManager.default.fileExists(
+                atPath: backup.directory.path) else {
+                errorMessage = trf("删除备份失败：{0}。备份文件夹还在：{1}",
+                                   tr("移到废纸篓后原文件夹仍存在"),
+                                   backup.directory.path)
+                logHandler("[Hekate USB] \(errorMessage ?? "")", .error)
+                return
+            }
             logHandler(trf("[Hekate USB] 备份文件夹「{0}」已移到废纸篓。", backup.folderName), .info)
             lastUpgradeBackup = nil
             backupCleanupPrompt = false

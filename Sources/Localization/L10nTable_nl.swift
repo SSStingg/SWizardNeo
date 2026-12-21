@@ -1064,6 +1064,7 @@ extension L10nTable {
         "删除备份": "Back-up verwijderen",
         "保留，关闭": "Bewaren, sluiten",
         "删除备份失败：{0}。备份文件夹还在：{1}": "Back-up verwijderen mislukt: {0}. De back-upmap staat er nog: {1}",
+        "移到废纸篓后原文件夹仍存在": "de oorspronkelijke map bestaat nog na het verplaatsen naar de prullenmand",
         "[Hekate USB] 备份文件夹「{0}」已移到废纸篓。": "[Hekate USB] Back-upmap ‘{0}’ is naar de prullenmand verplaatst.",
         "[Hekate USB] 已请求取消一键升级：将停止升级并自动回滚，请不要拔卡。": "[Hekate USB] Annuleren van de upgrade met één klik aangevraagd: de upgrade stopt en wordt automatisch teruggezet, verwijder de kaart niet.",
         "[Hekate USB] 正在自动回滚，不能取消，请不要拔卡，等回滚完成。": "[Hekate USB] Automatisch terugzetten bezig, annuleren niet mogelijk; verwijder de kaart niet totdat het terugzetten voltooid is.",
