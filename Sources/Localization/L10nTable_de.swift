@@ -320,7 +320,7 @@ extension L10nTable {
         "删除": "Löschen",
         "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Löschen von „{0}“ fehlgeschlagen: {1}. Übersprungen, neue Dateien werden weiter installiert; alte Reste beeinträchtigen das Update nicht.",
         "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} alte Einträge konnten nicht gelöscht werden und wurden übersprungen; Reste beeinträchtigen die Nutzung nicht",
-        "删除不可恢复，建议先备份。": "Löschen ist nicht rückgängig zu machen; Sicherung wird empfohlen.",
+        "试验功能，谨慎使用。删除不可恢复，建议先备份。": "Experimentelle Funktion – mit Vorsicht verwenden. Löschen kann nicht rückgängig gemacht werden; vorher sichern.",
         "删除失败：{0}": "Löschen fehlgeschlagen: {0}",
         "删除完成，共 {0} 项。": "Löschen abgeschlossen, insgesamt {0} Elemente.",
         "删除已取消。": "Löschen abgebrochen.",

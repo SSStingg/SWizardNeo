@@ -1214,9 +1214,11 @@ struct HekateBrowserView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .frame(maxHeight: 320)
-            Label(tr("删除不可恢复，建议先备份。"), systemImage: "exclamationmark.triangle.fill")
-                .font(.system(size: 14, weight: .semibold))
+            Label(tr("试验功能，谨慎使用。删除不可恢复，建议先备份。"),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 18, weight: .bold))
                 .foregroundStyle(SWTheme.danger)
+                .fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
                 Button(tr("取消")) { state.cancelUpgradePreview() }

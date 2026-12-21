@@ -320,7 +320,7 @@ extension L10nTable {
         "删除": "Elimina",
         "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Eliminazione di «{0}» non riuscita: {1}. Saltato, continuo a installare i nuovi file; i vecchi elementi rimasti non influiscono sull'aggiornamento.",
         "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} vecchi elementi non eliminabili sono stati saltati; i resti non influiscono sull'uso",
-        "删除不可恢复，建议先备份。": "L'eliminazione è irreversibile; si consiglia un backup prima.",
+        "试验功能，谨慎使用。删除不可恢复，建议先备份。": "Funzione sperimentale, usare con cautela. L'eliminazione non è reversibile; fai prima un backup.",
         "删除失败：{0}": "Eliminazione non riuscita: {0}",
         "删除完成，共 {0} 项。": "Eliminazione completata: {0} elementi in totale.",
         "删除已取消。": "Eliminazione annullata.",
