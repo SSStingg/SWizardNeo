@@ -1042,6 +1042,7 @@ extension L10nTable {
         "一键升级大气层有损坏系统的风险，请自行判断。确定要继续升级吗？": "La mise à jour d'Atmosphere en un clic comporte un risque d'endommager le système ; à vous de juger. Voulez-vous vraiment continuer la mise à jour ?",
         "本软件开源、免费。如您付费购买了本软件，请向卖家申请退款。": "Ce logiciel est open source et gratuit. Si vous avez payé pour ce logiciel, demandez un remboursement au vendeur.",
         "必须重启 Switch，不要直接进入虚拟系统！": "Vous devez redémarrer la Switch — ne lancez pas emuMMC directement !",
+        "重启步骤：回到 hekate 首页，点右下角「重启」，选择「正常重启」。": "Étapes de redémarrage : revenez à l'écran d'accueil de hekate, touchez « Redémarrer » en bas à droite, puis choisissez « Redémarrage normal ».",
         "整合包可能已替换 hekate。安全弹出 SD 卡后，回到 hekate 首页正常重启 Switch，再进入虚拟系统。不要直接启动虚拟系统。": "Le pack a peut-être remplacé hekate. Après avoir éjecté la carte SD en toute sécurité, revenez à l'écran d'accueil de hekate et redémarrez la Switch normalement, puis lancez emuMMC. Ne lancez pas emuMMC directement.",
         "。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。": ". Vous devez redémarrer la Switch — ne lancez pas emuMMC directement ! Éjectez la carte SD en toute sécurité, revenez à l'écran d'accueil de hekate, redémarrez normalement, puis lancez emuMMC.",
         "一键升级：正在自动备份旧文件…": "Mise à jour en un clic : sauvegarde automatique des anciens fichiers…",

@@ -1271,6 +1271,9 @@ struct HekateBrowserView: View {
                 Text(tr("整合包可能已替换 hekate。安全弹出 SD 卡后，回到 hekate 首页正常重启 Switch，再进入虚拟系统。不要直接启动虚拟系统。"))
                     .font(.system(size: 15, weight: .semibold))
                     .fixedSize(horizontal: false, vertical: true)
+                Text(tr("重启步骤：回到 hekate 首页，点右下角「重启」，选择「正常重启」。"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
@@ -1344,10 +1347,15 @@ struct HekateBrowserView: View {
                 .font(.system(size: 15))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(tr("必须重启 Switch，不要直接进入虚拟系统！"))
-                .font(.system(size: 15, weight: .bold))
-                .foregroundStyle(SWTheme.warning)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(tr("必须重启 Switch，不要直接进入虚拟系统！"))
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(SWTheme.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(tr("重启步骤：回到 hekate 首页，点右下角「重启」，选择「正常重启」。"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button(tr("打开备份文件夹")) {
                     state.openUpgradeBackup()
