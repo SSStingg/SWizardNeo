@@ -8,8 +8,7 @@ final class RetryableTransportTests: XCTestCase {
 
     func testReadDoesNotRetryWholeBufferOnTimeout() async {
         let inner = FailableMockTransport(failureCount: 2, failureError: USBError.timeout)
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0) // no delay for tests
-        let transport = RetryableTransport(inner: inner, policy: policy)
+        let transport = RetryableTransport(inner: inner)
 
         do {
             _ = try await transport.read(maxLength: 16)
@@ -21,8 +20,7 @@ final class RetryableTransportTests: XCTestCase {
 
     func testReadDoesNotRetryOnFatalError() async {
         let inner = FailableMockTransport(failureCount: 1, failureError: USBError.disconnected)
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
-        let transport = RetryableTransport(inner: inner, policy: policy)
+        let transport = RetryableTransport(inner: inner)
 
         do {
             _ = try await transport.read(maxLength: 16)
@@ -34,8 +32,7 @@ final class RetryableTransportTests: XCTestCase {
 
     func testReadThrowsAfterExhaustingRetries() async {
         let inner = FailableMockTransport(failureCount: 5, failureError: USBError.timeout)
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
-        let transport = RetryableTransport(inner: inner, policy: policy)
+        let transport = RetryableTransport(inner: inner)
 
         do {
             _ = try await transport.read(maxLength: 16)
@@ -53,8 +50,7 @@ final class RetryableTransportTests: XCTestCase {
     func testWriteDoesNotRetryWholeBuffer() async {
         // 写失败时可能已写出一部分，整段重发会让协议流错位：只试一次
         let inner = FailableMockTransport(failureCount: 1, failureError: USBError.timeout)
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
-        let transport = RetryableTransport(inner: inner, policy: policy)
+        let transport = RetryableTransport(inner: inner)
 
         do {
             try await transport.write(Data([0xAA]))
@@ -71,10 +67,9 @@ final class RetryableTransportTests: XCTestCase {
             failureCount: 1,
             failureError: USBError.transferFailed(-9) // PIPE
         )
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
 
         var stallRecoveryCalled = false
-        let transport = RetryableTransport(inner: inner, policy: policy) {
+        let transport = RetryableTransport(inner: inner) {
             stallRecoveryCalled = true
         }
 
@@ -85,10 +80,9 @@ final class RetryableTransportTests: XCTestCase {
 
     func testStallRecoveryNotCalledOnTimeout() async {
         let inner = FailableMockTransport(failureCount: 1, failureError: USBError.timeout)
-        let policy = RetryPolicy(maxAttempts: 3, baseDelay: 0, maxDelay: 0)
 
         var stallRecoveryCalled = false
-        let transport = RetryableTransport(inner: inner, policy: policy) {
+        let transport = RetryableTransport(inner: inner) {
             stallRecoveryCalled = true
         }
 
@@ -101,7 +95,7 @@ final class RetryableTransportTests: XCTestCase {
 
     func testConnectPassesThrough() async throws {
         let inner = FailableMockTransport(failureCount: 0, failureError: USBError.timeout)
-        let transport = RetryableTransport(inner: inner, policy: .default)
+        let transport = RetryableTransport(inner: inner)
 
         try await transport.connect()
         // No error means pass-through worked
@@ -109,22 +103,48 @@ final class RetryableTransportTests: XCTestCase {
 
     func testDisconnectPassesThrough() async throws {
         let inner = FailableMockTransport(failureCount: 0, failureError: USBError.timeout)
-        let transport = RetryableTransport(inner: inner, policy: .default)
+        let transport = RetryableTransport(inner: inner)
 
         try await transport.disconnect()
     }
 
-    // MARK: - No retry policy
+    // MARK: - 半截失败不重试、只做 stall 恢复
 
-    func testNonePolicyDoesNotRetry() async {
-        let inner = FailableMockTransport(failureCount: 1, failureError: USBError.timeout)
-        let transport = RetryableTransport(inner: inner, policy: .none)
-
+    func testPartialReadFailureDoesNotRetryButRecoversStall() async {
+        let inner = FailableMockTransport(
+            failureCount: 1,
+            failureError: USBError.partialReadTransferFailed(-9))
+        var stallRecoveryCalled = false
+        let transport = RetryableTransport(inner: inner) {
+            stallRecoveryCalled = true
+        }
         do {
             _ = try await transport.read(maxLength: 16)
             XCTFail("Should have thrown")
+        } catch let error as USBError {
+            XCTAssertEqual(error, .partialReadTransferFailed(-9))
+            XCTAssertFalse(error.isRetryable)
+            XCTAssertEqual(inner.totalReadAttempts, 1)
         } catch {
-            XCTAssertEqual(inner.totalReadAttempts, 1) // only 1 attempt
+            XCTFail("Unexpected error type: \(error)")
+        }
+        XCTAssertTrue(stallRecoveryCalled)
+    }
+
+    func testPartialWriteTimeoutDoesNotRetry() async {
+        let inner = FailableMockTransport(
+            failureCount: 1, failureError: USBError.partialWriteTimeout)
+        let transport = RetryableTransport(inner: inner)
+        do {
+            try await transport.write(Data([0xAA]))
+            XCTFail("Should have thrown")
+        } catch let error as USBError {
+            XCTAssertEqual(error, .partialWriteTimeout)
+            XCTAssertFalse(error.isRetryable)
+            XCTAssertFalse(error.isTimeout)
+            XCTAssertEqual(inner.totalWriteAttempts, 1)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
         }
     }
 }

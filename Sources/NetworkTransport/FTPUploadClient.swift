@@ -254,9 +254,7 @@ private final class FTPUploadSession: @unchecked Sendable {
         try sendCommand("TYPE I")
         try expectReply(codes: [200], stage: tr("设置二进制模式"))
 
-        let passive = try openPassiveDataEndpoint()
-        let dataFD = try connectSocket(host: passive.host, port: passive.port,
-                                       timeout: 10, role: .data)
+        let dataFD = try openPassiveDataConnection()
         defer { registry.unregisterAndClose(dataFD) }
         // 发送缓冲压小：已计数贴近对端实收。发送超时 120 秒
         // 防误杀 DBI 写 NAND 的长时间停顿，超时判停滞。
@@ -302,23 +300,42 @@ private final class FTPUploadSession: @unchecked Sendable {
         try? sendCommand("QUIT")
     }
 
-    /// 打开被动数据通道。控制连接是 IPv6 时先走 EPSV
-    /// （RFC 2428）：PASV 的 227 应答只能带 IPv4 地址，
-    /// 纯 IPv6 网络下数据通道连不上。EPSV 被拒（旧 DBI
-    /// 不认）再回落 PASV——双栈时 227 的 IPv4 地址仍可达。
-    /// IPv4 控制连接保持原 PASV 路径不变。
-    private func openPassiveDataEndpoint() throws -> (host: String, port: UInt16) {
+    /// 打开被动数据通道并连上，返回已注册的数据 fd。
+    /// 控制连接是 IPv6 时先走 EPSV（RFC 2428）：PASV 的
+    /// 227 应答只能带 IPv4 地址，纯 IPv6 网络下数据通道
+    /// 连不上。EPSV 被拒（旧 DBI 不认）、应答看不懂，或
+    /// 回了 229 但数据连接连不上（服务端只在 IPv4 上听
+    /// 数据端口之类）时，回落 PASV 一次——双栈时 227 的
+    /// IPv4 地址仍可达。EPSV 回 421 是服务端在关控制
+    /// 连接，直接抛，不盲发 PASV。IPv4 控制连接保持原
+    /// PASV 路径不变，绝不发 EPSV。
+    private func openPassiveDataConnection() throws -> Int32 {
         if controlConnectionIsIPv6() {
             // 发送/读应答出错（断开、取消）直接抛，不回落：
             // 连接已死时再发 PASV 只会多等一个超时。
             try sendCommand("EPSV")
             let reply = try readReply(stage: tr("打开数据通道"))
+            if reply.code == 421 {
+                // 421 = 服务端关闭控制连接，再发 PASV 无意义，
+                // 只会把真因（连接已关）掩盖成二次失败。
+                throw replyError(reply, stage: tr("打开数据通道"))
+            }
             if reply.code == 229,
                let port = FTPUploadClient.parseExtendedPassivePort(reply.text) {
                 // EPSV 应答不带地址：数据通道连控制连接同一主机。
-                return (connection.host, port)
+                do {
+                    return try connectSocket(host: connection.host, port: port,
+                                             timeout: 10, role: .data)
+                } catch {
+                    // 取消必须原样抛，绝不回落 PASV 继续传；
+                    // 只有数据连接本身连不上才回落一次。
+                    if registry.isCancelled || error is CancellationError {
+                        throw error
+                    }
+                    guard error is FTPUploadError else { throw error }
+                }
             }
-            // EPSV 被拒/应答看不懂，回落 PASV 再试。
+            // EPSV 被拒/应答看不懂/229 数据连不上，回落 PASV。
         }
         try sendCommand("PASV")
         let pasvReply = try readReply(stage: tr("打开数据通道"))
@@ -328,7 +345,8 @@ private final class FTPUploadSession: @unchecked Sendable {
         }
         // DBI 回的地址若是 0.0.0.0 就用控制连接的地址。
         let dataHost = passive.host == "0.0.0.0" ? connection.host : passive.host
-        return (dataHost, passive.port)
+        return try connectSocket(host: dataHost, port: passive.port,
+                                 timeout: 10, role: .data)
     }
 
     private func controlConnectionIsIPv6() -> Bool {

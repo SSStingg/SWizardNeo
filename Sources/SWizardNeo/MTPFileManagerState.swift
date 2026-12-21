@@ -184,6 +184,12 @@ final class MTPFileManagerState {
         /// 排队当刻的连接代次：与当前代次不同说明中间断开/暂停过，
         /// 属跨会话恢复，身份复验走严格口径（见 validatedStorage）。
         let connectionGeneration: Int
+        /// 同守护进程 suspend/resume 可信标记：排队批在已连接
+        /// 状态下被 suspend 打断保留、且恢复走同一守护进程
+        /// resume 时，身份字段双空（序列号/卷标/容量均未报
+        /// 告）不再必作废。设备消失/新连接一律撤销此标记，
+        /// 跨会话严格复验不变（见 validatedStorage）。
+        var trustedAcrossSuspend = false
         let pathNames: [String]
         let parentID: UInt32
         let queueIDs: [UUID]
@@ -284,6 +290,10 @@ final class MTPFileManagerState {
     private var deviceDetailGeneration = 0
     /// quit 后禁止自动重连，直到用户显式 connect。
     private var autoReconnectSuppressed = false
+    /// 最近一次成功进入连接流程走的是同守护进程 resume
+    /// （true）还是全新 start（false）：suspend 保留批的
+    /// 双空身份豁免只认前者，新守护进程严格复验。
+    private var lastConnectUsedDaemonResume = false
     /// 删除弹窗占位代次：扫描/确认阶段都占 busy，取消后扫描作废。
     private var deleteOperationGeneration: Int?
     private var deleteCancelRequested = false
@@ -481,6 +491,9 @@ final class MTPFileManagerState {
         clearDeviceDetailData()
         // 先无提权查设备在不在：不在就直接未连接，绝不弹管理员密码
         guard devicePresenceCheck() else {
+            // 设备已不在：suspend 保留批的可信标记撤销，
+            // 之后设备回来按新连接严格复验，不凭旧标记放行。
+            revokeSuspendTrust()
             phase = .disconnected
             errorMessage = tr("未检测到 Switch。请在 Switch 上打开 DBI，")
                 + tr("启动 MTP 连接（Run MTP responder），用 USB 数据线连好后再点连接。")
@@ -492,8 +505,10 @@ final class MTPFileManagerState {
         errorMessage = nil
         do {
             if daemon.isRunning {
+                lastConnectUsedDaemonResume = true
                 try await daemon.resume()
             } else {
+                lastConnectUsedDaemonResume = false
                 try await daemon.start { [weak self] message in
                     Task { @MainActor in self?.log(message, level: .debug) }
                 }
@@ -541,6 +556,9 @@ final class MTPFileManagerState {
             // 已被 quit/设备消失/暂停作废的连接：失败收尾也不许
             // 把状态改成 failed 或触发自动重试重连。
             guard generation == connectGeneration else { return }
+            // 连接失败（含 resume 时设备不在）：保留批可信
+            // 标记撤销，下次连接严格复验身份。
+            revokeSuspendTrust()
             clearDeviceDetailData()
             let daemonError = error as? MTPDaemonError
             let message = daemonError?.message ?? error.localizedDescription
@@ -755,6 +773,9 @@ final class MTPFileManagerState {
     func suspendForInstall() async {
         suspendInProgressCount += 1
         defer { suspendInProgressCount -= 1 }
+        // 只有已连接状态下被 suspend 打断的保留批才可信：
+        // 断开期间保留的批不因一次 suspend 调用升级可信。
+        let trustRetainedBatches = phase == .connected && daemon.isRunning
         if isProcessingUploadQueue {
             // 打断队列而不是干等它传完：当前批取消，根目录排队批
             // 保留（恢复连接后复验续传），锁定子目录的批 parentID
@@ -772,16 +793,20 @@ final class MTPFileManagerState {
                 if conflictPrompt != nil { resolveConflict(.stop) }
                 if confirmPrompt != nil { resolveConfirm(false) }
             }
-            log(tr("暂停释放设备：已打断上传队列，根目录排队批保留，恢复连接后自动继续。"),
+            log(tr("暂停释放设备：已打断上传队列，根目录排队批保留，恢复连接后复验一致自动继续。"),
                 level: .warning)
         }
-        var waited = 0
+        if trustRetainedBatches {
+            for index in pendingUploads.indices {
+                pendingUploads[index].trustedAcrossSuspend = true
+            }
+        }
         // 取消后守护进程恢复会话约需数秒到十几秒，等足 60 秒；
         // 队列处理中（含尾部 busy 已释放、正在重连的窗口）同样等，
         // 否则 SUSPEND 会与队列下一批/重连并发抢设备。
-        while isBusyOperation || isProcessingUploadQueue, waited < 600 {
-            try? await Task.sleep(for: .milliseconds(100))
-            waited += 1
+        _ = await waitWhile(timeout: .seconds(60),
+                            interval: .milliseconds(100)) {
+            isBusyOperation || isProcessingUploadQueue
         }
         if isBusyOperation || isProcessingUploadQueue {
             log(tr("传输取消后长时间未收尾，已强制清掉传输状态。"), level: .warning)
@@ -830,6 +855,7 @@ final class MTPFileManagerState {
             log(tr("已释放 MTP 设备（给安装让路），回 MTP 模式时自动恢复。"))
         } catch {
             log(trf("暂停守护进程失败，改为退出：{0}", error.localizedDescription), level: .warning)
+            revokeSuspendTrust()
             await daemon.quit()
             clearDeviceDetailData()
             phase = .disconnected
@@ -867,6 +893,7 @@ final class MTPFileManagerState {
         // 排队批锁定的子目录 parentID 跨会话已陈旧：作废标失败，
         // 重连后绝不拿旧 ID 传（根目录批 ID 稳定，可保留）。
         discardPendingUploads(status: .failed, staleParentOnly: true)
+        revokeSuspendTrust()
         // 传输中设备消失：只发取消，不提前清 busy——旧操作还在收尾，
         // 提前解锁会让新操作与它并发。操作自己的 defer 负责清状态。
         batchCancelRequested = true
@@ -915,16 +942,34 @@ final class MTPFileManagerState {
         log(tr("守护进程已退出，设备已释放。"))
     }
 
+    /// 撤销保留批的 suspend 可信标记：设备消失/连接失败后
+    /// 再连上的一律按新连接严格复验，换设备防护不降级。
+    private func revokeSuspendTrust() {
+        for index in pendingUploads.indices {
+            pendingUploads[index].trustedAcrossSuspend = false
+        }
+    }
+
+    /// deadline + sleep 轮询等待只写一份：condition 变假
+    /// 返回 true，时限耗尽返回 false 不挂起。
+    private func waitWhile(timeout: Duration,
+                           interval: Duration = .milliseconds(50),
+                           condition: () -> Bool) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while condition() {
+            if clock.now >= deadline { return false }
+            try? await Task.sleep(for: interval)
+        }
+        return true
+    }
+
     /// 等当前操作收尾（切模式确认后用），超时返回 false 不挂起。
     @discardableResult
     func waitForOperationToFinish(timeout: Duration = .seconds(10)) async -> Bool {
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: timeout)
-        while isBusyOperation || isProcessingUploadQueue {
-            if clock.now >= deadline { return false }
-            try? await Task.sleep(for: .milliseconds(50))
+        await waitWhile(timeout: timeout) {
+            isBusyOperation || isProcessingUploadQueue
         }
-        return true
     }
 
     private func refreshStorages() async {
@@ -1345,13 +1390,34 @@ final class MTPFileManagerState {
             jobs.append(UploadJob(queueID: queueID, source: url, relativeDirectories: [],
                                   name: url.lastPathComponent, size: 0,
                                   isDirectory: true))
-            let rootPath = url.path
+            // 枚举器子路径是解析过符号链接的形态
+            // （/private/var/...），顶层 url 保留原样
+            // （/var/...）：拿原始 rootPath 长度截子路径会
+            // 截进路径中间，截出 UUID 尾巴之类的假目录段，
+            // 在设备上建一串垃圾嵌套目录。根先规范化再
+            // 枚举，相对段按 pathComponents 前缀逐段剥；
+            // 前缀对不上再规范化子项重试，仍对不上就跳过
+            // 该子项，绝不按长度盲截。顶层目录名仍用拖入
+            // 的原名（符号链接文件夹不改名）。
+            let canonicalRoot = url.resolvingSymlinksInPath()
+                .standardizedFileURL
+            let rootComponents = canonicalRoot.pathComponents
             if let enumerator = fileManager.enumerator(
-                at: url, includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                at: canonicalRoot,
+                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
                 options: [.skipsHiddenFiles]) {
                 for case let child as URL in enumerator {
-                    let relative = String(child.path.dropFirst(rootPath.count + 1))
-                    let components = relative.split(separator: "/").map(String.init)
+                    var childComponents =
+                        child.standardizedFileURL.pathComponents
+                    if !childComponents.starts(with: rootComponents) {
+                        childComponents = child.resolvingSymlinksInPath()
+                            .standardizedFileURL.pathComponents
+                    }
+                    guard childComponents.starts(with: rootComponents),
+                          childComponents.count > rootComponents.count
+                    else { continue }
+                    let components = Array(
+                        childComponents.dropFirst(rootComponents.count))
                     guard let last = components.last else { continue }
                     let values = try? child.resourceValues(
                         forKeys: [.isDirectoryKey, .fileSizeKey])
@@ -1372,6 +1438,34 @@ final class MTPFileManagerState {
             if depthL != depthR { return depthL < depthR }
             if $0.name != $1.name { return $0.name < $1.name }
             return $0.source.path < $1.source.path // 严格弱序兜底
+        }
+    }
+
+    /// 受限分区过滤后剪目录 job：无保留后代文件的目录不建
+    /// （存档/Mods 里只剩被拒游戏包/压缩包的文件夹，绝不
+    /// 在设备上留一串空文件夹、队列还报完成）。用户明确拖
+    /// 的空文件夹除外：顶层目录在展开结果里没有任何后代
+    /// job（真空或只有隐藏文件），保留建目录。嵌套空子目
+    /// 录不是用户明确拖的，无保留文件一并剪掉。
+    private static func pruningDirectoryJobsWithoutRetainedFiles(
+        jobs: [UploadJob], kept: [UploadJob]
+    ) -> [UploadJob] {
+        let keptFiles = kept.filter { !$0.isDirectory }
+        return kept.filter { job in
+            guard job.isDirectory else { return true }
+            let directoryPath = job.relativeDirectories + [job.name]
+            let hasRetainedDescendant = keptFiles.contains { file in
+                file.queueID == job.queueID
+                    && file.relativeDirectories.count >= directoryPath.count
+                    && Array(file.relativeDirectories.prefix(directoryPath.count))
+                        == directoryPath
+            }
+            if hasRetainedDescendant { return true }
+            let isExplicitlyDraggedEmpty = job.relativeDirectories.isEmpty
+                && !jobs.contains {
+                    $0.queueID == job.queueID && $0.source != job.source
+                }
+            return isExplicitlyDraggedEmpty
         }
     }
 
@@ -1479,6 +1573,13 @@ final class MTPFileManagerState {
     /// 时仅靠存储 ID + 描述不足以证明是同一台设备/同一张卡，
     /// 同样作废，用户确认后重新拖放。容量佐证较弱（同型号卡
     /// 容量可相同），只在序列号/卷标双方均未报告时才轮到它。
+    /// 唯一例外：同守护进程 suspend/resume 可信批（已连接时
+    /// 被 suspend 打断保留、恢复走同一守护进程 resume）双空
+    /// 不必作废——否则存档区等容量/卷标恒空、设备又不报告
+    /// 序列号时，保留批恢复后必作废，与「恢复后自动继续」
+    /// 的承诺不符。矛盾证据（双方报告且不同、单侧缺失）对
+    /// 可信批照样作废；设备消失/新守护进程连接撤销可信，
+    /// 换设备防护不降级。
     private func validatedStorage(for pending: PendingUpload)
         -> MTPDaemonStorage? {
         guard let fresh = storages.first(where: { $0.id == pending.storage.id }),
@@ -1511,7 +1612,9 @@ final class MTPFileManagerState {
                   (pending.storage.capacity > 0) != (fresh.capacity > 0) {
             return nil
         }
-        if crossSession, !corroborated { return nil }
+        let suspendTrusted = pending.trustedAcrossSuspend
+            && lastConnectUsedDaemonResume
+        if crossSession, !corroborated, !suspendTrusted { return nil }
         return fresh
     }
 
@@ -1558,7 +1661,7 @@ final class MTPFileManagerState {
                 break
             }
             guard isConnected else {
-                log(tr("设备已断开，排队上传保留等待重连：重连同一设备后自动继续，清除队列可放弃。"),
+                log(tr("设备已断开，排队上传保留等待重连：重连后复验同一设备才自动继续，身份无法确认将作废需重新拖放，清除队列可放弃。"),
                     level: .warning)
                 break
             }
@@ -1642,7 +1745,7 @@ final class MTPFileManagerState {
             && targetPathNames.contains("Mods & Cheats")
         if storage.isInstallEntrance || storage.kind == .saves
             || inModsAndCheats {
-            let kept = jobs.filter { job in
+            var kept = jobs.filter { job in
                 if job.isDirectory { return !storage.isInstallEntrance }
                 let kind = DropFileFilter.classify(job.source)
                 if storage.isInstallEntrance {
@@ -1653,6 +1756,11 @@ final class MTPFileManagerState {
                 // 模组文件形态各异）不乱拦。
                 return kind != .gamePackage && kind != .archive
             }
+            // 过滤后剪掉无保留后代文件的目录 job（明确拖的
+            // 空文件夹除外）：全被拒时 jobs 变空，下方统一
+            // 标跳过报错，不在设备上建空文件夹冒充完成。
+            kept = Self.pruningDirectoryJobsWithoutRetainedFiles(
+                jobs: jobs, kept: kept)
             let keptKeys = Set(kept.map {
                 "\($0.queueID.uuidString)|\($0.source.path)"
             })
@@ -1930,11 +2038,18 @@ final class MTPFileManagerState {
                 }
             } catch {
                 let daemonError = error as? MTPDaemonError
-                if daemonError?.isCancelled == true || batchCancelRequested {
+                if daemonError?.isCancelled == true
+                    || daemonError?.isDeviceGone == true
+                    || batchCancelRequested {
                     // 用户取消：守护进程正常会在进程内恢复连接并回
                     // CANCELLED，保持已连接；只有恢复失败才回
                     // DEVICE_GONE，此时守护进程仍在，下方自动重连
-                    // （不用再输管理员密码）。
+                    // （不用再输管理员密码）。DEVICE_GONE 本身就是
+                    // 设备消失的证据，不等探活回调/取消标记先到：
+                    // 回调与上传错误谁先到不定，错误先到时若按会话
+                    // 失败停在 failed，后到的回调又被 phase 守卫
+                    // 挡掉，保留批永远等不到自动重连复验。统一走
+                    // 断开+重连，状态口径与回调先到一致（已取消）。
                     // 守护进程的取消详情（半成品清理结果、原文件已删、
                     // 安装入口可能已开始安装）必须原样记日志，不丢弃。
                     batchCancelled = true
@@ -1956,6 +2071,7 @@ final class MTPFileManagerState {
                             log(tr("设备已断开，排队中锁定子目录的上传已作废，请重连后重新拖放。"),
                                 level: .warning)
                         }
+                        revokeSuspendTrust()
                         reconnectAfterCancel = daemon.isRunning
                             && !autoReconnectSuppressed
                             && generation == operationGeneration
@@ -2093,7 +2209,11 @@ final class MTPFileManagerState {
                     item, into: destination, generation: generation)
             } catch {
                 let daemonError = error as? MTPDaemonError
-                if daemonError?.isCancelled == true || batchCancelRequested {
+                if daemonError?.isCancelled == true
+                    || daemonError?.isDeviceGone == true
+                    || batchCancelRequested {
+                    // 与上传同口径：DEVICE_GONE 不等探活回调先到，
+                    // 统一走断开+自动重连，不停在 failed。
                     // 守护进程取消详情原样记日志，不丢弃。
                     batchCancelled = true
                     log(daemonError?.message ?? tr("下载已取消。"), level: .warning)
@@ -2102,6 +2222,7 @@ final class MTPFileManagerState {
                         clearDeviceDetailData()
                         storages = []
                         items = []
+                        revokeSuspendTrust()
                         reconnectAfterCancel = daemon.isRunning
                             && !autoReconnectSuppressed
                             && generation == operationGeneration

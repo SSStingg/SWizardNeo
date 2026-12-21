@@ -5,7 +5,8 @@
  * 决定文件管理功能形态。一次性程序，root 运行，每步独立记录 PASS/FAIL，
  * 失败不中断后续能跑的步骤，最后打印汇总表。
  *
- * 只动探针自己建的文件/目录，绝不删已有内容：每个探针名创建前先预检，
+ * 只动探针自己建的文件/目录，绝不删已有内容：每个探针名创建前先预检
+ * （存在/不存在/列举失败三态，列举失败跳过该步，绝不当不存在继续建），
  * 同名条目已存在（疑似用户文件）就跳过/中止该步、不碰它；删除只删本次
  * 创建返回的 id，绝不按名回查删除。本地暂存文件 mkstemp 后全程持有 fd，
  * 写入与上传都走 fd，不按路径重开（防符号链接劫持）。
@@ -199,13 +200,35 @@ static uint32_t upload_file(int local_fd, const char *remote_name,
     return new_id;
 }
 
-/* 创建前预检：parent 下已有同名条目（文件或目录）返回 1。
- * 有同名就绝不创建/覆盖/删除，疑似用户文件原样保留。 */
-static int name_exists(uint32_t parent_id, const char *name) {
+/* 在 parent 下按名查任意条目（文件或目录），三态返回：
+ * 1=存在（id/是否目录经出参返回），0=不存在，
+ * -1=列举失败。空目录与列举失败 libmtp 都返回 NULL，
+ * 靠错误栈区分：列举前先清栈，NULL 且有错误栈才是失败。
+ * 列举失败绝不能当不存在——调用方必须跳过该步，
+ * 否则会在没看清的目录里创建/覆盖疑似用户文件。 */
+static int lookup_entry(uint32_t parent_id, const char *name,
+                        uint32_t *out_id, int *out_is_dir) {
+    LIBMTP_Clear_Errorstack(g_dev);
     LIBMTP_file_t *list = list_dir(parent_id);
-    int exists = find_entry(list, name, -1) != NULL;
+    if (!list && LIBMTP_Get_Errorstack(g_dev)) {
+        dump_errorstack("lookup_entry");
+        return -1;
+    }
+    LIBMTP_file_t *hit = find_entry(list, name, -1);
+    int found = hit != NULL;
+    if (hit) {
+        if (out_id) *out_id = hit->item_id;
+        if (out_is_dir)
+            *out_is_dir = (hit->filetype == LIBMTP_FILETYPE_FOLDER);
+    }
     free_list(list);
-    return exists;
+    return found;
+}
+
+/* 创建前预检三态：1=已有同名条目，0=不存在，-1=列举失败。
+ * 有同名或列举失败就绝不创建/覆盖/删除，疑似用户文件原样保留。 */
+static int name_exists(uint32_t parent_id, const char *name) {
+    return lookup_entry(parent_id, name, NULL, NULL);
 }
 
 /* 回查本次创建的 id 本身：parent 下该 id 存在、名与大小相符返回 1。
@@ -363,11 +386,20 @@ int main(void) {
         size_v1 = write_local(src_fd, content_v1);
     }
     uint32_t root_file_id = 0;
+    int probe_txt_state = size_v1 < 0 ? 0
+        : name_exists(ROOT_PARENT, "swizard-probe.txt");
+    int probe_renamed_state = size_v1 < 0 ? 0
+        : name_exists(ROOT_PARENT, "swizard-probe-renamed.txt");
     if (size_v1 < 0) {
         record("d. 上传 txt 到 SD 根目录", 0, t, "写本地暂存文件失败，后续上传类步骤跳过");
         goto summary;
-    } else if (name_exists(ROOT_PARENT, "swizard-probe.txt") ||
-               name_exists(ROOT_PARENT, "swizard-probe-renamed.txt")) {
+    } else if (probe_txt_state < 0 || probe_renamed_state < 0) {
+        /* 列举失败看不清根目录：跳过该步，探针整体中止，
+         * 不在没看清的目录里创建。 */
+        record("d. 上传 txt 到 SD 根目录", -1, t,
+               "列 SD 根目录失败（见错误栈），无法预检同名条目，跳过；请手动确认后重跑");
+        goto summary;
+    } else if (probe_txt_state > 0 || probe_renamed_state > 0) {
         /* 同名条目已在卡上：疑似用户文件（或上次探针残留），不覆盖不删除，
          * 探针整体中止，请手动确认/改名后重跑。 */
         record("d. 上传 txt 到 SD 根目录", -1, t,
@@ -376,7 +408,14 @@ int main(void) {
     } else {
         root_file_id = upload_file(src_fd, "swizard-probe.txt", ROOT_PARENT, (uint64_t)size_v1);
         if (!root_file_id) {
-            record("d. 上传 txt 到 SD 根目录", 0, t, "Send_File 失败：%s", dump_errorstack("upload_root"));
+            char err[512];
+            snprintf(err, sizeof(err), "%s", dump_errorstack("upload_root"));
+            int residue = name_exists(ROOT_PARENT, "swizard-probe.txt");
+            record("d. 上传 txt 到 SD 根目录", 0, t,
+                   "Send_File 失败：%s%s", err,
+                   residue > 0 ? "；swizard-probe.txt 已出现（可能半成品），未按名删除，请手动检查"
+                   : residue < 0 ? "；列目录失败，无法确认半成品残留，请手动检查"
+                   : "");
         } else {
             int found = verify_created(ROOT_PARENT, root_file_id, "swizard-probe.txt", (uint64_t)size_v1);
             record("d. 上传 txt 到 SD 根目录", found, t,
@@ -389,62 +428,97 @@ int main(void) {
     uint32_t probe_dir_id = 0;
     int probe_dir_created = 0;
     uint32_t probe_dir_file_id = 0;
+    int inside_not_ours = 0; /* inside.txt 预检时已有/看不清，i 步不算残留 */
     {
-        LIBMTP_file_t *root = list_dir(ROOT_PARENT);
-        LIBMTP_file_t *existing = find_entry(root, "swizard-probe-dir", 1);
-        if (existing) probe_dir_id = existing->item_id;
-        free_list(root);
-        if (probe_dir_id) {
-            printf("  swizard-probe-dir 已存在（上次残留？）id=0x%08x，本次不删目录本身\n", probe_dir_id);
-        } else {
-            char name[] = "swizard-probe-dir";
-            probe_dir_id = LIBMTP_Create_Folder(g_dev, name, ROOT_PARENT, g_sd_storage);
-            if (probe_dir_id) probe_dir_created = 1;
-            else dump_errorstack("mkdir_probe_dir");
-        }
-        if (!probe_dir_id) {
-            record("e. 新建文件夹并往里上传（命门）", 0, t, "Create_Folder 失败，见错误栈");
-        } else if (!probe_dir_created && name_exists(probe_dir_id, "inside.txt")) {
-            /* 目录是上次残留且里面已有 inside.txt：疑似用户文件，不覆盖不删除。 */
+        /* 建目录前查任意同名：同名文件占位时绝不建目录硬撞，
+         * 列举失败看不清时跳过该步。 */
+        uint32_t existing_id = 0;
+        int existing_is_dir = 0;
+        int dir_state = lookup_entry(ROOT_PARENT, "swizard-probe-dir",
+                                     &existing_id, &existing_is_dir);
+        if (dir_state < 0) {
             record("e. 新建文件夹并往里上传（命门）", -1, t,
-                   "swizard-probe-dir 已存在且含 inside.txt，未动它；请手动确认后重跑");
+                   "列 SD 根目录失败（见错误栈），无法预检 swizard-probe-dir，跳过");
+        } else if (dir_state > 0 && !existing_is_dir) {
+            record("e. 新建文件夹并往里上传（命门）", -1, t,
+                   "SD 根目录已有同名文件 swizard-probe-dir，未动它；请手动确认后重跑");
         } else {
-            /* 第一次：建完立即上传，不做任何刷新 */
-            probe_dir_file_id = upload_file(src_fd, "inside.txt", probe_dir_id, (uint64_t)size_v1);
-            if (probe_dir_file_id) {
-                int found = verify_created(probe_dir_id, probe_dir_file_id, "inside.txt", (uint64_t)size_v1);
-                record("e. 新建文件夹并往里上传（命门）", found, t,
-                       "建完立即上传成功（目录%s），回查%s",
-                       probe_dir_created ? "本次新建" : "已存在",
-                       found ? "存在" : "没找到");
-            } else if (name_exists(probe_dir_id, "inside.txt")) {
-                /* 首次上传报错但同名条目已出现：可能是半成品，id 未知，
-                 * 不按名删除、不重试覆盖，留给手动检查。 */
-                record("e. 新建文件夹并往里上传（命门）", 0, t,
-                       "立即上传被拒（%s）且 inside.txt 已出现（可能半成品），未按名删除，请手动检查",
-                       dump_errorstack("upload_new_dir_immediate"));
+            if (dir_state > 0) {
+                probe_dir_id = existing_id;
+                printf("  swizard-probe-dir 已存在（上次残留？）id=0x%08x，本次不删目录本身\n", probe_dir_id);
             } else {
-                printf("  建完立即上传被拒，错误栈如下，接着试刷新后重试：\n");
-                const char *e1 = dump_errorstack("upload_new_dir_immediate");
-                char first_err[512];
-                snprintf(first_err, sizeof(first_err), "%s", e1);
-                /* 刷新：列父目录 + 列新目录，再重试 */
-                LIBMTP_file_t *r = list_dir(ROOT_PARENT);
-                LIBMTP_file_t *again = find_entry(r, "swizard-probe-dir", 1);
-                if (again) probe_dir_id = again->item_id;
-                free_list(r);
-                LIBMTP_file_t *inner = list_dir(probe_dir_id);
-                free_list(inner);
+                char name[] = "swizard-probe-dir";
+                probe_dir_id = LIBMTP_Create_Folder(g_dev, name, ROOT_PARENT, g_sd_storage);
+                if (probe_dir_id) probe_dir_created = 1;
+                else dump_errorstack("mkdir_probe_dir");
+            }
+            int inside_state = (!probe_dir_id || probe_dir_created) ? 0
+                : name_exists(probe_dir_id, "inside.txt");
+            if (!probe_dir_id) {
+                record("e. 新建文件夹并往里上传（命门）", 0, t, "Create_Folder 失败，见错误栈");
+            } else if (inside_state > 0) {
+                /* 目录是上次残留且里面已有 inside.txt：疑似用户文件，不覆盖不删除。 */
+                inside_not_ours = 1;
+                record("e. 新建文件夹并往里上传（命门）", -1, t,
+                       "swizard-probe-dir 已存在且含 inside.txt，未动它；请手动确认后重跑");
+            } else if (inside_state < 0) {
+                inside_not_ours = 1;
+                record("e. 新建文件夹并往里上传（命门）", -1, t,
+                       "列 swizard-probe-dir 失败（见错误栈），无法预检 inside.txt，跳过");
+            } else {
+                /* 第一次：建完立即上传，不做任何刷新 */
                 probe_dir_file_id = upload_file(src_fd, "inside.txt", probe_dir_id, (uint64_t)size_v1);
                 if (probe_dir_file_id) {
                     int found = verify_created(probe_dir_id, probe_dir_file_id, "inside.txt", (uint64_t)size_v1);
                     record("e. 新建文件夹并往里上传（命门）", found, t,
-                           "立即上传被拒（%s），列父目录+列新目录刷新后重试成功，回查%s",
-                           first_err, found ? "存在" : "没找到");
+                           "建完立即上传成功（目录%s），回查%s",
+                           probe_dir_created ? "本次新建" : "已存在",
+                           found ? "存在" : "没找到");
                 } else {
-                    record("e. 新建文件夹并往里上传（命门）", 0, t,
-                           "立即上传被拒（%s），刷新后重试仍失败：%s",
-                           first_err, dump_errorstack("upload_new_dir_retry"));
+                    char first_err[512];
+                    snprintf(first_err, sizeof(first_err), "%s",
+                             dump_errorstack("upload_new_dir_immediate"));
+                    int residue = name_exists(probe_dir_id, "inside.txt");
+                    if (residue > 0) {
+                        /* 首次上传报错但同名条目已出现：可能是半成品，id 未知，
+                         * 不按名删除、不重试覆盖，留给手动检查。 */
+                        record("e. 新建文件夹并往里上传（命门）", 0, t,
+                               "立即上传被拒（%s）且 inside.txt 已出现（可能半成品），未按名删除，请手动检查",
+                               first_err);
+                    } else if (residue < 0) {
+                        record("e. 新建文件夹并往里上传（命门）", 0, t,
+                               "立即上传被拒（%s），列目录失败无法确认 inside.txt 半成品残留，不重试，请手动检查",
+                               first_err);
+                    } else {
+                        printf("  建完立即上传被拒，接着试刷新后重试：\n");
+                        /* 刷新：列父目录 + 列新目录，再重试 */
+                        LIBMTP_file_t *r = list_dir(ROOT_PARENT);
+                        LIBMTP_file_t *again = find_entry(r, "swizard-probe-dir", 1);
+                        if (again) probe_dir_id = again->item_id;
+                        free_list(r);
+                        LIBMTP_file_t *inner = list_dir(probe_dir_id);
+                        free_list(inner);
+                        probe_dir_file_id = upload_file(src_fd, "inside.txt", probe_dir_id, (uint64_t)size_v1);
+                        if (probe_dir_file_id) {
+                            int found = verify_created(probe_dir_id, probe_dir_file_id, "inside.txt", (uint64_t)size_v1);
+                            record("e. 新建文件夹并往里上传（命门）", found, t,
+                                   "立即上传被拒（%s），列父目录+列新目录刷新后重试成功，回查%s",
+                                   first_err, found ? "存在" : "没找到");
+                        } else {
+                            char retry_err[512];
+                            snprintf(retry_err, sizeof(retry_err), "%s",
+                                     dump_errorstack("upload_new_dir_retry"));
+                            int retry_residue = name_exists(probe_dir_id, "inside.txt");
+                            record("e. 新建文件夹并往里上传（命门）", 0, t,
+                                   "立即上传被拒（%s），刷新后重试仍失败：%s%s",
+                                   first_err, retry_err,
+                                   retry_residue > 0
+                                       ? "；inside.txt 已出现（可能半成品），未按名删除，请手动检查"
+                                   : retry_residue < 0
+                                       ? "；列目录失败，无法确认 inside.txt 半成品残留，请手动检查"
+                                       : "");
+                        }
+                    }
                 }
             }
         }
@@ -457,18 +531,32 @@ int main(void) {
     uint32_t cheat_layer_ids[4] = {0, 0, 0, 0};
     int cheat_layer_created[4] = {0, 0, 0, 0};
     uint32_t cheat_file_id = 0;
+    int cheat_not_ours = 0; /* cheat txt 预检时已有/看不清，i 步不算残留 */
     {
         uint32_t parent = ROOT_PARENT;
         int ok = 1;
-        for (int i = 0; i < 4 && ok; i++) {
-            LIBMTP_file_t *list = list_dir(parent);
-            LIBMTP_file_t *hit = find_entry(list, cheat_layers[i], 1);
-            if (hit) {
-                cheat_layer_ids[i] = hit->item_id;
-                printf("  层级已存在：%s id=0x%08x\n", cheat_layers[i], hit->item_id);
+        int skip = 0;
+        for (int i = 0; i < 4 && ok && !skip; i++) {
+            /* 建目录前查任意同名：同名文件占位时不建目录硬撞，
+             * 列举失败看不清时跳过该步。 */
+            uint32_t existing_id = 0;
+            int existing_is_dir = 0;
+            int layer_state = lookup_entry(parent, cheat_layers[i],
+                                           &existing_id, &existing_is_dir);
+            if (layer_state < 0) {
+                printf("  层级预检列举失败：%s\n", cheat_layers[i]);
+                skip = 1;
+                break;
             }
-            free_list(list);
-            if (!cheat_layer_ids[i]) {
+            if (layer_state > 0 && !existing_is_dir) {
+                printf("  层级同名文件占位，未动它：%s\n", cheat_layers[i]);
+                skip = 1;
+                break;
+            }
+            if (layer_state > 0) {
+                cheat_layer_ids[i] = existing_id;
+                printf("  层级已存在：%s id=0x%08x\n", cheat_layers[i], existing_id);
+            } else {
                 char name[64];
                 snprintf(name, sizeof(name), "%s", cheat_layers[i]);
                 cheat_layer_ids[i] = LIBMTP_Create_Folder(g_dev, name, parent, g_sd_storage);
@@ -487,43 +575,73 @@ int main(void) {
             parent = cheat_layer_ids[i];
         }
         fflush(stdout);
-        if (!ok) {
+        int cheat_state = (ok && !skip)
+            ? name_exists(cheat_layer_ids[3], "swizard-probe-cheat.txt") : 0;
+        if (skip) {
+            record("f. 金手指路径全链路", -1, t,
+                   "逐层预检未通过（列举失败或同名文件占位，见上方日志），跳过，未动已有条目");
+        } else if (!ok) {
             record("f. 金手指路径全链路", 0, t, "逐层建目录失败，见上方日志");
-        } else if (name_exists(cheat_layer_ids[3], "swizard-probe-cheat.txt")) {
+        } else if (cheat_state < 0) {
+            cheat_not_ours = 1;
+            record("f. 金手指路径全链路", -1, t,
+                   "列 cheats 目录失败（见错误栈），无法预检 swizard-probe-cheat.txt，跳过");
+        } else if (cheat_state > 0) {
             /* 同名条目已在 cheats 里：疑似用户文件，不覆盖不删除。 */
+            cheat_not_ours = 1;
             record("f. 金手指路径全链路", -1, t,
                    "cheats 已有 swizard-probe-cheat.txt，未动它；请手动确认后重跑");
         } else {
             cheat_file_id = upload_file(src_fd, "swizard-probe-cheat.txt",
                                         cheat_layer_ids[3], (uint64_t)size_v1);
-            if (!cheat_file_id && name_exists(cheat_layer_ids[3], "swizard-probe-cheat.txt")) {
-                /* 首次上传报错但同名条目已出现：可能是半成品，id 未知，
-                 * 不按名删除、不重试覆盖，留给手动检查。 */
-                record("f. 金手指路径全链路", 0, t,
-                       "cheats 上传被拒（%s）且 swizard-probe-cheat.txt 已出现（可能半成品），未按名删除，请手动检查",
-                       dump_errorstack("upload_cheat_first"));
-            } else {
             if (!cheat_file_id) {
-                /* 刷新 cheats 目录后重试一次 */
-                printf("  金手指 txt 首次上传被拒，刷新后重试：\n");
-                dump_errorstack("upload_cheat_first");
-                LIBMTP_file_t *refresh = list_dir(cheat_layer_ids[3]);
-                free_list(refresh);
-                cheat_file_id = upload_file(src_fd, "swizard-probe-cheat.txt",
-                                            cheat_layer_ids[3], (uint64_t)size_v1);
+                char first_err[512];
+                snprintf(first_err, sizeof(first_err), "%s",
+                         dump_errorstack("upload_cheat_first"));
+                int residue = name_exists(cheat_layer_ids[3],
+                                          "swizard-probe-cheat.txt");
+                if (residue > 0) {
+                    /* 首次上传报错但同名条目已出现：可能是半成品，id 未知，
+                     * 不按名删除、不重试覆盖，留给手动检查。 */
+                    record("f. 金手指路径全链路", 0, t,
+                           "cheats 上传被拒（%s）且 swizard-probe-cheat.txt 已出现（可能半成品），未按名删除，请手动检查",
+                           first_err);
+                } else if (residue < 0) {
+                    record("f. 金手指路径全链路", 0, t,
+                           "cheats 上传被拒（%s），列目录失败无法确认半成品残留，不重试，请手动检查",
+                           first_err);
+                } else {
+                    /* 刷新 cheats 目录后重试一次 */
+                    printf("  金手指 txt 首次上传被拒，刷新后重试：\n");
+                    LIBMTP_file_t *refresh = list_dir(cheat_layer_ids[3]);
+                    free_list(refresh);
+                    cheat_file_id = upload_file(src_fd, "swizard-probe-cheat.txt",
+                                                cheat_layer_ids[3], (uint64_t)size_v1);
+                    if (!cheat_file_id) {
+                        char retry_err[512];
+                        snprintf(retry_err, sizeof(retry_err), "%s",
+                                 dump_errorstack("upload_cheat_retry"));
+                        int retry_residue = name_exists(
+                            cheat_layer_ids[3], "swizard-probe-cheat.txt");
+                        record("f. 金手指路径全链路", 0, t,
+                               "cheats 上传被拒（%s），刷新后重试仍失败：%s%s",
+                               first_err, retry_err,
+                               retry_residue > 0
+                                   ? "；swizard-probe-cheat.txt 已出现（可能半成品），未按名删除，请手动检查"
+                               : retry_residue < 0
+                                   ? "；列目录失败，无法确认半成品残留，请手动检查"
+                                   : "");
+                    }
+                }
             }
-            if (!cheat_file_id) {
-                record("f. 金手指路径全链路", 0, t, "cheats 目录上传失败：%s",
-                       dump_errorstack("upload_cheat"));
-            } else {
+            if (cheat_file_id) {
                 int found = verify_created(cheat_layer_ids[3], cheat_file_id, "swizard-probe-cheat.txt",
                                            (uint64_t)size_v1);
                 record("f. 金手指路径全链路", found, t,
-                       "atmosphere/contents/0100000000000000/cheats 上传%s，回查%s（新建层级 %d 层）",
-                       "成功", found ? "存在" : "没找到",
+                       "atmosphere/contents/0100000000000000/cheats 上传成功，回查%s（新建层级 %d 层）",
+                       found ? "存在" : "没找到",
                        cheat_layer_created[0] + cheat_layer_created[1] +
                        cheat_layer_created[2] + cheat_layer_created[3]);
-            }
             }
         }
     }
@@ -557,17 +675,29 @@ int main(void) {
             int deleted = delete_id(root_file_id, "swizard-probe.txt（覆盖前删除）");
             if (deleted) root_file_id = 0;
             uint32_t resent = 0;
+            char resend_note[384] = "";
             if (deleted) {
                 resent = upload_file(src_fd, "swizard-probe.txt",
                                      ROOT_PARENT, (uint64_t)size_v2);
-                if (!resent) dump_errorstack("overwrite_resend");
+                if (!resent) {
+                    char err[512];
+                    snprintf(err, sizeof(err), "%s",
+                             dump_errorstack("overwrite_resend"));
+                    int residue = name_exists(ROOT_PARENT, "swizard-probe.txt");
+                    snprintf(resend_note, sizeof(resend_note), "（%s%s）", err,
+                             residue > 0
+                                 ? "；swizard-probe.txt 已出现（可能半成品），未按名删除，请手动检查"
+                             : residue < 0
+                                 ? "；列目录失败，无法确认半成品残留，请手动检查"
+                                 : "");
+                }
             }
             int found = resent ? verify_created(ROOT_PARENT, resent, "swizard-probe.txt",
                                                 (uint64_t)size_v2) : 0;
             if (resent) root_file_id = resent;
             record("g. 同名覆盖（先删再发）", found, t,
-                   "%s；先删再发%s，回查新大小 %ld %s",
-                   direct_note, resent ? "成功" : "失败", size_v2,
+                   "%s；先删再发%s%s，回查新大小 %ld %s",
+                   direct_note, resent ? "成功" : "失败", resend_note, size_v2,
                    found ? "相符" : "不符/没找到");
         }
     }
@@ -576,9 +706,14 @@ int main(void) {
     t = now_sec();
     int renamed = 0;
     {
+        int renamed_state = root_file_id
+            ? name_exists(ROOT_PARENT, "swizard-probe-renamed.txt") : 0;
         if (!root_file_id) {
             record("h. rename 试探", -1, t, "没有可改名的探针文件，跳过");
-        } else if (name_exists(ROOT_PARENT, "swizard-probe-renamed.txt")) {
+        } else if (renamed_state < 0) {
+            record("h. rename 试探", -1, t,
+                   "列 SD 根目录失败（见错误栈），无法预检改名目标，跳过");
+        } else if (renamed_state > 0) {
             /* 改名目标已有同名条目：疑似用户文件，不改名覆盖它。 */
             record("h. rename 试探", -1, t,
                    "SD 根目录已有 swizard-probe-renamed.txt，未动它；请手动确认后重跑");
@@ -637,20 +772,35 @@ int main(void) {
             attempted++;
             cleaned += delete_id(root_file_id, renamed ? "swizard-probe-renamed.txt" : "swizard-probe.txt");
         }
-        /* 回查无残留：d 步预检已保证探针名创建前不存在，残留即本次的；
-         * inside.txt / cheat 只在本步删过本次 id 时才查。 */
-        LIBMTP_file_t *root = list_dir(ROOT_PARENT);
-        int residue = 0;
-        if (find_entry(root, "swizard-probe.txt", -1)) residue++;
-        if (find_entry(root, "swizard-probe-renamed.txt", -1)) residue++;
-        if (probe_dir_created && find_entry(root, "swizard-probe-dir", -1)) residue++;
-        free_list(root);
-        if (probe_dir_file_id && probe_dir_id &&
-            name_exists(probe_dir_id, "inside.txt")) residue++;
-        if (cheat_file_id && cheat_layer_ids[3] &&
-            name_exists(cheat_layer_ids[3], "swizard-probe-cheat.txt")) residue++;
-        record("i. 清理探针文件与目录", attempted == cleaned && residue == 0, t,
-               "删除 %d/%d，根目录残留 %d 项", cleaned, attempted, residue);
+        /* 回查无残留，不以拿到 id 为前提：上传失败的半成品
+         * id 未知，靠同名回查才发现得了。d 步预检已保证
+         * 探针名创建前不存在，残留即本次的；inside.txt /
+         * cheat 预检时已有或看不清的已标记不算残留。
+         * 列举失败算残留未知，该步判失败并提示手动检查，
+         * 绝不当无残留报 PASS。 */
+        int residue = 0, residue_unknown = 0;
+        int states[4];
+        states[0] = name_exists(ROOT_PARENT, "swizard-probe.txt");
+        states[1] = name_exists(ROOT_PARENT, "swizard-probe-renamed.txt");
+        states[2] = probe_dir_created
+            ? name_exists(ROOT_PARENT, "swizard-probe-dir") : 0;
+        states[3] = (probe_dir_id && !inside_not_ours)
+            ? name_exists(probe_dir_id, "inside.txt") : 0;
+        for (int i = 0; i < 4; i++) {
+            if (states[i] > 0) residue++;
+            else if (states[i] < 0) residue_unknown++;
+        }
+        if (cheat_layer_ids[3] && !cheat_not_ours) {
+            int cheat_residue = name_exists(cheat_layer_ids[3],
+                                            "swizard-probe-cheat.txt");
+            if (cheat_residue > 0) residue++;
+            else if (cheat_residue < 0) residue_unknown++;
+        }
+        record("i. 清理探针文件与目录",
+               attempted == cleaned && residue == 0 && residue_unknown == 0, t,
+               "删除 %d/%d，残留 %d 项%s", cleaned, attempted, residue,
+               residue_unknown
+                   ? "，另有列目录失败无法确认残留，请手动检查" : "");
     }
 
     /* ---- j. 中文文件名全链路 ---- */
@@ -659,15 +809,25 @@ int main(void) {
         long size = write_local(src_fd, content_v1);
         const char *zh_name = "探针测试.txt";
         uint32_t id = 0;
+        int zh_state = size < 0 ? 0 : name_exists(ROOT_PARENT, zh_name);
         if (size < 0) {
             record("j. 中文文件名上传/列出/删除", 0, t, "写本地暂存文件失败，跳过上传");
-        } else if (name_exists(ROOT_PARENT, zh_name)) {
+        } else if (zh_state < 0) {
+            record("j. 中文文件名上传/列出/删除", -1, t,
+                   "列 SD 根目录失败（见错误栈），无法预检 探针测试.txt，跳过");
+        } else if (zh_state > 0) {
             /* 同名条目已在卡上：疑似用户文件，不覆盖不删除。 */
             record("j. 中文文件名上传/列出/删除", -1, t,
                    "SD 根目录已有 探针测试.txt，未动它；请手动确认后重跑");
         } else if (!(id = upload_file(src_fd, zh_name, ROOT_PARENT, (uint64_t)size))) {
-            record("j. 中文文件名上传/列出/删除", 0, t, "中文名上传失败：%s",
-                   dump_errorstack("upload_zh"));
+            char err[512];
+            snprintf(err, sizeof(err), "%s", dump_errorstack("upload_zh"));
+            int residue = name_exists(ROOT_PARENT, zh_name);
+            record("j. 中文文件名上传/列出/删除", 0, t,
+                   "中文名上传失败：%s%s", err,
+                   residue > 0 ? "；探针测试.txt 已出现（可能半成品），未按名删除，请手动检查"
+                   : residue < 0 ? "；列目录失败，无法确认半成品残留，请手动检查"
+                   : "");
         } else {
             /* 只认本次创建的 id 已按中文名列出，删除也只删这个 id */
             int listed = verify_created(ROOT_PARENT, id, zh_name, (uint64_t)size);

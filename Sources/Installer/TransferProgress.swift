@@ -33,10 +33,22 @@ public final class TransferProgress: @unchecked Sendable {
         let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
         let remaining = totalBytes > totalTransferred
             ? totalBytes - totalTransferred : 0
-        return speedCalculator.currentStats(
+        let stats = speedCalculator.currentStats(
             totalBytes: totalTransferred,
             remainingBytes: remaining,
             at: date
+        )
+        // 冻结（数据传完等收尾）后不再传输：瞬时速度归零、
+        // ETA 消失。覆盖率未满（如 92%）时冻结时刻钳住了
+        // 统计时间，停滞判定永远触发不了，不在这里清掉
+        // 就会冻着旧瞬时速度与 ETA 像还在传。平均速度与
+        // 用时保留冻结值。
+        guard transferFinishedAt != nil else { return stats }
+        return TransferStats(
+            bytesPerSecond: 0,
+            averageBytesPerSecond: stats.averageBytesPerSecond,
+            estimatedTimeRemaining: nil,
+            elapsedTime: stats.elapsedTime
         )
     }
 

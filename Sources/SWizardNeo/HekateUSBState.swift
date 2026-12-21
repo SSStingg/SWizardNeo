@@ -340,6 +340,10 @@ final class HekateUSBState {
         var installBytes: UInt64
         /// 金手指合并时因旧文件已存在而跳过的新文件数。
         var skippedContentsCount: Int
+        /// 预览生成时绑定的写纪元：之后任何写操作开始/完成
+        /// 纪元都会变，确认时对不上就作废预览，绝不拿
+        /// 陈旧清单删新文件。
+        var writeEpoch: Int = 0
     }
 
     var upgradePreview: UpgradePreview?
@@ -449,6 +453,33 @@ final class HekateUSBState {
     /// 但弹出 SD 卡仍须等它真正收尾（文件句柄关掉）。
     private let writeCounter = InFlightCounter()
     var writeInFlight: Int { writeCounter.current }
+    /// 写纪元：任何语义写操作（拷贝/升级执行/删除/新建/
+    /// 改名）开始与完成各递增一次。删除统计与升级预览
+    /// 捕获它，期间有写开始或完成就作废，防陈旧统计/
+    /// 清单在已被改动的树上执行。
+    private(set) var writeEpoch = 0
+    /// 删除请求代次：连点删除时只有最后一次统计能弹窗，
+    /// 旧统计迟到直接丢弃，不覆盖新弹窗。
+    private var deleteRequestGeneration = 0
+
+    private func noteWriteStarted() {
+        writeEpoch += 1
+        invalidateUpgradePreviewForWrite()
+    }
+
+    private func noteWriteFinished() {
+        writeEpoch += 1
+        invalidateUpgradePreviewForWrite()
+    }
+
+    /// 写操作开始/完成即作废升级预览：卡上文件已被改动，
+    /// 预览的删除/放入清单随即陈旧。升级执行自身开始时
+    /// 预览已被确认消费（nil），不会误伤。
+    private func invalidateUpgradePreviewForWrite() {
+        guard upgradePreview != nil else { return }
+        cancelUpgradePreview()
+        logHandler(tr("[Hekate USB] 一键升级预览已作废：SD 卡有新的写操作，请重新选择整合包生成预览。"), .warning)
+    }
 
     /// 后台写未收尾闸门：一键升级/拷贝的删除、建目录等阶段
     /// 超时或取消后界面已复位（transfer == nil），但 tracked
@@ -1066,6 +1097,7 @@ final class HekateUSBState {
             return
         }
         let target = prompt.target
+        noteWriteStarted()
         writeCounter.begin()
         Task { [weak self] in
             defer { self?.writeCounter.end() }
@@ -1115,6 +1147,7 @@ final class HekateUSBState {
 
     private func applyNamePrompt(_ result: NamePromptResult,
                                  prompt: NamePrompt) {
+        noteWriteFinished()
         switch result {
         case .success(let message):
             if !message.isEmpty { logHandler(message, .info) }
@@ -1197,22 +1230,27 @@ final class HekateUSBState {
             rejectWithFeedback(tr("未检测到 SD 卡"))
             return
         }
-        // 递归统计放后台：大目录在主线程遍历慢速卷会卡死；
-        // 条目身份与统计同一时刻捕获，确认时逐项核对。
+        // 条目身份在请求时同步捕获（只查所选条目本身，
+        // 不递归）：统计放后台期间条目被替换/写操作改动
+        // 树，靠它与写纪元在弹窗前识别并作废。读不到
+        // 身份也占位空串：确认时对不上就拒绝，不让统计
+        // 后新建的同名条目被旧弹窗删掉。
+        let identities: [String: String] = Dictionary(
+            inVolume.map { ($0.url.path, Self.fileIdentity($0.url) ?? "") },
+            uniquingKeysWith: { first, _ in first })
+        deleteRequestGeneration += 1
+        let generation = deleteRequestGeneration
+        let capturedWriteEpoch = writeEpoch
+        // 递归统计放后台：大目录在主线程遍历慢速卷会卡死。
         Task { [weak self] in
             let prompt = await Self.runBlocking {
                 var files = 0, folders = 0
                 var bytes: UInt64 = 0
-                var identities: [String: String] = [:]
                 for item in inVolume {
                     let stats = Self.stats(of: item.url)
                     files += stats.files
                     folders += stats.folders
                     bytes += stats.bytes
-                    // 读不到身份也占位空串：确认时对不上就拒绝，
-                    // 不让统计后新建的同名条目被旧弹窗删掉。
-                    identities[item.url.path] =
-                        Self.fileIdentity(item.url) ?? ""
                 }
                 return DeletePrompt(
                     items: inVolume, fileCount: files,
@@ -1221,7 +1259,8 @@ final class HekateUSBState {
                     volumeUUID: capturedVolume.volumeUUID,
                     itemIdentities: identities)
             }
-            self?.applyDeletePrompt(prompt)
+            self?.applyDeletePrompt(prompt, generation: generation,
+                                    capturedWriteEpoch: capturedWriteEpoch)
         }
     }
 
@@ -1234,9 +1273,21 @@ final class HekateUSBState {
             volumeUUID: uuid))
     }
 
-    private func applyDeletePrompt(_ prompt: DeletePrompt) {
+    private func applyDeletePrompt(_ prompt: DeletePrompt,
+                                   generation: Int,
+                                   capturedWriteEpoch: Int) {
+        // 连点删除：旧统计已被新请求取代，迟到直接丢弃，
+        // 不覆盖新弹窗、也不报错打扰（新请求还在统计）。
+        guard generation == deleteRequestGeneration else { return }
         // 统计期间状态变了旧弹窗作废，但用户点了删除却没弹窗，
         // 必须界面报错说明，不许静默吞掉。
+        // 统计期间有写操作开始/完成：统计的树已被改动，
+        // 弹窗作废。
+        guard capturedWriteEpoch == writeEpoch else {
+            errorMessage = tr("统计期间 SD 卡文件已被其他写操作改动，删除弹窗已作废，请重新选择要删除的条目。")
+            logHandler(tr("[Hekate USB] 删除统计期间有写操作开始或完成，删除弹窗已作废。"), .warning)
+            return
+        }
         guard transfer == nil else {
             rejectWithFeedback(tr("传输中不能删除，等传输结束再试。"))
             return
@@ -1255,17 +1306,34 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 删除统计完成但 SD 卡卷已变化，删除弹窗已作废。"), .warning)
             return
         }
+        // 统计期间条目身份变了（被替换/已消失/同路径换卡）：
+        // 统计数字与所见条目已对不上，弹窗作废。
+        for item in prompt.items {
+            let captured = prompt.itemIdentities[item.url.path] ?? ""
+            if (Self.fileIdentity(item.url) ?? "") != captured {
+                errorMessage = tr("所选条目已变化，删除弹窗已作废，请重新选择要删除的条目。")
+                logHandler(trf("[Hekate USB] 删除统计期间条目「{0}」身份已变化，删除弹窗已作废。", item.name), .warning)
+                return
+            }
+        }
         deletePrompt = prompt
     }
 
-    func cancelDeletePrompt() { deletePrompt = nil }
+    func cancelDeletePrompt() {
+        deletePrompt = nil
+        // 统计中的请求一并作废，迟到结果不复活弹窗。
+        deleteRequestGeneration += 1
+    }
 
     func confirmDelete() {
         guard let prompt = deletePrompt else { return }
-        deletePrompt = nil
-        // 确认时再查卷身份：弹窗挂着期间换卡绝不删新卡同路径条目。
+        // 确认时再查卷身份：弹窗挂着期间换卡绝不删新卡
+        // 同路径条目，弹窗作废。只有卷变才作废弹窗；
+        // 忙（传输/弹出/后台写未收尾）只是暂时不能删，
+        // 保留弹窗，忙完可直接再确认，不用重新统计。
         guard isCapturedVolumeCurrent(url: prompt.volumeURL,
                                       uuid: prompt.volumeUUID) else {
+            deletePrompt = nil
             errorMessage = tr("SD 卡卷已变化，已取消删除。")
             logHandler(tr("[Hekate USB] 删除被拒绝：SD 卡卷已变化。"), .warning)
             return
@@ -1279,9 +1347,12 @@ final class HekateUSBState {
         }
         if rejectIfWriteInFlight(tr("删除")) { return }
         guard let volumeURL = volume?.url else {
+            deletePrompt = nil
             rejectWithFeedback(tr("未检测到 SD 卡"))
             return
         }
+        deletePrompt = nil
+        noteWriteStarted()
         let items = prompt.items
         let identities = prompt.itemIdentities
         // 递归删除放后台，主线程不堵慢速卷；计入 writeInFlight，
@@ -1320,6 +1391,7 @@ final class HekateUSBState {
 
     private func applyDeleteResult(
         failed: [(name: String, reason: String)], count: Int) {
+        noteWriteFinished()
         if failed.isEmpty {
             logHandler(trf("[Hekate USB] 已删除 {0} 项。", count), .info)
         } else {
@@ -1474,6 +1546,11 @@ final class HekateUSBState {
     /// 迟到的停止不误杀新队列。先摘 continuation 再 resume，
     /// 被唤醒的操作立刻再问下一个冲突也不会被误清。
     func resolveConflict(_ decision: ConflictDecision, generation: Int?) {
+        // 没有冲突弹窗时取消传输也会走到这里：无事发生，
+        // 不打「忽略迟到决议」的误报日志。
+        guard conflictPrompt != nil || conflictContinuation != nil else {
+            return
+        }
         guard generation == conflictPromptGeneration else {
             logHandler(tr("[Hekate USB] 忽略迟到的冲突决议：弹窗已属于新一轮传输。"), .warning)
             return
@@ -1492,6 +1569,10 @@ final class HekateUSBState {
     }
 
     func resolveReplaceDirectory(confirmed: Bool, generation: Int?) {
+        guard replaceDirectoryPrompt != nil
+                || replaceDirectoryContinuation != nil else {
+            return
+        }
         guard generation == replaceDirectoryPromptGeneration else {
             logHandler(tr("[Hekate USB] 忽略迟到的替换目录决议：弹窗已属于新一轮传输。"), .warning)
             return
@@ -1534,29 +1615,30 @@ final class HekateUSBState {
     /// （删旧文件时会把整合包本身删掉）。
     func prepareUpgrade(packURL: URL) async {
         logHandler(trf("[Hekate USB] 收到一键升级请求：整合包「{0}」。", packURL.lastPathComponent), .info)
+        // 选了新整合包即作废旧预览：无论本次准备成功、
+        // 失败还是忙时被拒，旧清单都不能留着被误确认。
+        let hadPreview = upgradePreview != nil
+        cancelUpgradePreview()
+        let discardedNote = hadPreview
+            ? tr("一键升级预览已作废，请重新选择整合包。") : ""
         guard let volume else {
-            errorMessage = tr("SD 卡未挂载，无法一键升级。")
-            logHandler(tr("[Hekate USB] 一键升级中止：SD 卡未挂载。"), .error)
+            errorMessage = tr("SD 卡未挂载，无法一键升级。") + discardedNote
+            logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .error)
             return
         }
         guard transfer == nil, !isEjecting else {
             // 忙时旧预览同样作废：忙的这段时间卡上文件在变，
             // 保留的清单会变陈旧（与确认时忙同一口径）。
-            let hadPreview = upgradePreview != nil
-            cancelUpgradePreview()
             errorMessage = (isEjecting
                 ? tr("正在弹出 SD 卡，不能一键升级。")
                 : tr("已有传输在进行，等它结束再一键升级。"))
-                + (hadPreview
-                    ? tr("一键升级预览已作废，忙完后请重新选择整合包。") : "")
+                + discardedNote
             logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .warning)
             return
         }
         if rejectIfWriteInFlight(tr("一键升级")) {
-            if upgradePreview != nil {
-                cancelUpgradePreview()
-                errorMessage = (errorMessage ?? "")
-                    + tr("一键升级预览已作废，忙完后请重新选择整合包。")
+            if hadPreview {
+                errorMessage = (errorMessage ?? "") + discardedNote
             }
             return
         }
@@ -1583,16 +1665,18 @@ final class HekateUSBState {
         cancelRequested = false
         activeCancelFlag = nil
         if let error = result.error {
-            errorMessage = error
-            logHandler(trf("[Hekate USB] 一键升级中止：{0}", error), .error)
+            // 准备失败旧预览已在入口作废，不留陈旧清单。
+            errorMessage = error + discardedNote
+            logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .error)
             return
         }
         guard var preview = result.preview else {
-            errorMessage = tr("整合包检查失败，未做任何改动。")
-            logHandler(tr("[Hekate USB] 一键升级中止：检查无结果。"), .error)
+            errorMessage = tr("整合包检查失败，未做任何改动。") + discardedNote
+            logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .error)
             return
         }
         preview.volumeUUID = volume.volumeUUID
+        preview.writeEpoch = writeEpoch
         pendingUpgradeJobs = result.jobs
         pendingUpgradeDirectories = result.directories
         pendingUpgradeDeleteURLs = result.deleteURLs
@@ -1612,7 +1696,7 @@ final class HekateUSBState {
     /// 防同挂载路径的新卡被旧预览/旧弹窗误删。
     private func clearPendingPrompts() {
         cancelUpgradePreview()
-        deletePrompt = nil
+        cancelDeletePrompt()
         namePrompt = nil
         ejectConfirmPrompt = false
         // 冲突/替换目录弹窗挂着 continuation，只清弹窗会让
@@ -1622,7 +1706,13 @@ final class HekateUSBState {
     }
 
     func requestUpgradeConfirm() {
-        guard upgradePreview != nil else { return }
+        guard let preview = upgradePreview else { return }
+        guard preview.writeEpoch == writeEpoch else {
+            cancelUpgradePreview()
+            errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")
+            logHandler(tr("[Hekate USB] 一键升级预览写纪元对不上，已作废。"), .warning)
+            return
+        }
         upgradeConfirmPrompt = true
     }
 
@@ -1643,6 +1733,12 @@ final class HekateUSBState {
     func confirmUpgrade() async {
         guard let preview = upgradePreview else { return }
         upgradeConfirmPrompt = false
+        guard preview.writeEpoch == writeEpoch else {
+            cancelUpgradePreview()
+            errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")
+            logHandler(tr("[Hekate USB] 一键升级预览写纪元对不上，已作废，未删任何文件。"), .warning)
+            return
+        }
         upgradePreview = nil
         await executeUpgrade(preview)
     }
@@ -1833,6 +1929,14 @@ final class HekateUSBState {
         let jobs = pendingUpgradeJobs
         let directories = pendingUpgradeDirectories
         let deleteURLs = pendingUpgradeDeleteURLs
+        guard preview.writeEpoch == writeEpoch else {
+            pendingUpgradeJobs = []
+            pendingUpgradeDirectories = []
+            pendingUpgradeDeleteURLs = []
+            errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")
+            logHandler(tr("[Hekate USB] 一键升级中止：预览写纪元对不上，未删任何文件。"), .error)
+            return
+        }
         guard let volume, volume.url == preview.volumeURL,
               preview.volumeUUID == nil || volume.volumeUUID == preview.volumeUUID else {
             // 卷已变：清单指向旧卡，必须清掉防误用。
@@ -1871,6 +1975,8 @@ final class HekateUSBState {
         selection = []
         transferGeneration += 1
         let generation = transferGeneration
+        noteWriteStarted()
+        defer { noteWriteFinished() }
         writeCounter.begin()
         defer { writeCounter.end() }
         let cancelFlag = TransferCancelFlag()
@@ -2092,6 +2198,8 @@ final class HekateUSBState {
             return
         }
         logHandler(trf("[Hekate USB] 准备{0}：{1} 项到 {2}。", title, sources.count, destination.path), .info)
+        noteWriteStarted()
+        defer { noteWriteFinished() }
         // 先占住传输状态再做任何磁盘检查：预检/收集都要碰慢速卷，
         // 占位前无进度无日志，慢了就像文件拖进去没了。
         // 单文件不显示「统计」：直接进拷贝，统计只算源大小。
@@ -2688,9 +2796,12 @@ final class HekateUSBState {
                     try writer.write(contentsOf: data)
                     onChunk(UInt64(data.count))
                 }
-                // mtime 在 sync 前落好，sync 后不再改元数据
+                // mtime 在 sync 前落好，sync 后不再改元数据。
+                // attributesOfItem 不跟随符号链接，源是链接时
+                // 取到的是链接自身 mtime；内容拷的是目标，
+                // mtime 也须解析到目标再取。
                 if let modified = (try? FileManager.default.attributesOfItem(
-                    atPath: source.path))?[.modificationDate] {
+                    atPath: canonicalPath(source)))?[.modificationDate] {
                     try? FileManager.default.setAttributes(
                         [.modificationDate: modified],
                         ofItemAtPath: temporary.path)

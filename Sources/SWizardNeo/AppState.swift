@@ -45,6 +45,11 @@ struct FTPProfile: Codable, Identifiable, Equatable {
 @MainActor
 final class AppState {
     private static let installHelpDismissedKey = "swizard.installHelp.dismissed"
+    private static let titleModeBoxPermanentlyHiddenKey =
+        "swizard.titleModeBoxPermanentlyHidden"
+    /// 旧版无前缀键，启动时读一次迁移到新键。
+    private static let legacyTitleModeBoxPermanentlyHiddenKey =
+        "titleModeBoxPermanentlyHidden"
     private static let lastFTPAddressKey = "swizard.ftp.lastAddress"
     private static let ftpProfilesKey = "swizard.ftp.profiles"
     private static let selectedFTPProfileKey = "swizard.ftp.selectedProfileID"
@@ -78,6 +83,12 @@ final class AppState {
     let deviceMonitor: USBDeviceMonitor
     var isDeviceConnected = false
     var showInstallHelp: Bool
+    /// 顶部完整高内存模式提示：本次关闭只藏到本次启动
+    /// 结束。状态放 AppState 级，新开窗口不重现（放
+    /// ContentView 的 @State 时每开一个窗口就回来）。
+    private(set) var titleModeBoxHiddenThisLaunch = false
+    /// 永久关闭（持久化，以后不再显示）。
+    private(set) var titleModeBoxPermanentlyHidden = false
     var diagnosticsExportStatusMessage: String?
     /// 安装页拖放智能识别提示（错放文件指路/忽略汇总），
     /// 显示在拖放区上方横幅，用户可关，绝不无声失败。
@@ -87,6 +98,10 @@ final class AppState {
     private let ftpProbe: any FTPReachabilityProbing
     /// FTP 首次连接失败后的自动重试间隔（测试可注入零延迟）。
     private let ftpProbeRetryDelay: Duration
+    /// 单次探测耗时达到此值按超时失败处理、不再重试
+    /// （测试可注入小值）。探测本身上限 10 秒，快速
+    /// 失败（拒绝连接等）远低于此。
+    private let ftpProbeSlowFailureThreshold: TimeInterval
     private let appVersionProvider: any AppVersionProviding
     private let diagnosticsExportRunner: any DiagnosticsExportRunning
 
@@ -100,7 +115,8 @@ final class AppState {
         coordinator: InstallationCoordinator? = nil,
         fileDaemon: (any MTPFileDaemonProtocol)? = nil,
         ftpProbe: any FTPReachabilityProbing = NWFTPReachabilityProbe(),
-        ftpProbeRetryDelay: Duration = .seconds(1.5)
+        ftpProbeRetryDelay: Duration = .seconds(1.5),
+        ftpProbeSlowFailureThreshold: TimeInterval = 9
     ) {
         let flag = _isTransferActive
         let resolvedCoordinator = coordinator ?? InstallationCoordinator()
@@ -119,6 +135,7 @@ final class AppState {
         self.preferences = preferences
         self.ftpProbe = ftpProbe
         self.ftpProbeRetryDelay = ftpProbeRetryDelay
+        self.ftpProbeSlowFailureThreshold = ftpProbeSlowFailureThreshold
         self.appVersionProvider = appVersionProvider
         self.appUpdate = AppUpdateState(
             currentVersion: SemanticVersion.parseLoose(
@@ -133,6 +150,18 @@ final class AppState {
         }
         self.deviceMonitor = USBDeviceMonitor { flag.value }
         self.showInstallHelp = !preferences.bool(forKey: Self.installHelpDismissedKey)
+        // 永久关闭旧键迁移：旧键读一次，命中就写新键，
+        // 之后只认新键。
+        let permanentlyHidden = preferences.bool(
+            forKey: Self.titleModeBoxPermanentlyHiddenKey)
+        let legacyPermanentlyHidden = preferences.bool(
+            forKey: Self.legacyTitleModeBoxPermanentlyHiddenKey)
+        self.titleModeBoxPermanentlyHidden =
+            permanentlyHidden || legacyPermanentlyHidden
+        if legacyPermanentlyHidden, !permanentlyHidden {
+            preferences.set(true,
+                            forKey: Self.titleModeBoxPermanentlyHiddenKey)
+        }
 
         // 恢复 FTP 设备档案；没有档案时把旧的单地址迁移成一个档案
         if let data = preferences.data(forKey: Self.ftpProfilesKey),
@@ -348,6 +377,18 @@ final class AppState {
         preferences.set(true, forKey: Self.installHelpDismissedKey)
     }
 
+    /// 本次关闭顶部提示：只藏到本次启动结束，下次打开
+    /// 还会显示，不写偏好。
+    func hideTitleModeBoxThisLaunch() {
+        titleModeBoxHiddenThisLaunch = true
+    }
+
+    /// 永久关闭顶部提示：写入偏好，以后不再显示。
+    func hideTitleModeBoxPermanently() {
+        titleModeBoxPermanentlyHidden = true
+        preferences.set(true, forKey: Self.titleModeBoxPermanentlyHiddenKey)
+    }
+
     // MARK: - Copy Logs
 
     /// Formats all activity log entries as a string and copies to clipboard.
@@ -407,7 +448,7 @@ final class AppState {
     private var ftpProbeGeneration = 0
 
     /// 点「连接」/进 FTP 页/选档案时调用：先查格式，再真连 TCP 探测，
-    /// 失败自动重试 3 次，仍失败才报错等用户手动连接。
+    /// 快速失败自动重试 3 次、超时失败不重试，仍失败才报错等用户手动连接。
     /// 这样 macOS 本地网络权限弹窗在连接阶段就出现，不等首次传输失败；
     /// 「已就绪」也只在真连上后才显示。
     /// forceReprobe：进 FTP 页时即使已连接也复探一次，
@@ -440,16 +481,24 @@ final class AppState {
 
         ftpProbeTask = Task { [weak self] in
             guard let self else { return }
-            // 首次连接失败自动重试 3 次（连首次共探 4 次）：Switch 的 FTP
-            // 服务刚启动、Wi-Fi 刚唤醒时第一次常吃拒绝/超时，给它机会自愈；
-            // 3 次重试仍失败才报错，之后由用户手动再点连接。
+            // 快速失败（拒绝连接等）自动重试 3 次（连首次共探
+            // 4 次）：Switch 的 FTP 服务刚启动、Wi-Fi 刚唤醒时
+            // 第一次常吃拒绝，给它机会自愈。超时失败不重试：
+            // 单次探测上限 10 秒，FTPProbeResult 不带失败
+            // 分类，按耗时区分——探满约 10 秒才失败的是
+            // 超时（服务没开/不在同一网络），再探 3 次只会
+            // 把报错拖到 4×10+3×1.5=44.5 秒。超时直接报错，
+            // 之后由用户手动再点连接。
             var result: FTPProbeResult?
             for retry in 0...3 {
+                let probeStartedAt = Date()
                 result = await ftpProbe.probe(connection)
+                let probeElapsed = Date().timeIntervalSince(probeStartedAt)
                 // 探测期间地址又被改/重新连接/切模式取消：旧结果作废，不再重试
                 guard generation == ftpProbeGeneration, !Task.isCancelled else { return }
                 if case .reachable = result { break }
-                guard retry < 3 else { break }
+                guard retry < 3,
+                      probeElapsed < ftpProbeSlowFailureThreshold else { break }
                 coordinator.log(
                     trf("[FTP] 连接失败，正在自动重试（{0}/3）…", retry + 1),
                     level: .warning)

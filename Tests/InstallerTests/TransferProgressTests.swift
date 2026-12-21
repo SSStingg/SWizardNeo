@@ -223,3 +223,29 @@ extension TransferProgressTests {
         XCTAssertFalse(progress.isFinished)
     }
 }
+
+extension TransferProgressTests {
+    // 覆盖率 92% 冻结（DBI 传完等收尾、剩余 8% 永不
+    // 请求）：冻结后瞬时速度归零、ETA 消失，不冻着旧
+    // 值像还在传；平均速度与用时保留冻结值。
+    func testFinishTransferAt92PercentClearsInstantSpeedAndETA() {
+        let progress = TransferProgress()
+        progress.register(name: "game.xci", totalBytes: 1000)
+        let start = Date().addingTimeInterval(-10)
+        progress.beginTransfer(at: start)
+        progress.updateProgress(fileName: "game.xci", transferredBytes: 920)
+
+        let moving = progress.stats(at: Date())
+        XCTAssertGreaterThan(moving.bytesPerSecond, 0)
+        XCTAssertNotNil(moving.estimatedTimeRemaining)
+
+        progress.finishTransfer(at: Date())
+        let frozen = progress.stats(at: Date().addingTimeInterval(600))
+        XCTAssertEqual(frozen.bytesPerSecond, 0)
+        XCTAssertNil(frozen.estimatedTimeRemaining)
+        XCTAssertEqual(frozen.elapsedTime, 10, accuracy: 1)
+        XCTAssertEqual(frozen.averageBytesPerSecond, 92, accuracy: 10)
+        XCTAssertEqual(progress.overallStats.bytesPerSecond, 0)
+        XCTAssertNil(progress.overallStats.estimatedTimeRemaining)
+    }
+}

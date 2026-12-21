@@ -33,12 +33,10 @@ struct ContentView: View {
     @State private var showInstalledGames = false
     @State private var ftpProfileNameDraft = ""
     @State private var ftpProfileDialogError: String?
-    /// 顶部完整高内存模式提示：本次关闭只藏到本次启动结束，下次打开还会显示；
-    /// 永久关闭写入偏好，以后不再显示。
-    @State private var titleModeBoxHiddenThisLaunch = false
+    /// 顶部完整高内存模式提示的关闭状态在 AppState 级
+    /// （本次关闭新窗口不重现、永久关闭走偏好），这里
+    /// 只留弹窗开关。
     @State private var showTitleModeCloseDialog = false
-    @AppStorage("titleModeBoxPermanentlyHidden")
-    private var titleModeBoxPermanentlyHidden = false
 
     /// MTP 模式直接是文件管理（拖游戏包到 5/6 安装入口即可装），
     /// Hekate USB 是 SD 卡本地文件管理，DBIbackend / FTP 模式是安装页。
@@ -54,8 +52,8 @@ struct ContentView: View {
         VStack(spacing: 0) {
             appHeader
             if appState.coordinator.transportMode != .hekateUSB,
-               !titleModeBoxHiddenThisLaunch,
-               !titleModeBoxPermanentlyHidden {
+               !appState.titleModeBoxHiddenThisLaunch,
+               !appState.titleModeBoxPermanentlyHidden {
                 TitleModeBox {
                     showTitleModeCloseDialog = true
                 }
@@ -156,9 +154,9 @@ struct ContentView: View {
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
                    value: showTitleModeCloseDialog)
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
-                   value: titleModeBoxHiddenThisLaunch)
+                   value: appState.titleModeBoxHiddenThisLaunch)
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
-                   value: titleModeBoxPermanentlyHidden)
+                   value: appState.titleModeBoxPermanentlyHidden)
     }
 
     /// 传输中切换拦截：居中弹窗，确认才断开传输切换，取消留在原页。
@@ -263,6 +261,7 @@ struct ContentView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
+                    .keyboardShortcut(.cancelAction)
                     .help(Text(tr("关闭")))
                     .accessibilityLabel(Text(tr("关闭")))
                 }
@@ -280,7 +279,7 @@ struct ContentView: View {
                                 in: RoundedRectangle(cornerRadius: 10))
                 VStack(spacing: 10) {
                     Button {
-                        titleModeBoxHiddenThisLaunch = true
+                        appState.hideTitleModeBoxThisLaunch()
                         showTitleModeCloseDialog = false
                     } label: {
                         Text(dbiTitleModeCloseOnce)
@@ -291,7 +290,7 @@ struct ContentView: View {
                     .tint(.orange)
                     .controlSize(.large)
                     Button {
-                        titleModeBoxPermanentlyHidden = true
+                        appState.hideTitleModeBoxPermanently()
                         showTitleModeCloseDialog = false
                     } label: {
                         Text(dbiTitleModeCloseForever)
@@ -313,6 +312,9 @@ struct ContentView: View {
             )
             .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
             .transition(.scale(scale: 0.94).combined(with: .opacity))
+        }
+        .onExitCommand {
+            showTitleModeCloseDialog = false
         }
     }
 

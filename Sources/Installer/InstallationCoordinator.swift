@@ -99,7 +99,6 @@ public final class InstallationCoordinator {
     private static let dbiFinishingSilence: TimeInterval = 3
     /// DBI 最后一块数据到达时刻（收尾判定与冻结统计用）。
     private var lastDBIChunkAt: Date?
-    private var dbiFinishingWatchdog: Task<Void, Never>?
     private var dbiFinishingWatchdogGeneration: Int?
     /// 收尾提示本轮只记一次（静默/请求交替不刷日志）。
     private var dbiFinishingLogged = false
@@ -125,6 +124,46 @@ public final class InstallationCoordinator {
         self.sessionDelegateAdapter = adapter
         self.session = DBISession()
         self.session.delegate = adapter
+    }
+
+    private static let supportedExtensions: Set<String> = [
+        "nsp", "nsz", "xci", "xcz",
+    ]
+
+    /// 队列安装顺序档位，只看文件名、不解析包内票据：
+    /// XCI/XCZ 本体最前，其次无更新/DLC 标记的本体，
+    /// 再 [UPD]/标题 ID 以 800 结尾的更新，DLC 最后。
+    /// 只排序不预跳：疑似重复包照样入队先装，装不上
+    /// 再由失败提示说明。
+    public nonisolated static func installOrderRank(fileName: String) -> Int {
+        let name = fileName.lowercased()
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        if ext == "xci" || ext == "xcz" { return 0 }
+        // 方括号里的 16 位十六进制标题 ID：尾三位 000 本体、
+        // 800 更新、其余（001、002…）是 DLC。
+        var bracketTitleSuffix: String?
+        var rest = Substring(name)
+        while let open = rest.firstIndex(of: "["),
+              let close = rest[open...].firstIndex(of: "]") {
+            let inside = rest[rest.index(after: open)..<close]
+            if inside.count == 16,
+               inside.allSatisfy({ $0.isHexDigit }) {
+                bracketTitleSuffix = String(inside.suffix(3))
+                break
+            }
+            rest = rest[rest.index(after: close)...]
+        }
+        if name.contains("[dlc]")
+            || (bracketTitleSuffix != nil
+                && bracketTitleSuffix != "000"
+                && bracketTitleSuffix != "800") {
+            return 3
+        }
+        if name.contains("[upd]") || name.contains("[update]")
+            || bracketTitleSuffix == "800" {
+            return 2
+        }
+        return 1
     }
 
     /// 入队结果：实际新增 / 同名等原因跳过 / 传输中整批未入。
@@ -156,9 +195,10 @@ public final class InstallationCoordinator {
             let exists = FileManager.default.fileExists(
                 atPath: url.path, isDirectory: &isDirectory)
             guard exists, !isDirectory.boolValue,
-                  ["nsp", "nsz", "xci", "xcz"]
+                  Self.supportedExtensions
                     .contains(url.pathExtension.lowercased()) else {
                 log(trf("「{0}」不是游戏包，已忽略。", name), level: .warning)
+                result.skippedNames.append(name)
                 continue
             }
             // FileServer keys by name, so a second file with the same name can't be served.
@@ -175,6 +215,21 @@ public final class InstallationCoordinator {
         }
 
         if !result.added.isEmpty {
+            // 整队按本体→更新→DLC 稳定排序：分批拖入时
+            // 后拖的本体也排到先拖的更新/DLC 前面，同档
+            // 保持原相对顺序。进度行与队列同步重排。
+            queuedURLs.sort {
+                Self.installOrderRank(fileName: $0.lastPathComponent)
+                    < Self.installOrderRank(fileName: $1.lastPathComponent)
+            }
+            progress.files.sort {
+                Self.installOrderRank(fileName: $0.name)
+                    < Self.installOrderRank(fileName: $1.name)
+            }
+            result.added.sort {
+                Self.installOrderRank(fileName: $0.lastPathComponent)
+                    < Self.installOrderRank(fileName: $1.lastPathComponent)
+            }
             log(trf("已加入队列 {0} 个文件", result.added.count))
         }
         return result
@@ -513,7 +568,7 @@ public final class InstallationCoordinator {
         guard runningMode == .dbiBackend,
               dbiFinishingWatchdogGeneration != generation else { return }
         dbiFinishingWatchdogGeneration = generation
-        dbiFinishingWatchdog = Task { [weak self] in
+        Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, generation == self.installGeneration,
@@ -538,7 +593,6 @@ public final class InstallationCoordinator {
             }
             if let self,
                self.dbiFinishingWatchdogGeneration == generation {
-                self.dbiFinishingWatchdog = nil
                 self.dbiFinishingWatchdogGeneration = nil
             }
         }

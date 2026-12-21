@@ -512,11 +512,89 @@ final class InstallationCoordinatorTests: XCTestCase {
         let second = b.appendingPathComponent("update.nsp")
         try Data(repeating: 0, count: 10).write(to: first)
         try Data(repeating: 0, count: 10).write(to: second)
-        // 同名包第二个跳过并回报，队列只一行；文件夹不入队
+        // 同名包第二个跳过并回报，队列只一行；文件夹不
+        // 入队，非同名拒绝同样进 skippedNames 回报，
+        // 不能无声丢弃。
         let result = coordinator.queueFiles([first, second, root])
         XCTAssertEqual(result.added, [first])
-        XCTAssertEqual(result.skippedNames, ["update.nsp"])
+        XCTAssertEqual(result.skippedNames,
+                       ["update.nsp", root.lastPathComponent])
         XCTAssertEqual(coordinator.progress.files.map(\.name), ["update.nsp"])
+    }
+
+    @MainActor
+    func testQueueFilesNonPackageAndMissingReportedSkipped() throws {
+        let coordinator = InstallationCoordinator(transport: IdleMockTransport())
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let readme = root.appendingPathComponent("readme.txt")
+        try Data(repeating: 0, count: 10).write(to: readme)
+        let missing = root.appendingPathComponent("missing.nsp")
+
+        let result = coordinator.queueFiles([readme, missing])
+
+        XCTAssertTrue(result.added.isEmpty)
+        XCTAssertEqual(result.skippedNames, ["readme.txt", "missing.nsp"])
+        XCTAssertTrue(coordinator.progress.files.isEmpty)
+    }
+
+    // 队列本体→更新→DLC：XCI 最前、无标记本体其次、
+    // [UPD]/800 更新再后、DLC 最后；分批拖入也整队
+    // 重排，后拖的本体排到先拖的 DLC 前面。只排序，
+    // 疑似重复包不预跳、照样入队。
+    @MainActor
+    func testQueueFilesOrdersBaseUpdateDLC() throws {
+        let coordinator = InstallationCoordinator(transport: IdleMockTransport())
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func make(_ name: String) throws -> URL {
+            let url = root.appendingPathComponent(name)
+            try Data(repeating: 0, count: 10).write(to: url)
+            return url
+        }
+        let dlc = try make("Game [0100000000001001][DLC].nsp")
+        let update = try make("Game [0100000000001800][UPD].nsz")
+        let baseNSP = try make("Game [0100000000001000].nsp")
+        let baseXCI = try make("Game.xci")
+
+        let first = coordinator.queueFiles([dlc, update])
+        XCTAssertEqual(first.added.map(\.lastPathComponent),
+                       [update.lastPathComponent, dlc.lastPathComponent])
+        let second = coordinator.queueFiles([baseNSP, baseXCI])
+        XCTAssertEqual(second.added.map(\.lastPathComponent),
+                       [baseXCI.lastPathComponent, baseNSP.lastPathComponent])
+        XCTAssertEqual(coordinator.progress.files.map(\.name), [
+            baseXCI.lastPathComponent,
+            baseNSP.lastPathComponent,
+            update.lastPathComponent,
+            dlc.lastPathComponent,
+        ])
+    }
+
+    func testInstallOrderRankByFileName() {
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(fileName: "Game.xci"), 0)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(fileName: "Game.XCZ"), 0)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(
+                fileName: "Game [0100000000001000].nsp"), 1)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(
+                fileName: "Game [UPD].nsz"), 2)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(
+                fileName: "Game [0100000000001800].nsz"), 2)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(
+                fileName: "Game [DLC].nsp"), 3)
+        XCTAssertEqual(
+            InstallationCoordinator.installOrderRank(
+                fileName: "Game [0100000000001002].nsp"), 3)
     }
 
     // MARK: - Helpers

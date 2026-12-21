@@ -63,13 +63,30 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     /// 守护进程代次：quit/start 后递增，排队中的旧请求凭它作废，
     /// 绝不把旧命令写进新守护进程的 socket。
     private var daemonGeneration = 0
+    /// 延迟清理探活链登记键（代次+目录，防同一保留目录
+    /// 重复挂链、重复探活；同代次换了新目录不误挡新链）。
+    private var retainedCleanupKey: String?
+    /// 同 token 重连窗口（秒）：盖过取消恢复链最坏时限。
+    private let reconnectWindow: TimeInterval
 
     public var onDeviceGone: (@Sendable (String) -> Void)? {
         get { lock.withLock { deviceGoneHandler } }
         set { lock.withLock { deviceGoneHandler = newValue } }
     }
 
-    public init() {}
+    public init() {
+        reconnectWindow = 75
+    }
+
+    /// 内部构造：注入已保留的守护进程工作目录/token（断开后
+    /// 免密重连的同一状态），供测试用假 socket 验证 quit 保留
+    /// 与重连行为，不经提权启动真守护进程。
+    init(retainedBaseDirectory: URL?, token: String,
+         reconnectWindow: TimeInterval = 75) {
+        baseDirectory = retainedBaseDirectory
+        self.token = token
+        self.reconnectWindow = reconnectWindow
+    }
 
     public var isRunning: Bool {
         lock.withLock { fd >= 0 }
@@ -120,7 +137,9 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         guard lock.withLock({ daemonGeneration }) == generation else {
             throw CancellationError()
         }
-        cleanupAfterFailure()
+        // reconnect 返回 unavailable 即已证明旧守护进程已死
+        // （或根本没有保留目录）：这时才可删旧目录全新启动。
+        cleanupAfterFailure(provenDead: true)
 
         let fileManager = FileManager.default
         let base = URL(fileURLWithPath: "/private/tmp")
@@ -288,8 +307,22 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     /// 秒大于断开宽限 30 秒：空闲活进程被探活连接重置宽限
     /// 后也会在下次探活前自行退出，不会被探活续命不死。
     private func scheduleRetainedCleanup(base: URL, generation: Int) {
+        let key = "\(generation)|\(base.path)"
+        let shouldSchedule = lock.withLock { () -> Bool in
+            guard retainedCleanupKey != key else { return false }
+            retainedCleanupKey = key
+            return true
+        }
+        guard shouldSchedule else { return }
         DispatchQueue.global().asyncAfter(deadline: .now() + 40) { [weak self] in
             guard let self else { return }
+            // 本链到时先摘登记，重排同代次才挂得上；新代次的
+            // 链已登记时不误摘它的登记。
+            self.lock.withLock {
+                if self.retainedCleanupKey == key {
+                    self.retainedCleanupKey = nil
+                }
+            }
             let state = self.lock.withLock { () -> (current: Bool, starting: Bool) in
                 (self.fd < 0 && self.daemonGeneration == generation
                     && self.baseDirectory == base,
@@ -353,16 +386,33 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         onLog: @escaping @Sendable (String) -> Void
     ) async -> ReconnectOutcome {
         let retained = lock.withLock { () -> (base: URL, token: String)? in
-            guard fd < 0, let baseDirectory, !token.isEmpty else { return nil }
+            guard fd < 0, let baseDirectory else { return nil }
             return (baseDirectory, token)
         }
         guard let retained else { return .unavailable }
+        if retained.token.isEmpty {
+            // 有保留目录却无 token：无法 HELLO 重连，但守护
+            // 进程可能还活着，绝不凭 token 缺失就删目录全新
+            // 拉第二个。探活证明已死才 unavailable，未证明
+            // 已死回 BUSY 并挂延迟清理探活回收。
+            let probe = Self.connectUnixSocketDetailed(
+                path: retained.base.appendingPathComponent("mtpd.sock").path)
+            if probe.fd >= 0 { close(probe.fd) }
+            if Self.isDaemonGone(connectError: probe.error) {
+                return .unavailable
+            }
+            scheduleRetainedCleanup(base: retained.base, generation: generation)
+            return .aliveBusy(MTPDaemonError(
+                code: "BUSY",
+                message: tr("旧守护进程可能仍在运行，已保留其工作目录、未启动第二个守护进程。请稍后重试连接。")))
+        }
         onLog(tr("正在自动重新连接…"))
         let socketPath = retained.base.appendingPathComponent("mtpd.sock").path
-        let deadline = Date().addingTimeInterval(75)
+        let deadline = Date().addingTimeInterval(reconnectWindow)
         var loggedWaiting = false
         while true {
-            guard lock.withLock({ daemonGeneration }) == generation else {
+            if Task.isCancelled
+                || lock.withLock({ daemonGeneration }) != generation {
                 return .cancelled
             }
             let attempt = Self.connectUnixSocketDetailed(path: socketPath)
@@ -372,19 +422,21 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
                 }
                 // 连不上但不证明已死（backlog 满/权限等）：
                 // 当活着忙重试，窗口耗尽保留 base 报错。
-                if Date() >= deadline {
-                    return lock.withLock({ daemonGeneration }) == generation
-                        ? Self.aliveBusyOutcome() : .cancelled
-                }
-                if !loggedWaiting {
-                    loggedWaiting = true
-                    onLog(tr("旧守护进程仍在恢复中，等待其收尾…"))
-                }
-                try? await Task.sleep(for: .milliseconds(500))
+                let wait = await waitBeforeReconnectRetry(
+                    deadline: deadline, generation: generation,
+                    loggedWaiting: loggedWaiting, onLog: onLog)
+                loggedWaiting = wait.loggedWaiting
+                if let outcome = wait.outcome { return outcome }
                 continue
             }
             let connectedFD = attempt.fd
-            switch await helloOnReconnect(fd: connectedFD, token: retained.token) {
+            let hello = await helloOnReconnect(
+                fd: connectedFD, token: retained.token, deadline: deadline)
+            if Task.isCancelled {
+                close(connectedFD)
+                return .cancelled
+            }
+            switch hello {
             case .authenticated:
                 let published = lock.withLock { () -> Bool in
                     guard daemonGeneration == generation, fd < 0,
@@ -402,21 +454,83 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
                 return .reconnected
             case .busy, .unresponsive:
                 close(connectedFD)
-                if Date() >= deadline {
-                    return lock.withLock({ daemonGeneration }) == generation
-                        ? Self.aliveBusyOutcome() : .cancelled
-                }
-                if !loggedWaiting {
-                    loggedWaiting = true
-                    onLog(tr("旧守护进程仍在恢复中，等待其收尾…"))
-                }
-                try? await Task.sleep(for: .milliseconds(500))
+                let wait = await waitBeforeReconnectRetry(
+                    deadline: deadline, generation: generation,
+                    loggedWaiting: loggedWaiting, onLog: onLog)
+                loggedWaiting = wait.loggedWaiting
+                if let outcome = wait.outcome { return outcome }
                 continue
+            case .deviceGone(let message):
+                // HELLO 期间守护进程明确报告设备消失：不吞成
+                // 超时重试，也不删目录拉第二个。保留 base/
+                // token 挂延迟清理，向上回 NO_DEVICE 让界面
+                // 停在未连接（不重启守护进程、不弹密码），
+                // 设备回来后仍可同 token 免密重连。
+                close(connectedFD)
+                scheduleRetainedCleanup(
+                    base: retained.base, generation: generation)
+                return lock.withLock({ daemonGeneration }) == generation
+                    ? .aliveBusy(MTPDaemonError(
+                        code: "NO_DEVICE",
+                        message: message.isEmpty
+                            ? tr("Switch 已断开 MTP 连接。") : message))
+                    : .cancelled
             case .rejected(let error):
                 close(connectedFD)
+                scheduleRetainedCleanup(
+                    base: retained.base, generation: generation)
                 return lock.withLock({ daemonGeneration }) == generation
                     ? .aliveBusy(error) : .cancelled
             }
+        }
+    }
+
+    /// 重连重试前的统一等待（deadline + sleep 只写一份）：
+    /// 任务取消/代次变化回 cancelled，总时限耗尽回 aliveBusy
+    /// （保留 base 报错，不删目录不拉第二个），否则睡一小段
+    /// 回 nil 表示继续下一轮。睡醒后再查一遍取消与时限，
+    /// 绝不超时后还多连一轮把总窗口拖长。
+    private func waitBeforeReconnectRetry(
+        deadline: Date, generation: Int, loggedWaiting: Bool,
+        onLog: @escaping @Sendable (String) -> Void
+    ) async -> (outcome: ReconnectOutcome?, loggedWaiting: Bool) {
+        var loggedWaiting = loggedWaiting
+        func terminalOutcome() -> ReconnectOutcome? {
+            if Task.isCancelled
+                || self.lock.withLock({ self.daemonGeneration }) != generation {
+                return .cancelled
+            }
+            if Date() >= deadline {
+                self.scheduleRetainedCleanupIfRetained(generation: generation)
+                return PrivilegedMTPDaemonClient.aliveBusyOutcome()
+            }
+            return nil
+        }
+        if let outcome = terminalOutcome() {
+            return (outcome, loggedWaiting)
+        }
+        if !loggedWaiting {
+            loggedWaiting = true
+            onLog(tr("旧守护进程仍在恢复中，等待其收尾…"))
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(500))
+        } catch {
+            return (.cancelled, loggedWaiting)
+        }
+        return (terminalOutcome(), loggedWaiting)
+    }
+
+    /// 窗口耗尽保留报错时确保延迟清理探活链在挂（同代次
+    /// 去重，见 scheduleRetainedCleanup）：守护进程退出后
+    /// 目录终会被回收，不无限保留。
+    private func scheduleRetainedCleanupIfRetained(generation: Int) {
+        let base = lock.withLock { () -> URL? in
+            guard fd < 0, daemonGeneration == generation else { return nil }
+            return baseDirectory
+        }
+        if let base {
+            scheduleRetainedCleanup(base: base, generation: generation)
         }
     }
 
@@ -430,6 +544,10 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
 
     private enum HelloOutcome {
         case authenticated, busy
+        /// 守护进程在 HELLO 期间明确报告设备消失（EVT
+        /// DEVICE_GONE 或 DEVICE_GONE/NO_DEVICE 错误）：
+        /// 不吞、不当超时重试，由上层保留目录回 NO_DEVICE。
+        case deviceGone(String)
         /// 守护进程明确回了错误（AUTH 等）：活着但拒绝本次
         /// 鉴权，保留 base 报错，不重试、不删目录。
         case rejected(MTPDaemonError)
@@ -439,71 +557,108 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         case unresponsive
     }
 
+    /// HELLO 单次接收超时：总时限（deadline）内最多 5 秒，
+    /// 时限已耗尽返回 nil。逐行重算，守护进程持续发日志/
+    /// 无关行也不能把 HELLO 拖过总时限。
+    static func helloReceiveTimeout(deadline: Date,
+                                    now: Date = Date()) -> TimeInterval? {
+        let remaining = deadline.timeIntervalSince(now)
+        guard remaining > 0 else { return nil }
+        return min(5, remaining)
+    }
+
     /// 重连 HELLO 不走 perform：fd 尚未发布，失败不许触发
     /// invalidateConnection 的 deviceGone 回调打断正在进行
     /// 的 connect 代次。读行仍入串行请求队列，leftover 只
     /// 在该队列上读写；先重置 leftover，旧连接残行不串进
-    /// 来。设 5 秒接收超时防守护进程卡死时 start 永久挂
-    /// 住，成功后清掉超时恢复长连接语义。
+    /// 来。总时限由上层 deadline 传入：每行读前按剩余时
+    /// 间重设接收超时，成功后清掉超时恢复长连接语义。
+    /// 任务取消时 shutdown 唤醒阻塞读，不等满接收超时。
     private func helloOnReconnect(
-        fd connectedFD: Int32, token: String
+        fd connectedFD: Int32, token: String, deadline: Date
     ) async -> HelloOutcome {
         let requestID = lock.withLock { () -> UInt64 in
             let id = nextRequestID
             nextRequestID += 1
             return id
         }
-        var timeout = timeval()
-        timeout.tv_sec = 5
-        setsockopt(connectedFD, SOL_SOCKET, SO_RCVTIMEO, &timeout,
-                   socklen_t(MemoryLayout<timeval>.size))
-        let outcome: HelloOutcome = await withCheckedContinuation {
-            (continuation: CheckedContinuation<HelloOutcome, Never>) in
-            requestQueue.async { [weak self] in
-                guard let self else {
-                    continuation.resume(returning: .unresponsive)
-                    return
-                }
-                self.readLeftover = Data()
-                // BUSY 时守护进程先回一行就关连接，HELLO 可能
-                // 写不进去（EPIPE）：写失败不直接判死，继续读
-                // 那行 BUSY 以便上层重试等旧命令收尾。
-                try? self.writeAll(
-                    fd: connectedFD,
-                    text: MTPDaemonCodec.hello(id: requestID, token: token) + "\n")
-                do {
-                    while true {
-                        let line = try self.readLine(fd: connectedFD)
-                        guard let response = MTPDaemonCodec.parse(line: line)
-                        else { continue }
-                        switch response {
-                        case .ok(let id, _) where id == requestID:
-                            continuation.resume(returning: .authenticated)
-                            return
-                        case .error(let id, let code, let message)
-                            where id == requestID || id == 0:
-                            if code == "BUSY" {
-                                continuation.resume(returning: .busy)
-                            } else {
-                                // AUTH 等明确错误回复证明守护进程
-                                // 活着：保留 base 报错，绝不当已死
-                                // 删目录拉第二个。
-                                let text = message.isEmpty || message == "-"
-                                    ? tr("守护进程拒绝了重新连接。") : message
-                                continuation.resume(returning: .rejected(
-                                    MTPDaemonError(code: code, message: text)))
-                            }
-                            return
-                        default:
-                            continue
-                        }
+        let handler = lock.withLock { logHandler }
+        let outcome: HelloOutcome = await withTaskCancellationHandler {
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<HelloOutcome, Never>) in
+                requestQueue.async { [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: .unresponsive)
+                        return
                     }
-                } catch {
-                    // 接收超时/EOF/读错误：连上过就不证明已死，
-                    // 上层重试并靠下一次 connect 区分死活。
-                    continuation.resume(returning: .unresponsive)
+                    self.readLeftover = Data()
+                    // BUSY 时守护进程先回一行就关连接，HELLO 可能
+                    // 写不进去（EPIPE）：写失败不直接判死，继续读
+                    // 那行 BUSY 以便上层重试等旧命令收尾。
+                    try? self.writeAll(
+                        fd: connectedFD,
+                        text: MTPDaemonCodec.hello(id: requestID, token: token) + "\n")
+                    do {
+                        while true {
+                            guard let timeout = Self.helloReceiveTimeout(
+                                deadline: deadline) else {
+                                continuation.resume(returning: .unresponsive)
+                                return
+                            }
+                            var timevalValue = timeval()
+                            timevalValue.tv_sec = Int(timeout)
+                            // tv_sec/tv_usec 全零是「无限等待」，
+                            // 剩余时间再小也至少给 1 微秒，
+                            // 绝不把总时限读成永久阻塞。
+                            timevalValue.tv_usec = max(1, Int32(
+                                (timeout - Double(timevalValue.tv_sec)) * 1_000_000))
+                            setsockopt(connectedFD, SOL_SOCKET, SO_RCVTIMEO,
+                                       &timevalValue,
+                                       socklen_t(MemoryLayout<timeval>.size))
+                            let line = try self.readLine(fd: connectedFD)
+                            guard let response = MTPDaemonCodec.parse(line: line)
+                            else { continue }
+                            switch response {
+                            case .ok(let id, _) where id == requestID:
+                                continuation.resume(returning: .authenticated)
+                                return
+                            case .log(let message):
+                                handler?(message)
+                            case .deviceGone(let message):
+                                continuation.resume(
+                                    returning: .deviceGone(message))
+                                return
+                            case .error(let id, let code, let message)
+                                where id == requestID || id == 0:
+                                if code == "BUSY" {
+                                    continuation.resume(returning: .busy)
+                                } else if code == "DEVICE_GONE"
+                                            || code == "NO_DEVICE" {
+                                    continuation.resume(
+                                        returning: .deviceGone(message))
+                                } else {
+                                    // AUTH 等明确错误回复证明守护进程
+                                    // 活着：保留 base 报错，绝不当已死
+                                    // 删目录拉第二个。
+                                    let text = message.isEmpty || message == "-"
+                                        ? tr("守护进程拒绝了重新连接。") : message
+                                    continuation.resume(returning: .rejected(
+                                        MTPDaemonError(code: code, message: text)))
+                                }
+                                return
+                            default:
+                                continue
+                            }
+                        }
+                    } catch {
+                        // 接收超时/EOF/读错误：连上过就不证明已死，
+                        // 上层重试并靠下一次 connect 区分死活。
+                        continuation.resume(returning: .unresponsive)
+                    }
                 }
             }
+        } onCancel: {
+            shutdown(connectedFD, SHUT_RDWR)
         }
         if case .authenticated = outcome {
             var noTimeout = timeval()
@@ -513,14 +668,32 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         return outcome
     }
 
-    private func cleanupAfterFailure() {
-        let base = lock.withLock { () -> URL? in
-            let base = baseDirectory
-            baseDirectory = nil
-            token = ""
-            return base
+    /// 启动失败收尾：只有证明守护进程已死（provenDead，
+    /// 即重连探活 connect 被拒/socket 已消失）才删工作目
+    /// 录清 token。未证明已死（提权脚本失败但进程可能已
+    /// 拉起、socket 超时未出现、启动中被 quit 打断等）一
+    /// 律保留 base/token 挂延迟清理探活：下次 start 先同
+    /// token 重连或回 BUSY，证明已死前绝不删目录全新拉
+    /// 第二个守护进程抢设备。
+    private func cleanupAfterFailure(provenDead: Bool = false) {
+        if provenDead {
+            let base = lock.withLock { () -> URL? in
+                let base = baseDirectory
+                baseDirectory = nil
+                token = ""
+                return base
+            }
+            if let base { try? FileManager.default.removeItem(at: base) }
+            return
         }
-        if let base { try? FileManager.default.removeItem(at: base) }
+        let retained = lock.withLock { () -> (base: URL, generation: Int)? in
+            guard let baseDirectory else { return nil }
+            return (baseDirectory, daemonGeneration)
+        }
+        if let retained {
+            scheduleRetainedCleanup(
+                base: retained.base, generation: retained.generation)
+        }
     }
 
     private func runPrivilegedShell(_ shellCommand: String) async throws {
@@ -559,7 +732,7 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     /// 是正常退出已 unlink socket。其余错误（EAGAIN backlog
     /// 满、EACCES 等）一律不证明已死，调用方必须保留其工作
     /// 目录当活着处理。
-    private static func isDaemonGone(connectError: Int32) -> Bool {
+    static func isDaemonGone(connectError: Int32) -> Bool {
         connectError == ECONNREFUSED || connectError == ENOENT
     }
 
@@ -887,31 +1060,31 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         // 旧的 45 秒会在守护进程正常恢复途中误断连接。
         DispatchQueue.global().asyncAfter(deadline: .now() + 90) { [weak self] in
             guard let self else { return }
-            let stale: (fd: Int32, base: URL?,
+            let stale: (fd: Int32, base: URL?, generation: Int,
                         handler: (@Sendable (String) -> Void)?)? =
                 self.lock.withLock {
                     guard self.activeRequestID == target,
                           self.fd == currentFD else { return nil }
                     self.fd = -1
                     self.daemonGeneration += 1 // 排队旧请求作废
-                    let base = self.baseDirectory
-                    self.baseDirectory = nil
-                    self.token = ""
+                    // base/token 保留：守护进程可能还在恢复收尾，
+                    // 未证明已死前不删其目录、不清 token，下次
+                    // start 先同 token 重连或回 BUSY，绝不全新
+                    // 拉第二个抢设备（与 quit 的保留口径一致）。
                     // leftover 重置入串行队列，排在被 shutdown
                     // 唤醒的旧请求之后，绝不在本线程直接写。
                     self.enqueueLeftoverResetLocked()
-                    return (currentFD, base, self.deviceGoneHandler)
+                    return (currentFD, self.baseDirectory,
+                            self.daemonGeneration, self.deviceGoneHandler)
                 }
             if let stale {
                 self.writeLock.withLock {
                     shutdown(stale.fd, SHUT_RDWR)
                     close(stale.fd)
                 }
-                // 工作目录一并删：不清的话 stagingDirectory 还指着
-                // 死守护进程的目录，下次 start 覆盖 base 后旧目录
-                // 连同 token/暂存文件永久泄漏在 /private/tmp。
                 if let base = stale.base {
-                    try? FileManager.default.removeItem(at: base)
+                    self.scheduleRetainedCleanup(
+                        base: base, generation: stale.generation)
                 }
                 stale.handler?(tr("与守护进程的连接已断开。"))
             }
@@ -922,29 +1095,70 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         heartbeatTask?.cancel()
         heartbeatTask = nil
         cancelCurrent()
-        let (currentFD, base, quitID) = lock.withLock { () -> (Int32, URL?, UInt64) in
+        let snapshot = lock.withLock {
+            () -> (fd: Int32, base: URL?, token: String,
+                   quitID: UInt64, generation: Int) in
             let currentFD = fd
             let base = baseDirectory
+            let retainedToken = token
             let quitID = nextRequestID
             nextRequestID += 1
             fd = -1
-            baseDirectory = nil
-            token = ""
             daemonGeneration += 1 // 排队旧请求与进行中的 start 全部作废
             enqueueLeftoverResetLocked()
-            return (currentFD, base, quitID)
+            if currentFD >= 0 {
+                // 先清，QUIT 写出且探活证明已死才真正删目录；
+                // 未证明已死时下方恢复保留（见探活分支）。
+                baseDirectory = nil
+                token = ""
+            }
+            // fd<0 但 base/token 保留（socket 已断、守护进程
+            // 可能还在断开宽限/恢复收尾中活着）：不删目录、
+            // 不清 token，改走延迟清理探活。下次 start 先同
+            // token 重连或回 BUSY，证明已死前绝不全新拉第
+            // 二个守护进程抢设备。
+            return (currentFD, base, retainedToken, quitID, daemonGeneration)
         }
-        if currentFD >= 0 {
-            try? writeAll(fd: currentFD,
-                          text: MTPDaemonCodec.request(id: quitID, command: "QUIT") + "\n")
-            try? await Task.sleep(for: .milliseconds(300))
-            // shutdown 先唤醒阻塞在 read 的请求线程，再 close；
-            // 只 close 不保证唤醒，且 fd 号可能被复用误伤新连接。
-            shutdown(currentFD, SHUT_RDWR)
-            close(currentFD)
+        guard snapshot.fd >= 0 else {
+            if let base = snapshot.base {
+                scheduleRetainedCleanup(
+                    base: base, generation: snapshot.generation)
+            }
+            return
         }
-        if let base {
+        let quitWritten = (try? writeAll(
+            fd: snapshot.fd,
+            text: MTPDaemonCodec.request(id: snapshot.quitID, command: "QUIT") + "\n")) != nil
+        try? await Task.sleep(for: .milliseconds(300))
+        // shutdown 先唤醒阻塞在 read 的请求线程，再 close；
+        // 只 close 不保证唤醒，且 fd 号可能被复用误伤新连接。
+        shutdown(snapshot.fd, SHUT_RDWR)
+        close(snapshot.fd)
+        guard let base = snapshot.base else { return }
+        // QUIT 写出不等于守护进程已死：忙于命令收尾时 QUIT
+        // 还排在 socket 缓冲里，进程仍占设备。探活证明已死
+        // （connect 被拒/socket 已消失）才删目录；还活着或
+        // QUIT 没写进去就恢复 base/token 保留，挂延迟清理
+        // 探活，下次 start 重连/BUSY，不拉第二个。
+        let probe = quitWritten
+            ? Self.connectUnixSocketDetailed(
+                path: base.appendingPathComponent("mtpd.sock").path)
+            : (fd: Int32(-1), error: Int32(0))
+        if probe.fd >= 0 { close(probe.fd) }
+        if quitWritten, Self.isDaemonGone(connectError: probe.error) {
             try? FileManager.default.removeItem(at: base)
+            return
+        }
+        let restored = lock.withLock { () -> Bool in
+            guard fd < 0, baseDirectory == nil,
+                  daemonGeneration == snapshot.generation else { return false }
+            baseDirectory = base
+            token = snapshot.token
+            return true
+        }
+        if restored {
+            scheduleRetainedCleanup(
+                base: base, generation: snapshot.generation)
         }
     }
 

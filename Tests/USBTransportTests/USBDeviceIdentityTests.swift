@@ -53,4 +53,29 @@ final class USBDeviceIdentityTests: XCTestCase {
         XCTAssertFalse(mine.matches(identity(bus: 2, address: 5,
                                              portPath: [])))
     }
+
+    // 单侧缺端口路径：无法证明同一插口，地址相同也拒绝，
+    // 两个方向都一样；selectIndex 同样不选。
+    func testSingleSideMissingPortPathNeverMatches() {
+        let withPath = identity(address: 5, portPath: [1, 2])
+        let withoutPath = identity(address: 5, portPath: [])
+        XCTAssertFalse(withPath.matches(withoutPath))
+        XCTAssertFalse(withoutPath.matches(withPath))
+        XCTAssertNil(USBDeviceIdentity.selectIndex(
+            candidates: [withoutPath], target: withPath))
+        XCTAssertNil(USBDeviceIdentity.selectIndex(
+            candidates: [withPath], target: withoutPath))
+    }
+
+    // portCount 异常值防御：超长截到缓冲长度，
+    // 负数/零按拿不到处理，绝不越界切片。
+    func testPortPathClampsAbnormalCounts() {
+        let ports: [UInt8] = [1, 2, 3, 4, 5, 6, 7]
+        XCTAssertEqual(USBTransport.portPath(from: ports, count: 3),
+                       [1, 2, 3])
+        XCTAssertEqual(USBTransport.portPath(from: ports, count: 7), ports)
+        XCTAssertEqual(USBTransport.portPath(from: ports, count: 99), ports)
+        XCTAssertEqual(USBTransport.portPath(from: ports, count: 0), [])
+        XCTAssertEqual(USBTransport.portPath(from: ports, count: -1), [])
+    }
 }

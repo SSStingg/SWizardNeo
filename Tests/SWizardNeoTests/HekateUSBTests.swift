@@ -651,6 +651,240 @@ final class HekateUSBTests: XCTestCase {
         state.transfer = nil
     }
 
+
+    // MARK: - 删除统计代次 / 写纪元 / 身份
+
+    private func makeUpgradeFixture() throws
+        -> (sd: URL, pack: URL) {
+        let base = try makeTempDirectory()
+        let sd = base.appendingPathComponent("sd", isDirectory: true)
+        let pack = base.appendingPathComponent("pack", isDirectory: true)
+        func write(_ root: URL, _ relative: String,
+                   _ contents: String) throws {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        try write(sd, "atmosphere/package3", "old")
+        try write(sd, "bootloader/old.bin", "old")
+        try write(pack, "atmosphere/package3", "new")
+        try write(pack, "bootloader/update.bin", "new")
+        return (sd, pack)
+    }
+
+    /// 连点删除：只有最后一次统计能弹窗，旧统计不覆盖新弹窗。
+    func testRapidDeleteRequestsOnlyLatestPromptWins() async throws {
+        let root = try makeTempDirectory()
+        for name in ["a.txt", "b.txt"] {
+            try Data(name.utf8).write(
+                to: root.appendingPathComponent(name))
+        }
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        await waitUntil { state.visibleItems.count == 2 }
+        let a = try XCTUnwrap(state.visibleItems.first { $0.name == "a.txt" })
+        let b = try XCTUnwrap(state.visibleItems.first { $0.name == "b.txt" })
+        // 同步连点：两次统计都在后台，旧的迟到必须丢弃
+        state.requestDelete(items: [a])
+        state.requestDelete(items: [b])
+        await waitUntil { state.deletePrompt != nil }
+        // 再等一会，确认旧统计没有随后覆盖
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(state.deletePrompt?.items.map(\.name), ["b.txt"])
+        XCTAssertNil(state.errorMessage)
+        state.cancelDeletePrompt()
+    }
+
+    /// 统计期间条目被替换：身份在请求时已同步捕获，
+    /// 弹窗作废并报错，不删新条目。
+    func testDeleteStatsIdentityChangeDiscardsPrompt() async throws {
+        let root = try makeTempDirectory()
+        let victim = root.appendingPathComponent("victim.txt")
+        try Data("old".utf8).write(to: victim)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        await waitUntil { state.visibleItems.contains { $0.name == "victim.txt" } }
+        let item = try XCTUnwrap(
+            state.visibleItems.first { $0.name == "victim.txt" })
+        state.requestDelete(items: [item])
+        // 同步替换（统计任务还没机会跑）：身份已变
+        let replacement = root.appendingPathComponent("replacement.txt")
+        try Data("new".utf8).write(to: replacement)
+        try FileManager.default.removeItem(at: victim)
+        try FileManager.default.moveItem(at: replacement, to: victim)
+        await waitUntil { state.errorMessage != nil }
+        XCTAssertNil(state.deletePrompt)
+        XCTAssertTrue(state.errorMessage?.contains("已作废") ?? false)
+        XCTAssertEqual(try String(contentsOf: victim, encoding: .utf8), "new")
+    }
+
+    /// 统计期间有写操作开始（改名）：写纪元变化，
+    /// 删除弹窗作废并报错。
+    func testDeleteStatsWriteDuringStatsDiscardsPrompt() async throws {
+        let root = try makeTempDirectory()
+        for name in ["victim.txt", "other.txt"] {
+            try Data(name.utf8).write(
+                to: root.appendingPathComponent(name))
+        }
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        await waitUntil { state.visibleItems.count == 2 }
+        let victim = try XCTUnwrap(
+            state.visibleItems.first { $0.name == "victim.txt" })
+        let other = try XCTUnwrap(
+            state.visibleItems.first { $0.name == "other.txt" })
+        state.requestDelete(items: [victim])
+        // 同步提交改名：写开始即递增写纪元
+        state.beginRename(other)
+        state.namePrompt?.text = "renamed.txt"
+        state.submitNamePrompt()
+        await waitUntil { state.errorMessage != nil }
+        XCTAssertNil(state.deletePrompt)
+        XCTAssertTrue(state.errorMessage?.contains("已作废") ?? false)
+        await waitUntil {
+            FileManager.default.fileExists(
+                atPath: root.appendingPathComponent("renamed.txt").path)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("victim.txt").path))
+    }
+
+    /// confirmDelete 忙时保留弹窗，忙完可直接再确认；
+    /// 卷变才作废弹窗。
+    func testConfirmDeleteBusyRetainsPromptVolumeChangeDiscards() async throws {
+        let root = try makeTempDirectory()
+        let victim = root.appendingPathComponent("victim.txt")
+        try Data("old".utf8).write(to: victim)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        await waitUntil { state.visibleItems.contains { $0.name == "victim.txt" } }
+        let item = try XCTUnwrap(
+            state.visibleItems.first { $0.name == "victim.txt" })
+        state.requestDelete(items: [item])
+        await waitUntil { state.deletePrompt != nil }
+
+        state.transfer = HekateUSBState.TransferState(
+            title: "上传", sent: 0, total: 0, startedAt: Date())
+        state.confirmDelete()
+        XCTAssertNotNil(state.deletePrompt)
+        XCTAssertTrue(state.errorMessage?.contains("传输中不能删除") ?? false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: victim.path))
+
+        state.transfer = nil
+        state.confirmDelete()
+        await waitUntil {
+            !FileManager.default.fileExists(atPath: victim.path)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: victim.path))
+        await waitUntil { state.writeInFlight == 0 }
+
+        // 卷变：弹窗作废，不删新卷同路径条目
+        let otherRoot = try makeTempDirectory()
+        let otherVictim = otherRoot.appendingPathComponent("victim.txt")
+        try Data("other".utf8).write(to: otherVictim)
+        try Data("back".utf8).write(to: victim)
+        state.refresh()
+        await waitUntil { state.visibleItems.contains { $0.name == "victim.txt" } }
+        let back = try XCTUnwrap(
+            state.visibleItems.first { $0.name == "victim.txt" })
+        state.requestDelete(items: [back])
+        await waitUntil { state.deletePrompt != nil }
+        state.adoptVolume(url: otherRoot, name: "SWITCH SD")
+        state.confirmDelete()
+        XCTAssertNil(state.deletePrompt)
+        XCTAssertTrue(state.errorMessage?.contains("卷已变化") ?? false)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherVictim.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: victim.path))
+    }
+
+    // MARK: - 升级预览作废
+
+    /// 准备失败清旧预览：选了坏整合包，旧清单不能留着误确认。
+    func testPrepareUpgradeFailureClearsOldPreview() async throws {
+        let (sd, pack) = try makeUpgradeFixture()
+        let badPack = try makeTempDirectory()
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        XCTAssertNotNil(state.upgradePreview)
+        await state.prepareUpgrade(packURL: badPack)
+        XCTAssertNil(state.upgradePreview)
+        XCTAssertTrue(state.errorMessage?.contains("预览已作废") ?? false)
+        // 确认无预览可执行，卡上旧文件不动
+        await state.confirmUpgrade()
+        XCTAssertEqual(
+            try String(contentsOf: sd.appendingPathComponent(
+                "atmosphere/package3"), encoding: .utf8), "old")
+    }
+
+    /// 预览挂着期间有写操作（上传）：预览立即作废，
+    /// 之后确认升级不执行陈旧清单。
+    func testWriteInvalidatesUpgradePreview() async throws {
+        let (sd, pack) = try makeUpgradeFixture()
+        let sourceDir = try makeTempDirectory()
+        let payload = sourceDir.appendingPathComponent("extra.txt")
+        try Data("extra".utf8).write(to: payload)
+        var logs: [String] = []
+        let state = HekateUSBState(
+            preferences: InMemoryPreferencesStore(),
+            logHandler: { message, _ in logs.append(message) })
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        XCTAssertNotNil(state.upgradePreview)
+        await state.upload(urls: [payload])
+        XCTAssertNil(state.upgradePreview)
+        XCTAssertTrue(logs.contains { $0.contains("预览已作废") })
+        await state.confirmUpgrade()
+        XCTAssertEqual(
+            try String(contentsOf: sd.appendingPathComponent(
+                "atmosphere/package3"), encoding: .utf8), "old")
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: sd.appendingPathComponent("extra.txt").path))
+    }
+
+    // MARK: - 取消无弹窗不误报 / 符号链接 mtime
+
+    func testCancelWithoutConflictPromptLogsNoFalseStale() throws {
+        let root = try makeTempDirectory()
+        var logs: [String] = []
+        let state = HekateUSBState(
+            preferences: InMemoryPreferencesStore(),
+            logHandler: { message, _ in logs.append(message) })
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        state.transfer = HekateUSBState.TransferState(
+            title: "上传", sent: 0, total: 0, startedAt: Date())
+        state.cancelCurrentOperation()
+        XCTAssertNil(state.transfer)
+        XCTAssertFalse(logs.contains { $0.contains("忽略迟到") })
+        XCTAssertTrue(logs.contains { $0.contains("传输已取消") })
+    }
+
+    /// 符号链接拷贝：内容与 mtime 都取目标，不取链接自身。
+    func testSymlinkCopyUsesTargetModificationDate() async throws {
+        let root = try makeTempDirectory()
+        let sourceDir = try makeTempDirectory()
+        let target = sourceDir.appendingPathComponent("target.bin")
+        try Data(repeating: 0x07, count: 64).write(to: target)
+        let targetDate = Date(timeIntervalSince1970: 1_600_000_000)
+        try FileManager.default.setAttributes(
+            [.modificationDate: targetDate], ofItemAtPath: target.path)
+        let link = sourceDir.appendingPathComponent("link.bin")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: target)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: root, name: "SWITCH SD")
+        await state.upload(urls: [link])
+        let copied = root.appendingPathComponent("link.bin")
+        XCTAssertEqual(try Data(contentsOf: copied).count, 64)
+        let copiedDate = try XCTUnwrap(
+            FileManager.default.attributesOfItem(
+                atPath: copied.path)[.modificationDate] as? Date)
+        XCTAssertEqual(copiedDate.timeIntervalSince1970,
+                       targetDate.timeIntervalSince1970, accuracy: 2)
+    }
+
     func testSwitchInterceptedWhileHekateTransferring() async {
         let store = InMemoryPreferencesStore()
         let state = AppState(preferences: store, fileDaemon: MockFileDaemon())

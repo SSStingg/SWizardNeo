@@ -11,10 +11,13 @@ private final class USBCancellationFlag: @unchecked Sendable {
 }
 
 /// 已连接设备的物理身份：总线号 + 端口路径（拓扑位置，
-/// 重新枚举后不变、不同插口必不同），端口路径拿不到时
-/// 退回总线号 + 设备地址（重新枚举后地址会变，匹配不上
-/// 就拒绝，绝不猜）。reset 重试只认身份完全对上的那台，
-/// 多台 Switch 同时插着也不会碰另一台。
+/// 重新枚举后不变、不同插口必不同）。只有双方端口路径
+/// 都拿不到时才退回总线号 + 设备地址（重新枚举后地址
+/// 会变，匹配不上就拒绝，绝不猜）；单侧有端口路径、
+/// 单侧没有时无法证明是同一插口，直接不匹配——地址
+/// 相同也可能是另一台顶了同一地址。reset 重试只认
+/// 身份完全对上的那台，多台 Switch 同时插着也不会
+/// 碰另一台。
 struct USBDeviceIdentity: Equatable, Sendable {
     let busNumber: UInt8
     let deviceAddress: UInt8
@@ -22,10 +25,13 @@ struct USBDeviceIdentity: Equatable, Sendable {
 
     func matches(_ other: USBDeviceIdentity) -> Bool {
         guard busNumber == other.busNumber else { return false }
-        if !portPath.isEmpty, !other.portPath.isEmpty {
-            return portPath == other.portPath
+        if portPath.isEmpty, other.portPath.isEmpty {
+            return deviceAddress == other.deviceAddress
         }
-        return deviceAddress == other.deviceAddress
+        guard !portPath.isEmpty, !other.portPath.isEmpty else {
+            return false
+        }
+        return portPath == other.portPath
     }
 
     /// 从候选里挑身份对上的那台：没有已连接身份、没对上、
@@ -229,6 +235,35 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         return devHandle
     }
 
+    /// 端口路径截取：libusb 返回值异常（负数错误码或超过
+    /// 缓冲长度）时绝不越界切片，负数/零按拿不到处理，
+    /// 超长只取缓冲内前 7 个。
+    static func portPath(from ports: [UInt8], count: Int32) -> [UInt8] {
+        guard count > 0 else { return [] }
+        return Array(ports[0..<min(Int(count), ports.count)])
+    }
+
+    /// 半截读失败分类：已消费字节 >0 时整段重读必错位，
+    /// 必须报不可重试的 partialReadTransferFailed，
+    /// 不能报零进展才可重试的 transferFailed。
+    static func readFailure(consumed: Int, code: Int32) -> USBError {
+        consumed > 0 ? .partialReadTransferFailed(code)
+                     : .transferFailed(code)
+    }
+
+    /// 写超时分类：已写出字节 >0 时整段重发必错位，
+    /// 报不可重试的 partialWriteTimeout；零进展才是
+    /// 可重试的 timeout。
+    static func writeTimeoutFailure(written: Int) -> USBError {
+        written > 0 ? .partialWriteTimeout : .timeout
+    }
+
+    /// 半截写失败分类：与 readFailure 同理。
+    static func writeFailure(written: Int, code: Int32) -> USBError {
+        written > 0 ? .partialWriteTransferFailed(code)
+                    : .transferFailed(code)
+    }
+
     private static func identity(of device: OpaquePointer) -> USBDeviceIdentity {
         var ports = [UInt8](repeating: 0, count: 7)
         let portCount = ports.withUnsafeMutableBufferPointer { buffer in
@@ -238,7 +273,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         return USBDeviceIdentity(
             busNumber: libusb_get_bus_number(device),
             deviceAddress: libusb_get_device_address(device),
-            portPath: portCount > 0 ? Array(ports[0..<Int(portCount)]) : []
+            portPath: portPath(from: ports, count: portCount)
         )
     }
 
@@ -334,8 +369,10 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         }
                         pipeCount += 1
                         guard pipeCount <= 3 else {
-                            continuation.resume(
-                                throwing: USBError.transferFailed(result))
+                            // 已收半截时报不可重试的半截失败，
+                            // 不报零进展才可重试的 transferFailed。
+                            continuation.resume(throwing: Self.readFailure(
+                                consumed: offset, code: result))
                             return
                         }
                         libusb_clear_halt(handle, inEndpoint)
@@ -346,8 +383,8 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         return
                     }
                     if result < 0 {
-                        continuation.resume(
-                            throwing: USBError.transferFailed(result))
+                        continuation.resume(throwing: Self.readFailure(
+                            consumed: offset, code: result))
                         return
                     }
                     // 成功但零进展：原地续读只会打转，按超时抛；
@@ -422,17 +459,23 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         continuation.resume(throwing: CancellationError())
                         return
                     }
+                    // transferred 钳到本块长度内，异常返回值
+                    // 不许把偏移推进到缓冲外。
+                    let written = max(0, min(Int(transferred), chunkSize))
                     if result == LIBUSB_ERROR_TIMEOUT.rawValue {
                         // 超时可能已写出一部分：推进偏移续写；
                         // 零进展连续 30 秒才判真超时（Switch 解压暂停不误杀）。
-                        if transferred > 0 {
-                            offset += Int(transferred)
+                        // 已写半截又停滞报 partialWriteTimeout：
+                        // 整段重发必错位，绝不能报可重试的 timeout。
+                        if written > 0 {
+                            offset += written
                             stallCount = 0
                             continue
                         }
                         stallCount += 1
                         if stallCount >= 30 {
-                            continuation.resume(throwing: USBError.timeout)
+                            continuation.resume(throwing:
+                                Self.writeTimeoutFailure(written: offset))
                             return
                         }
                         continue
@@ -440,18 +483,21 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                         continuation.resume(throwing: USBError.disconnected)
                         return
                     } else if result < 0 {
-                        continuation.resume(throwing: USBError.transferFailed(result))
+                        continuation.resume(throwing: Self.writeFailure(
+                            written: offset + written, code: result))
                         return
                     }
 
                     // transferred==0 且无错误：零进展，再循环也是
-                    // 原地打转，按超时判错（与 read 零进展一致）。
-                    guard transferred > 0 else {
-                        continuation.resume(throwing: USBError.timeout)
+                    // 原地打转，按超时判错；已写半截时同停滞
+                    // 处理，报不可重试的 partialWriteTimeout。
+                    guard written > 0 else {
+                        continuation.resume(throwing:
+                            Self.writeTimeoutFailure(written: offset))
                         return
                     }
                     stallCount = 0
-                    offset += Int(transferred)
+                    offset += written
                 }
 
                 continuation.resume()
@@ -476,8 +522,8 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     }
 
     /// Creates a RetryableTransport wrapping this transport with stall recovery wired up.
-    public func withRetry(policy: RetryPolicy = .default) -> RetryableTransport {
-        RetryableTransport(inner: self, policy: policy) { [weak self] in
+    public func withRetry() -> RetryableTransport {
+        RetryableTransport(inner: self) { [weak self] in
             guard let self else { return }
             let endpoints = self.endpoints
             self.clearHalt(endpoint: endpoints.inEndpoint)

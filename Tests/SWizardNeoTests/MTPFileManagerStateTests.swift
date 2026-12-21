@@ -666,6 +666,165 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertTrue(state.storages.isEmpty)
     }
 
+    /// 存档区拖入只有游戏包/压缩包的文件夹：文件全被拒后
+    /// 目录 job 必须剪掉，不在设备上建空文件夹、队列不报
+    /// 完成，也不弹恢复存档确认。
+    func testUploadFolderAllRejectedToSavesPrunesDirectoryJobs() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let saves = state.storages.first { $0.kind == .saves }!
+        await state.selectStorage(saves)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("错放的包")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(
+            at: folder.deletingLastPathComponent()) }
+        try "game".write(to: folder.appendingPathComponent("game.nsp"),
+                         atomically: true, encoding: .utf8)
+        try "zip".write(to: folder.appendingPathComponent("patch.zip"),
+                        atomically: true, encoding: .utf8)
+        await state.upload(urls: [folder])
+        XCTAssertTrue(daemon.mkdirs.isEmpty, "全被拒不建空文件夹")
+        XCTAssertTrue(daemon.uploads.isEmpty)
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.skipped])
+        XCTAssertNil(state.confirmPrompt)
+        XCTAssertNotNil(state.errorMessage)
+    }
+
+    /// Mods & Cheats 同口径：只有压缩包的文件夹全被拒，
+    /// 目录 job 剪掉不建空文件夹。
+    func testUploadFolderAllRejectedToModsPrunesDirectoryJobs() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let games = state.storages.first { $0.kind == .installedGames }!
+        await state.selectStorage(games)
+        let mods = state.items.first { $0.name == "Mods & Cheats" }!
+        await state.navigate(into: mods)
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("mod包")
+        try FileManager.default.createDirectory(
+            at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(
+            at: folder.deletingLastPathComponent()) }
+        try "zip".write(to: folder.appendingPathComponent("mod.zip"),
+                        atomically: true, encoding: .utf8)
+        await state.upload(urls: [folder])
+        XCTAssertTrue(daemon.mkdirs.isEmpty, "全被拒不建空文件夹")
+        XCTAssertTrue(daemon.uploads.isEmpty)
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.skipped])
+    }
+
+    /// 混合文件夹：保留文件所在目录照建，被拒文件所在子
+    /// 目录与嵌套空子目录剪掉；明确拖的空文件夹保留建。
+    func testUploadFolderToSavesPrunesOnlyDirectoriesWithoutKeptFiles() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let saves = state.storages.first { $0.kind == .saves }!
+        await state.selectStorage(saves)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("存档包")
+        let keep = folder.appendingPathComponent("keep")
+        let reject = folder.appendingPathComponent("reject")
+        let emptySub = folder.appendingPathComponent("emptySub")
+        let emptyDragged = root.appendingPathComponent("明确拖的空文件夹")
+        for dir in [keep, reject, emptySub, emptyDragged] {
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+        }
+        defer { try? FileManager.default.removeItem(at: root) }
+        try "save".write(to: keep.appendingPathComponent("save.dat"),
+                         atomically: true, encoding: .utf8)
+        try "game".write(to: reject.appendingPathComponent("game.nsp"),
+                         atomically: true, encoding: .utf8)
+
+        let uploadTask = Task { await state.upload(urls: [folder, emptyDragged]) }
+        try await waitUntil { state.confirmPrompt != nil }
+        state.resolveConfirm(true)
+        await uploadTask.value
+        XCTAssertEqual(Set(daemon.mkdirs), ["存档包", "keep", "明确拖的空文件夹"],
+                       "无保留文件的子目录剪掉，明确拖的空文件夹保留")
+        XCTAssertEqual(daemon.mkdirs.count, 3)
+        XCTAssertEqual(daemon.uploads.map(\.name), ["save.dat"])
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
+    }
+
+    /// 同守护进程 suspend/resume：存档区容量/卷标恒空、设备
+    /// 不报告序列号（身份双空）时，suspend 保留的根目录批
+    /// 恢复后自动继续，不必作废。
+    func testSuspendResumeRetainedBatchWithEmptyIdentityContinues() async throws {
+        let (state, daemon, _) = makeState()
+        daemon.mockDeviceInfo = MTPDeviceInfo(
+            manufacturer: "Nintendo", model: "Nintendo Switch Lite",
+            deviceVersion: "23.6.0", serialNumber: "", friendlyName: "")
+        await state.connect()
+        let saves = state.storages.first { $0.kind == .saves }!
+        await state.selectStorage(saves)
+        daemon.uploadHangsUntilCancel = true
+        let a = try makeTempFile(name: "a.dat", contents: "a")
+        let b = try makeTempFile(name: "b.dat", contents: "b")
+        defer { [a, b].forEach { try? FileManager.default.removeItem(at: $0) } }
+
+        let first = Task { await state.upload(urls: [a]) }
+        try await waitUntil { state.confirmPrompt != nil }
+        state.resolveConfirm(true)
+        try await waitUntil { state.transfer != nil }
+        await state.upload(urls: [b]) // 排队保留批
+        XCTAssertEqual(state.uploadQueue.map(\.status),
+                       [.transferring, .waiting])
+
+        await state.suspendForInstall()
+        await first.value
+        XCTAssertEqual(state.phase, .suspended)
+        daemon.uploadHangsUntilCancel = false
+        await state.resumeIfSuspended()
+        XCTAssertEqual(state.phase, .connected)
+        try await waitUntil { state.confirmPrompt != nil }
+        state.resolveConfirm(true)
+        try await waitUntil {
+            state.uploadQueue.map(\.status) == [.cancelled, .done]
+        }
+        XCTAssertEqual(daemon.uploads.map(\.name), ["a.dat", "b.dat"],
+                       "双空身份的 suspend 保留批恢复后继续传")
+    }
+
+    /// 非 suspend 的断开重连（会话 DEVICE_GONE 后自动重连）：
+    /// 身份双空严格作废，不凭同守护进程 resume 放行，
+    /// 换设备防护不降级。这里模拟上传错误先于探活回调
+    /// 到达（daemon 直接回 DEVICE_GONE、没人先置取消
+    /// 标记），自动重连与保留批作废照样必须触发。
+    func testDeviceGoneRetainedBatchWithEmptyIdentityIsDiscarded() async throws {
+        let (state, daemon, _) = makeState()
+        daemon.mockDeviceInfo = MTPDeviceInfo(
+            manufacturer: "Nintendo", model: "Nintendo Switch Lite",
+            deviceVersion: "23.6.0", serialNumber: "", friendlyName: "")
+        await state.connect()
+        let saves = state.storages.first { $0.kind == .saves }!
+        await state.selectStorage(saves)
+        daemon.uploadHangsUntilCancel = true
+        daemon.cancelErrorCode = "DEVICE_GONE"
+        let a = try makeTempFile(name: "a.dat", contents: "a")
+        let b = try makeTempFile(name: "b.dat", contents: "b")
+        defer { [a, b].forEach { try? FileManager.default.removeItem(at: $0) } }
+
+        let first = Task { await state.upload(urls: [a]) }
+        try await waitUntil { state.confirmPrompt != nil }
+        state.resolveConfirm(true)
+        try await waitUntil { state.transfer != nil }
+        await state.upload(urls: [b])
+
+        daemon.cancelCurrent() // A 以 DEVICE_GONE 收尾并自动重连
+        await first.value
+        try await waitUntil {
+            state.uploadQueue.map(\.status) == [.cancelled, .failed]
+        }
+        XCTAssertEqual(daemon.uploads.map(\.name), ["a.dat"],
+                       "双空身份的断开保留批重连后作废，不传 b")
+    }
+
     // MARK: - Helpers
 
     private func makeTempFile(name: String, contents: String) throws -> URL {

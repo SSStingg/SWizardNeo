@@ -256,6 +256,91 @@ extension FTPUploadClientTests {
                        ["EPSV", "PASV"])
     }
 
+    /// EPSV 回 229 但数据连接连不上时回落 PASV 一次：
+    /// 数据监听只在 IPv4 上，EPSV 给的端口连 ::1 被拒，
+    /// 回落 PASV 拿 127.0.0.1 地址后应传完。旧版 229
+    /// 后数据连接失败直接抛，根本不发 PASV，必挂此测。
+    func testIPv6UploadFallsBackToPASVWhenEPSVDataConnectFails() async throws {
+        let server = FakeFTPServer()
+        server.useIPv6Control = true
+        // useIPv6Data 保持 false：数据端口只听 127.0.0.1，
+        // EPSV 应答不带地址，客户端连 ::1 同端口必被拒。
+        server.storFinalReply = "226 Done"
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_epsv_data_fallback_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        try await FTPUploadClient().upload(
+            file: file,
+            to: FTPConnectionInfo(host: "::1", port: port),
+            onProgress: { _ in }, onLog: { _ in })
+
+        XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
+                       ["EPSV", "PASV"],
+                       "229 数据连不上应回落 PASV 一次，实际命令：\(server.commands)")
+    }
+
+    /// EPSV 回 421（服务端关控制连接）直接抛错，
+    /// 不盲发 PASV。假服务器故意不真关连接：客户端若
+    /// 回落 PASV 就能传完，所以成功即说明盲发了。
+    func testIPv6UploadDoesNotFallBackWhenEPSVReturns421() async throws {
+        let server = FakeFTPServer()
+        server.useIPv6Control = true
+        server.epsvReturns421 = true
+        server.storFinalReply = "226 Done"
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_epsv_421_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        do {
+            try await FTPUploadClient().upload(
+                file: file,
+                to: FTPConnectionInfo(host: "::1", port: port),
+                onProgress: { _ in }, onLog: { _ in })
+            XCTFail("EPSV 回 421 不应报上传成功，实际命令：\(server.commands)")
+        } catch {
+            XCTAssertTrue("\(error)".contains("421"),
+                          "应原样抛 421 真因，实际错误：\(error)")
+        }
+
+        XCTAssertTrue(server.commands.contains("EPSV"))
+        XCTAssertFalse(server.commands.contains("PASV"),
+                       "421 后不许盲发 PASV，实际命令：\(server.commands)")
+        XCTAssertFalse(server.commands.contains("STOR"),
+                       "421 后不应继续 STOR，实际命令：\(server.commands)")
+    }
+
+    /// IPv4 控制连接只走 PASV，绝不发 EPSV（回归断言：
+    /// EPSV 只在 IPv6 控制连接时才发）。
+    func testIPv4UploadUsesPASVAndNeverEPSV() async throws {
+        let server = FakeFTPServer()
+        server.storFinalReply = "226 Done"
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_pasv_ipv4_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        try await FTPUploadClient().upload(
+            file: file,
+            to: FTPConnectionInfo(host: "127.0.0.1", port: port),
+            onProgress: { _ in }, onLog: { _ in })
+
+        XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
+                       ["PASV"],
+                       "IPv4 只应发 PASV，实际命令：\(server.commands)")
+    }
+
     private func waitUntil(timeout: TimeInterval,
                            _ condition: @escaping () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
@@ -295,6 +380,8 @@ private final class FakeFTPServer: @unchecked Sendable {
     var useIPv6Data = false
     /// EPSV 回 502，测客户端回落 PASV。
     var rejectEPSV = false
+    /// EPSV 回 421 但不真关连接，测客户端不盲发 PASV。
+    var epsvReturns421 = false
 
     var commands: [String] { lock.withLock { recordedCommands } }
     var dataResult: String? { lock.withLock { recordedDataResult } }
@@ -336,7 +423,10 @@ private final class FakeFTPServer: @unchecked Sendable {
                 Self.sendLine(conn, "227 Entering Passive Mode "
                     + "(127,0,0,1,\(dataPort / 256),\(dataPort % 256)).")
             case "EPSV":
-                if rejectEPSV {
+                if epsvReturns421 {
+                    Self.sendLine(conn, "421 Service not available, "
+                        + "closing control connection")
+                } else if rejectEPSV {
                     Self.sendLine(conn, "502 EPSV not implemented")
                 } else {
                     Self.sendLine(conn, "229 Entering Extended Passive Mode "

@@ -34,6 +34,46 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(firstState.showInstallHelp)
         XCTAssertFalse(secondState.showInstallHelp)
     }
+
+    // 顶部提示本次关闭在 AppState 级：同一 AppState 下
+    // 新窗口共用，不重现；不写偏好，下次启动还会显示。
+    func testTitleModeBoxHideThisLaunchNotPersisted() {
+        let store = InMemoryPreferencesStore()
+        let state = AppState(preferences: store)
+        XCTAssertFalse(state.titleModeBoxHiddenThisLaunch)
+        XCTAssertFalse(state.titleModeBoxPermanentlyHidden)
+
+        state.hideTitleModeBoxThisLaunch()
+        XCTAssertTrue(state.titleModeBoxHiddenThisLaunch)
+        XCTAssertFalse(store.bool(forKey: "swizard.titleModeBoxPermanentlyHidden"))
+
+        let relaunched = AppState(preferences: store)
+        XCTAssertFalse(relaunched.titleModeBoxHiddenThisLaunch)
+        XCTAssertFalse(relaunched.titleModeBoxPermanentlyHidden)
+    }
+
+    func testTitleModeBoxHidePermanentlyPersistsNewKey() {
+        let store = InMemoryPreferencesStore()
+        let state = AppState(preferences: store)
+
+        state.hideTitleModeBoxPermanently()
+
+        XCTAssertTrue(state.titleModeBoxPermanentlyHidden)
+        XCTAssertTrue(store.bool(forKey: "swizard.titleModeBoxPermanentlyHidden"))
+        XCTAssertTrue(AppState(preferences: store).titleModeBoxPermanentlyHidden)
+    }
+
+    // 旧版无前缀键迁移：启动读一次，命中写新键，
+    // 永久关闭状态不丢。
+    func testTitleModeBoxLegacyKeyMigrated() {
+        let store = InMemoryPreferencesStore()
+        store.set(true, forKey: "titleModeBoxPermanentlyHidden")
+
+        let state = AppState(preferences: store)
+
+        XCTAssertTrue(state.titleModeBoxPermanentlyHidden)
+        XCTAssertTrue(store.bool(forKey: "swizard.titleModeBoxPermanentlyHidden"))
+    }
     // MARK: - Device monitoring adapts to transport mode
 
     func testNetworkModeDoesNotRequireDeviceConnection() {
@@ -158,6 +198,28 @@ final class AppStateTests: XCTestCase {
         XCTAssertFalse(state.ftpAddressValidated)
         XCTAssertEqual(state.ftpValidationError, "连不上：测试")
         XCTAssertNil(store.string(forKey: "swizard.ftp.lastAddress"))
+    }
+
+    // 超时型失败（单次探测耗时达阈值）不重试：探满
+    // 10 秒再重试 3 次会把报错拖到 44.5 秒。快速失败
+    // 仍重试（上一条测试）。
+    func testClickConnect_SlowFailure_DoesNotRetry() async {
+        let store = InMemoryPreferencesStore()
+        let probe = SlowFTPProbe(delay: .milliseconds(150))
+        let state = AppState(preferences: store,
+                             ftpProbe: probe,
+                             ftpProbeRetryDelay: .zero,
+                             ftpProbeSlowFailureThreshold: 0.05)
+        state.coordinator.transportMode = .network
+        state.coordinator.ftpAddress = "192.168.1.100:5000"
+
+        state.validateFTPAddress()
+        try? await Task.sleep(for: .seconds(0.6))
+
+        XCTAssertEqual(probe.probedAddresses.count, 1)
+        XCTAssertFalse(state.isFTPProbing)
+        XCTAssertFalse(state.ftpAddressValidated)
+        XCTAssertEqual(state.ftpValidationError, "连不上：超时")
     }
 
     func testClickConnect_FailsTwiceThenReachable_AutoRetryConnects() async {
@@ -512,5 +574,21 @@ final class SequencedFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
         probedAddresses.append(connection.displayString)
         return results.isEmpty ? .unreachable("连不上：无预设结果") : results.removeFirst()
+    }
+}
+
+/// FTP 探测 mock：慢失败，模拟探满超时才返回。
+final class SlowFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
+    private let delay: Duration
+    private(set) var probedAddresses: [String] = []
+
+    init(delay: Duration) {
+        self.delay = delay
+    }
+
+    func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
+        probedAddresses.append(connection.displayString)
+        try? await Task.sleep(for: delay)
+        return .unreachable("连不上：超时")
     }
 }
