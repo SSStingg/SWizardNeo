@@ -115,6 +115,45 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertNil(state.uploadSummaryPrompt)
     }
 
+    /// 回归：MTP 5·SD 卡安装入口拖文件夹。识别提取出的游戏包
+    /// 必须拍平原文件夹层级直传入口根目录，绝不能先在入口里
+    /// 建目录——守护进程会拒绝 mkdir，游戏包全失败
+    /// （真机：upd + xci本体 两个文件夹拖入，2 包全报
+    /// 「安装入口只能上传游戏包，不能删除、改名或建目录」）。
+    func testUploadFoldersToSDInstallFlattensPackagesToRoot() async throws {
+        let (state, daemon, _) = makeState()
+        await state.connect()
+        let sdInstall = state.storages.first { $0.kind == .sdInstall }!
+        await state.selectStorage(sdInstall)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let upd = root.appendingPathComponent("upd-v1.0.2")
+        let body = root.appendingPathComponent("xci本体")
+        try FileManager.default.createDirectory(at: upd,
+                                                withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: body,
+                                                withIntermediateDirectories: true)
+        try "upd".write(to: upd.appendingPathComponent("[UPD][v1.0.2].nsz"),
+                        atomically: true, encoding: .utf8)
+        try "note".write(to: upd.appendingPathComponent("说明.txt"),
+                         atomically: true, encoding: .utf8)
+        try "body".write(to: body.appendingPathComponent("[010061701DB38800][v0].xci"),
+                         atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: root) }
+        await state.upload(urls: [upd, body])
+        // 零建目录，两个游戏包直传安装入口根目录，无关文件忽略
+        XCTAssertTrue(daemon.mkdirs.isEmpty)
+        XCTAssertEqual(Set(daemon.uploads.map(\.name)),
+                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        XCTAssertTrue(daemon.uploads.allSatisfy {
+            $0.storageID == sdInstall.id
+                && $0.parentID == MTPDaemonCodec.rootParentID
+        })
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
+        XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
+        XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
+    }
+
     func testUploadMultipleFilesQueueSequentiallyAndFailureContinues() async throws {
         let (state, daemon, _) = makeState()
         await state.connect()
@@ -599,6 +638,8 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     struct UploadRecord: Equatable {
         let name: String
         let overwrite: MTPOverwriteMode
+        let storageID: UInt32
+        let parentID: UInt32
     }
 
     private(set) var uploads: [UploadRecord] = []
@@ -828,7 +869,8 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     func upload(storageID: UInt32, parentID: UInt32, name: String, stagingName: String,
                 size: UInt64, overwrite: MTPOverwriteMode,
                 onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> (itemID: UInt32, replaced: Bool, skipped: Bool) {
-        uploads.append(UploadRecord(name: name, overwrite: overwrite))
+        uploads.append(UploadRecord(name: name, overwrite: overwrite,
+                                    storageID: storageID, parentID: parentID))
         if failUploadNames.contains(name) {
             throw MTPDaemonError(code: "IO_ERROR", message: "模拟失败")
         }

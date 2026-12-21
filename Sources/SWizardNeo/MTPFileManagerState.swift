@@ -1313,7 +1313,7 @@ final class MTPFileManagerState {
         let queueID: UUID
         let source: URL
         /// 相对目标目录的子目录段（空表示直接传到目标目录）。
-        let relativeDirectories: [String]
+        var relativeDirectories: [String]
         let name: String
         let size: UInt64
         let isDirectory: Bool
@@ -1656,6 +1656,16 @@ final class MTPFileManagerState {
                 log(dropNotice ?? "", level: .warning)
             }
             jobs = kept
+            if storage.isInstallEntrance {
+                // 安装入口只能往根目录传游戏包、不能建目录：
+                // 文件夹里提取出的游戏包必须拍平原文件夹层级，
+                // 否则 ensureDirectory 会先 mkdir 被守护进程拒绝，
+                // 游戏包根本传不上去（DBIbackend 拖文件夹正常，
+                // MTP 安装入口拖文件夹全失败就是这个原因）。
+                for index in jobs.indices {
+                    jobs[index].relativeDirectories = []
+                }
+            }
             // 被过滤掉的条目标已跳过（文件夹里有文件被保留
             // 时 queueID 还在 kept 里，不误标）
             let keptIDs = Set(jobs.map(\.queueID))
