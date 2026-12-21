@@ -2,6 +2,7 @@
 extension L10nTable {
     static let fr: [String: String] = [
         "0 项": "0 élément",
+        "试验功能": "Fonction expérimentale",
         "4 GB LPDDR4（规格值，非实测）": "4 Go LPDDR4 (valeur de spécification, non mesurée)",
         "4 号 Installed games 分区未开启。开启方法：改 SD 卡 ": "La partition 4 Installed games n'est pas activée. Pour l'activer : modifiez sur la carte SD ",
         "ABOR 发送失败，直接强制断开连接通知 Switch。": "Échec de l'envoi d'ABOR, déconnexion forcée directe pour avertir la Switch.",
@@ -317,7 +318,9 @@ extension L10nTable {
         "删同名文件夹": "Supprimer le dossier de même nom",
         "删同名文件夹「{0}」失败：{1}": "Échec de suppression du dossier de même nom « {0} » : {1}",
         "删除": "Supprimer",
-        "删除「{0}」失败：{1}。升级已中止，卡上文件可能不完整，请手动检查或重新一键升级。": "Échec de suppression de « {0} » : {1}. Mise à niveau interrompue, les fichiers sur la carte peuvent être incomplets, vérifiez manuellement ou relancez la mise à niveau en un clic.",
+        "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Échec de suppression de « {0} » : {1}. Élément ignoré, installation des nouveaux fichiers poursuivie ; les anciens éléments restants n'affectent pas la mise à niveau.",
+        "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} ancien(s) élément(s) impossible(s) à supprimer ont été ignorés ; les restes n'affectent pas l'utilisation",
+        "卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。": "Les éléments système masqués de la carte ({0}) ne sont pas supprimés ; les laisser n'affecte pas la Switch.",
         "删除不可恢复，建议先备份。": "Suppression irréversible, sauvegarde conseillée au préalable.",
         "删除失败：{0}": "Échec de suppression : {0}",
         "删除完成，共 {0} 项。": "Suppression terminée, {0} élément(s) au total.",

@@ -90,6 +90,10 @@ struct HekateBrowserView: View {
                     .buttonStyle(.plain)
                     .disabled(state.isTransferring || state.isEjecting)
                     .help(Text(tr("选大气层整合包文件夹，保留 switch/Nintendo/emuMMC 与金手指，其余删旧换新")))
+                    Label(tr("试验功能"), systemImage: "exclamationmark.triangle.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(SWTheme.warning)
+                        .frame(maxWidth: .infinity)
                     Button {
                         state.requestEject()
                     } label: {
@@ -1198,6 +1202,12 @@ struct HekateBrowserView: View {
                               systemImage: "checkmark.shield.fill")
                             .font(.system(size: 14))
                             .foregroundStyle(SWTheme.warning)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if !preview.plan.ignoredSystemNames.isEmpty {
+                        Text(trf("卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。", preview.plan.ignoredSystemNames.joined(separator: "、")))
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !preview.plan.skippedPackKeepNames.isEmpty {

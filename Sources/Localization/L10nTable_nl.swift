@@ -2,6 +2,7 @@
 extension L10nTable {
     static let nl: [String: String] = [
         "0 项": "0 items",
+        "试验功能": "Experimentele functie",
         "4 GB LPDDR4（规格值，非实测）": "4 GB LPDDR4 (specificatiewaarde, niet gemeten)",
         "4 号 Installed games 分区未开启。开启方法：改 SD 卡 ": "Partitie 4 Installed games is niet ingeschakeld. Inschakelen: bewerk op de SD-kaart ",
         "ABOR 发送失败，直接强制断开连接通知 Switch。": "ABOR verzenden mislukt; de verbinding wordt direct geforceerd verbroken om de Switch te informeren.",
@@ -317,7 +318,9 @@ extension L10nTable {
         "删同名文件夹": "Map met dezelfde naam verwijderen",
         "删同名文件夹「{0}」失败：{1}": "Map met dezelfde naam ‘{0}’ verwijderen mislukt: {1}",
         "删除": "Verwijderen",
-        "删除「{0}」失败：{1}。升级已中止，卡上文件可能不完整，请手动检查或重新一键升级。": "‘{0}’ verwijderen mislukt: {1}. De upgrade is afgebroken; de bestanden op de kaart zijn mogelijk onvolledig. Controleer ze handmatig of voer de upgrade met één klik opnieuw uit.",
+        "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "‘{0}’ verwijderen mislukt: {1}. Overgeslagen, nieuwe bestanden worden verder geïnstalleerd; oude resten beïnvloeden de upgrade niet.",
+        "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} oude item(s) konden niet worden verwijderd en zijn overgeslagen; resten beïnvloeden het gebruik niet",
+        "卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。": "Verborgen systeemitems op de kaart ({0}) worden niet verwijderd; ze laten staan beïnvloedt de Switch niet.",
         "删除不可恢复，建议先备份。": "Verwijderen kan niet ongedaan worden gemaakt; maak eerst een back-up.",
         "删除失败：{0}": "Verwijderen mislukt: {0}",
         "删除完成，共 {0} 项。": "Verwijderen voltooid, {0} items in totaal.",

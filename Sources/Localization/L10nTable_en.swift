@@ -2,6 +2,7 @@
 extension L10nTable {
     static let en: [String: String] = [
         "0 项": "0 items",
+        "试验功能": "Experimental feature",
         "4 GB LPDDR4（规格值，非实测）": "4 GB LPDDR4 (spec value, not measured)",
         "4 号 Installed games 分区未开启。开启方法：改 SD 卡 ": "Partition 4, Installed games, is not enabled. To enable it: edit the SD card ",
         "ABOR 发送失败，直接强制断开连接通知 Switch。": "Failed to send ABOR; force-disconnecting to notify the Switch.",
@@ -317,7 +318,9 @@ extension L10nTable {
         "删同名文件夹": "Delete Same-Name Folder",
         "删同名文件夹「{0}」失败：{1}": "Failed to delete same-name folder \"{0}\": {1}",
         "删除": "Delete",
-        "删除「{0}」失败：{1}。升级已中止，卡上文件可能不完整，请手动检查或重新一键升级。": "Failed to delete \"{0}\": {1}. Upgrade aborted; files on the card may be incomplete. Check manually or run one-click upgrade again.",
+        "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Failed to delete \"{0}\": {1}. Skipped; continuing to install new files. Leftover old items do not affect the upgrade.",
+        "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". {0} old item(s) could not be deleted and were skipped; leftovers do not affect use",
+        "卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。": "System hidden items on the card ({0}) are not deleted; leaving them does not affect the Switch.",
         "删除不可恢复，建议先备份。": "Deletion cannot be undone; back up first.",
         "删除失败：{0}": "Delete failed: {0}",
         "删除完成，共 {0} 项。": "Deletion complete; {0} item(s) total.",

@@ -1825,13 +1825,14 @@ final class HekateUSBState {
         let plan = SDCardUpgradePlan.make(
             existingNames: rootChildren.map(\.lastPathComponent),
             packNames: packChildren.map(\.lastPathComponent).filter {
-                $0 != ".DS_Store" && !$0.hasPrefix("._")
+                !SDCardUpgradePlan.isSystemEntry($0)
             },
             oldHasContents: oldContentsName != nil)
         var result = UpgradePrepareResult(preview: nil)
         result.deleteURLs = rootChildren.filter {
             !SDCardKeepHint.folderNames.contains(
                 $0.lastPathComponent.lowercased())
+                && !SDCardUpgradePlan.isSystemEntry($0.lastPathComponent)
         }
         var skippedContents = 0
         var errors: [String] = []
@@ -1846,7 +1847,7 @@ final class HekateUSBState {
             if SDCardKeepHint.folderNames.contains(name.lowercased()) {
                 continue
             }
-            if name == ".DS_Store" || name.hasPrefix("._") { continue }
+            if SDCardUpgradePlan.isSystemEntry(name) { continue }
             let targetName = name.lowercased() == "atmosphere"
                 ? (oldAtmosphere?.lastPathComponent ?? name) : name
             collectUpgradeItem(
@@ -1880,7 +1881,7 @@ final class HekateUSBState {
         errors: inout [String]) {
         if cancelFlag.isCancelled { return }
         let name = source.lastPathComponent
-        if name == ".DS_Store" || name.hasPrefix("._") { return }
+        if SDCardUpgradePlan.isSystemEntry(name) { return }
         guard let target = collectTarget(of: source) else {
             errors.append(trf("「{0}」不存在或读不到", name))
             return
@@ -2032,38 +2033,57 @@ final class HekateUSBState {
         }
         logHandler(trf("[Hekate USB] 开始一键升级：删除 {0} 项旧条目，放入 {1} 个新文件，保留 {2}。", deleteURLs.count, jobs.count, preview.plan.keepNames.joined(separator: "、")), .info)
 
-        // 删除阶段（后台）：atmosphere 保留 contents，其余全删
+        // 删除阶段（后台）：atmosphere 保留 contents，其余全删。
+        // 单项删失败绝不中止：系统隐藏目录删不掉曾让升级
+        // 删一半停下、大气层残缺开机 fatal error。删不掉的
+        // 只记警告跳过，继续放入新文件（同名新文件拷贝时
+        // 会覆盖旧文件）；真出问题拷贝阶段会报错。
         let volumeURL = volume.url
         let mergeContents = preview.plan.mergeContents
         let deleteOutcome = await Self.raceBlockingTracked(counter: writeCounter) {
-            () -> (error: String?, cancelled: Bool) in
+            () -> (warnings: [String], cancelled: Bool) in
+            var warnings: [String] = []
             for url in deleteURLs {
-                if cancelFlag.isCancelled { return (nil, true) }
+                if cancelFlag.isCancelled { return (warnings, true) }
                 guard Self.isWithinVolume(url, volumeURL: volumeURL),
                       Self.canonicalPath(url) != Self.canonicalPath(volumeURL),
                       !SDCardKeepHint.folderNames.contains(
-                          url.lastPathComponent.lowercased()) else {
+                          url.lastPathComponent.lowercased()),
+                      !SDCardUpgradePlan.isSystemEntry(
+                          url.lastPathComponent) else {
                     continue
                 }
-                do {
-                    if mergeContents,
-                       url.lastPathComponent.lowercased() == "atmosphere" {
-                        let children = try FileManager.default
+                if mergeContents,
+                   url.lastPathComponent.lowercased() == "atmosphere" {
+                    let children: [URL]
+                    do {
+                        children = try FileManager.default
                             .contentsOfDirectory(
                                 at: url, includingPropertiesForKeys: nil)
-                        for child in children
-                        where child.lastPathComponent.lowercased() != "contents" {
-                            if cancelFlag.isCancelled { return (nil, true) }
-                            try FileManager.default.removeItem(at: child)
-                        }
-                    } else {
-                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", url.lastPathComponent, error.localizedDescription))
+                        continue
                     }
-                } catch {
-                    return (trf("删除「{0}」失败：{1}。升级已中止，卡上文件可能不完整，请手动检查或重新一键升级。", url.lastPathComponent, error.localizedDescription), false)
+                    for child in children
+                    where child.lastPathComponent.lowercased() != "contents"
+                        && !SDCardUpgradePlan.isSystemEntry(
+                            child.lastPathComponent) {
+                        if cancelFlag.isCancelled { return (warnings, true) }
+                        do {
+                            try FileManager.default.removeItem(at: child)
+                        } catch {
+                            warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", child.lastPathComponent, error.localizedDescription))
+                        }
+                    }
+                } else {
+                    do {
+                        try FileManager.default.removeItem(at: url)
+                    } catch {
+                        warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", url.lastPathComponent, error.localizedDescription))
+                    }
                 }
             }
-            return (nil, false)
+            return (warnings, false)
         }
         guard isCurrent() else { return }
         guard let deleteOutcome else {
@@ -2077,9 +2097,9 @@ final class HekateUSBState {
             finish(tr("一键升级已取消，卡上文件可能不完整，请手动检查。"), level: .warning)
             return
         }
-        if let error = deleteOutcome.error {
-            finish(error, level: .error)
-            return
+        let deleteWarningCount = deleteOutcome.warnings.count
+        for warning in deleteOutcome.warnings {
+            logHandler("[Hekate USB] \(warning)", .warning)
         }
         logHandler(tr("[Hekate USB] 旧文件已删除，开始放入整合包新文件。"), .info)
         transfer?.title = tr("一键升级：正在放入新文件…")
@@ -2203,6 +2223,8 @@ final class HekateUSBState {
         finish(trf("一键升级完成：放入 {0} 个文件，保留 {1}", copied, preview.plan.keepNames.joined(separator: "、"))
                + (preview.plan.mergeContents
                    ? trf("，金手指合并保留（跳过 {0} 个同名新文件）", skippedContents) : "")
+               + (deleteWarningCount > 0
+                   ? trf("。有 {0} 项旧条目删不掉已跳过，残留不影响使用", deleteWarningCount) : "")
                + tr("。安全弹出 SD 卡后即可开机。"), level: .info,
                completed: true)
     }

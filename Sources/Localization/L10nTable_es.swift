@@ -2,6 +2,7 @@
 extension L10nTable {
     static let es: [String: String] = [
         "0 项": "0 elementos",
+        "试验功能": "Función experimental",
         "4 GB LPDDR4（规格值，非实测）": "4 GB LPDDR4 (valor de especificación, no medido)",
         "4 号 Installed games 分区未开启。开启方法：改 SD 卡 ": "La partición n.º 4 Installed games no está activada. Para activarla: edita en la tarjeta SD ",
         "ABOR 发送失败，直接强制断开连接通知 Switch。": "No se pudo enviar ABOR; se forzó la desconexión para avisar a la Switch.",
@@ -317,7 +318,9 @@ extension L10nTable {
         "删同名文件夹": "Eliminar carpeta con el mismo nombre",
         "删同名文件夹「{0}」失败：{1}": "Error al eliminar la carpeta con el mismo nombre «{0}»: {1}",
         "删除": "Eliminar",
-        "删除「{0}」失败：{1}。升级已中止，卡上文件可能不完整，请手动检查或重新一键升级。": "Error al eliminar «{0}»: {1}. Actualización interrumpida; los archivos de la tarjeta pueden estar incompletos, compruébalos manualmente o repite la actualización con un clic.",
+        "删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。": "Error al eliminar «{0}»: {1}. Se omitió y se continúa instalando los archivos nuevos; los elementos antiguos restantes no afectan a la actualización.",
+        "。有 {0} 项旧条目删不掉已跳过，残留不影响使用": ". Se omitieron {0} elemento(s) antiguo(s) que no se pudieron eliminar; los restos no afectan al uso",
+        "卡上的系统隐藏条目 {0} 不删除，留着不影响 Switch。": "Los elementos ocultos del sistema en la tarjeta ({0}) no se eliminan; dejarlos no afecta a la Switch.",
         "删除不可恢复，建议先备份。": "La eliminación es irreversible; se recomienda hacer antes una copia de seguridad.",
         "删除失败：{0}": "Error al eliminar: {0}",
         "删除完成，共 {0} 项。": "Eliminación completada: {0} elementos en total.",

@@ -232,6 +232,90 @@ final class FileSelectionTests: XCTestCase {
                        "new-cheat")
     }
 
+    func testUpgradePlanIgnoresSystemEntries() {
+        // .Spotlight-V100/.Trashes 普通权限删不掉，绝不能进
+        // 删除清单：曾删一半中止、大气层残缺开机 fatal error。
+        let plan = SDCardUpgradePlan.make(
+            existingNames: ["switch", "atmosphere", "bootloader",
+                            ".Spotlight-V100", ".Trashes", ".fseventsd",
+                            ".DS_Store", "._payload.bin",
+                            "System Volume Information", "$RECYCLE.BIN"],
+            packNames: ["atmosphere", "bootloader", ".DS_Store",
+                        ".Spotlight-V100"],
+            oldHasContents: false)
+        XCTAssertEqual(Set(plan.deleteNames),
+                       ["atmosphere", "bootloader"])
+        XCTAssertEqual(Set(plan.installNames),
+                       ["atmosphere", "bootloader"])
+        XCTAssertEqual(Set(plan.ignoredSystemNames),
+                       [".Spotlight-V100", ".Trashes", ".fseventsd",
+                        ".DS_Store", "._payload.bin",
+                        "System Volume Information", "$RECYCLE.BIN"])
+        XCTAssertTrue(SDCardUpgradePlan.isSystemEntry(".trash-1000"))
+        XCTAssertFalse(SDCardUpgradePlan.isSystemEntry("atmosphere"))
+    }
+
+    func testOneClickUpgradeSkipsSystemEntriesAndUndeletable() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sd = base.appendingPathComponent("sd", isDirectory: true)
+        let pack = base.appendingPathComponent("pack", isDirectory: true)
+        let locked = sd.appendingPathComponent("lockedold", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o755], ofItemAtPath: locked.path)
+            try? FileManager.default.removeItem(at: base)
+        }
+        func write(_ root: URL, _ relative: String, _ contents: String) throws {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        func read(_ root: URL, _ relative: String) -> String? {
+            try? String(contentsOf: root.appendingPathComponent(relative),
+                        encoding: .utf8)
+        }
+        // 卡上旧大气层 + macOS 系统隐藏目录 + 删不掉的旧条目
+        try write(sd, "switch/keep.dat", "keep")
+        try write(sd, "atmosphere/package3", "old")
+        try write(sd, "bootloader/old.bin", "old")
+        try write(sd, ".Spotlight-V100/Store-V2/index.dat", "index")
+        try write(sd, ".Trashes/501/junk.dat", "junk")
+        try write(sd, ".fseventsd/fseventsd-uuid", "uuid")
+        try write(sd, "lockedold/stuck.dat", "stuck")
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        // 整合包
+        try write(pack, "atmosphere/package3", "new")
+        try write(pack, "bootloader/update.bin", "new")
+
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        let preview = try XCTUnwrap(state.upgradePreview)
+        XCTAssertEqual(Set(preview.plan.deleteNames),
+                       ["atmosphere", "bootloader", "lockedold"])
+        XCTAssertEqual(Set(preview.plan.ignoredSystemNames),
+                       [".Spotlight-V100", ".Trashes", ".fseventsd"])
+        state.requestUpgradeConfirm()
+        state.requestUpgradeDangerConfirm()
+        await state.confirmUpgrade()
+        // 删不掉只警告跳过，升级照常完成、新文件放入
+        XCTAssertNil(state.errorMessage)
+        XCTAssertTrue(state.upgradeCompletedPrompt)
+        XCTAssertEqual(read(sd, "atmosphere/package3"), "new")
+        XCTAssertEqual(read(sd, "bootloader/update.bin"), "new")
+        XCTAssertNil(read(sd, "bootloader/old.bin"))
+        XCTAssertEqual(read(sd, "switch/keep.dat"), "keep")
+        // 系统目录原样保留，删不掉的旧条目残留不影响完成
+        XCTAssertEqual(read(sd, ".Spotlight-V100/Store-V2/index.dat"),
+                       "index")
+        XCTAssertEqual(read(sd, ".Trashes/501/junk.dat"), "junk")
+        XCTAssertEqual(read(sd, "lockedold/stuck.dat"), "stuck")
+    }
+
     func testOneClickUpgradeRejectsInvalidPack() async throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

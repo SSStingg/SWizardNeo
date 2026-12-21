@@ -108,6 +108,9 @@ struct SDCardUpgradePlan: Equatable, Sendable {
     var keepNames: [String] = []
     /// 整合包里有、但因保留规则跳过不放入的条目名。
     var skippedPackKeepNames: [String] = []
+    /// 卡上系统隐藏条目（.Spotlight-V100/.Trashes 等）：
+    /// 不删除、不放入，预览单独说明，留着不影响 Switch。
+    var ignoredSystemNames: [String] = []
     /// 旧 atmosphere/contents 存在，升级时合并保留。
     var mergeContents: Bool = false
 
@@ -117,6 +120,26 @@ struct SDCardUpgradePlan: Equatable, Sendable {
         let lowered = Set(childDirectoryNames.map { $0.lowercased() })
         return lowered.contains("atmosphere")
             && lowered.contains("bootloader")
+    }
+
+    /// macOS/Windows/Linux 在卷根自动生成的系统条目。
+    /// .Spotlight-V100/.Trashes 等普通用户权限删不掉，
+    /// 一键升级绝不能把它们算进删除清单：删失败中止会
+    /// 把已删一半的大气层留在卡上，开机直接 fatal error。
+    /// 这些条目与 Switch 无关，跳过不删、留着无影响。
+    static let systemEntryNames: Set<String> = [
+        ".spotlight-v100", ".spotlight", ".trashes", ".fseventsd",
+        ".ds_store", ".documentrevisions-v100", ".temporaryitems",
+        ".apdisk", ".appledouble", ".appledb", ".appledesktop",
+        ".lsoverflow", ".metadata_never_index",
+        "system volume information", "$recycle.bin", "recycler",
+    ]
+
+    static func isSystemEntry(_ name: String) -> Bool {
+        let lowered = name.lowercased()
+        return systemEntryNames.contains(lowered)
+            || lowered.hasPrefix("._")
+            || lowered.hasPrefix(".trash-")
     }
 
     static func make(existingNames: [String], packNames: [String],
@@ -130,10 +153,15 @@ struct SDCardUpgradePlan: Equatable, Sendable {
             }
         }
         return SDCardUpgradePlan(
-            deleteNames: sorted(existingNames.filter { !isKeep($0) }),
-            installNames: sorted(packNames.filter { !isKeep($0) }),
+            deleteNames: sorted(existingNames.filter {
+                !isKeep($0) && !isSystemEntry($0)
+            }),
+            installNames: sorted(packNames.filter {
+                !isKeep($0) && !isSystemEntry($0)
+            }),
             keepNames: sorted(existingNames.filter(isKeep)),
             skippedPackKeepNames: sorted(packNames.filter(isKeep)),
+            ignoredSystemNames: sorted(existingNames.filter(isSystemEntry)),
             mergeContents: oldHasContents)
     }
 }
