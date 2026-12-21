@@ -13,6 +13,8 @@ public final class SpeedCalculator: @unchecked Sendable {
     private var smoothedSpeed: Double = 0
     /// 字节最后一次增长的采样时刻：停滞判据。
     private var lastIncreaseAt: Date?
+    /// 采样在传输线程、停滞轮询读在 UI 线程，读写全走锁。
+    private let lock = NSLock()
 
     public init(startTime: Date = Date(), windowSize: TimeInterval = 5.0,
                 baselineBytes: UInt64 = 0) {
@@ -22,6 +24,10 @@ public final class SpeedCalculator: @unchecked Sendable {
     }
 
     public func addSample(totalBytes: UInt64, at timestamp: Date = Date()) {
+        lock.withLock { addSampleLocked(totalBytes: totalBytes, at: timestamp) }
+    }
+
+    private func addSampleLocked(totalBytes: UInt64, at timestamp: Date) {
         // 与上一采样间隔太短（成批到达）只更新字节不算瞬时速率，
         // 否则几十 MB 除以毫秒级间隔，速度直接爆表。
         if let last = samples.last {
@@ -51,6 +57,14 @@ public final class SpeedCalculator: @unchecked Sendable {
     /// 轮询方传真实当前时间，停滞才能在无新样本时被看见。
     public func currentStats(totalBytes: UInt64, remainingBytes: UInt64,
                              at timestamp: Date? = nil) -> TransferStats {
+        lock.withLock {
+            currentStatsLocked(totalBytes: totalBytes,
+                               remainingBytes: remainingBytes, at: timestamp)
+        }
+    }
+
+    private func currentStatsLocked(totalBytes: UInt64, remainingBytes: UInt64,
+                                    at timestamp: Date?) -> TransferStats {
         let now = timestamp ?? samples.last?.timestamp ?? Date()
         let elapsed = max(now.timeIntervalSince(startTime), 0)
         // 停滞：超过一个窗口字节没增长。瞬时速度归零、

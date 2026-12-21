@@ -4,7 +4,7 @@ import Localization
 import Darwin
 #endif
 
-/// 原生 FTP 上传：自己走 PASV + STOR，逐块发送并按 send()
+/// 原生 FTP 上传：自己走 PASV/EPSV + STOR，逐块发送并按 send()
 /// 实际返回的字节计数。旧方案解析 curl --progress-bar 的
 /// 百分比再乘文件大小推算字节，真机出现 18 秒 801MB、
 /// 44.6MB/s 的假象（实际约 5MB/s），百分比与真实发送量
@@ -16,6 +16,21 @@ import Darwin
 public final class FTPUploadClient: FTPUploadClientProtocol, @unchecked Sendable {
 
     public init() {}
+
+    /// 解析 EPSV 的 229 应答：`229 Entering Extended Passive
+    /// Mode (|||6446|)`。分隔符是括号内第一个字符，字段依次
+    /// 为协议/地址（EPSV 应答里为空）/端口。格式不对返回 nil。
+    static func parseExtendedPassivePort(_ text: String) -> UInt16? {
+        guard let open = text.firstIndex(of: "("),
+              let close = text.firstIndex(of: ")"), open < close else { return nil }
+        let inside = text[text.index(after: open)..<close]
+        guard let delimiter = inside.first, !delimiter.isNumber else { return nil }
+        let parts = inside.split(separator: delimiter,
+                                 omittingEmptySubsequences: false)
+        guard parts.count == 5,
+              let port = Int(parts[3]), (1...65535).contains(port) else { return nil }
+        return UInt16(port)
+    }
 
     public func upload(
         file: URL,
@@ -239,15 +254,8 @@ private final class FTPUploadSession: @unchecked Sendable {
         try sendCommand("TYPE I")
         try expectReply(codes: [200], stage: tr("设置二进制模式"))
 
-        try sendCommand("PASV")
-        let pasvReply = try readReply(stage: tr("打开数据通道"))
-        guard pasvReply.code == 227,
-              let passive = FTPReplyParser.parsePassiveAddress(pasvReply.text) else {
-            throw replyError(pasvReply, stage: tr("打开数据通道"))
-        }
-        // DBI 回的地址若是 0.0.0.0 就用控制连接的地址。
-        let dataHost = passive.host == "0.0.0.0" ? connection.host : passive.host
-        let dataFD = try connectSocket(host: dataHost, port: passive.port,
+        let passive = try openPassiveDataEndpoint()
+        let dataFD = try connectSocket(host: passive.host, port: passive.port,
                                        timeout: 10, role: .data)
         defer { registry.unregisterAndClose(dataFD) }
         // 发送缓冲压小：已计数贴近对端实收。发送超时 120 秒
@@ -292,6 +300,49 @@ private final class FTPUploadSession: @unchecked Sendable {
         onProgress(fileSize)
         onLog(trf("{0} 上传完成，以 Switch 显示为准。", file.lastPathComponent))
         try? sendCommand("QUIT")
+    }
+
+    /// 打开被动数据通道。控制连接是 IPv6 时先走 EPSV
+    /// （RFC 2428）：PASV 的 227 应答只能带 IPv4 地址，
+    /// 纯 IPv6 网络下数据通道连不上。EPSV 被拒（旧 DBI
+    /// 不认）再回落 PASV——双栈时 227 的 IPv4 地址仍可达。
+    /// IPv4 控制连接保持原 PASV 路径不变。
+    private func openPassiveDataEndpoint() throws -> (host: String, port: UInt16) {
+        if controlConnectionIsIPv6() {
+            // 发送/读应答出错（断开、取消）直接抛，不回落：
+            // 连接已死时再发 PASV 只会多等一个超时。
+            try sendCommand("EPSV")
+            let reply = try readReply(stage: tr("打开数据通道"))
+            if reply.code == 229,
+               let port = FTPUploadClient.parseExtendedPassivePort(reply.text) {
+                // EPSV 应答不带地址：数据通道连控制连接同一主机。
+                return (connection.host, port)
+            }
+            // EPSV 被拒/应答看不懂，回落 PASV 再试。
+        }
+        try sendCommand("PASV")
+        let pasvReply = try readReply(stage: tr("打开数据通道"))
+        guard pasvReply.code == 227,
+              let passive = FTPReplyParser.parsePassiveAddress(pasvReply.text) else {
+            throw replyError(pasvReply, stage: tr("打开数据通道"))
+        }
+        // DBI 回的地址若是 0.0.0.0 就用控制连接的地址。
+        let dataHost = passive.host == "0.0.0.0" ? connection.host : passive.host
+        return (dataHost, passive.port)
+    }
+
+    private func controlConnectionIsIPv6() -> Bool {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(controlFD, $0, &length)
+            }
+        }
+        if result == 0 {
+            return address.ss_family == sa_family_t(AF_INET6)
+        }
+        return connection.host.contains(":")
     }
 
     // MARK: - 文件发送

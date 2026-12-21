@@ -10,6 +10,34 @@ private final class USBCancellationFlag: @unchecked Sendable {
     var isCancelled: Bool { lock.withLock { cancelled } }
 }
 
+/// 已连接设备的物理身份：总线号 + 端口路径（拓扑位置，
+/// 重新枚举后不变、不同插口必不同），端口路径拿不到时
+/// 退回总线号 + 设备地址（重新枚举后地址会变，匹配不上
+/// 就拒绝，绝不猜）。reset 重试只认身份完全对上的那台，
+/// 多台 Switch 同时插着也不会碰另一台。
+struct USBDeviceIdentity: Equatable, Sendable {
+    let busNumber: UInt8
+    let deviceAddress: UInt8
+    let portPath: [UInt8]
+
+    func matches(_ other: USBDeviceIdentity) -> Bool {
+        guard busNumber == other.busNumber else { return false }
+        if !portPath.isEmpty, !other.portPath.isEmpty {
+            return portPath == other.portPath
+        }
+        return deviceAddress == other.deviceAddress
+    }
+
+    /// 从候选里挑身份对上的那台：没有已连接身份、没对上、
+    /// 或对上不止一台，一律返回 nil（宁可不 reset 也不误伤）。
+    static func selectIndex(candidates: [USBDeviceIdentity],
+                            target: USBDeviceIdentity?) -> Int? {
+        guard let target else { return nil }
+        let matched = candidates.indices.filter { candidates[$0].matches(target) }
+        return matched.count == 1 ? matched[0] : nil
+    }
+}
+
 /// Adapter: wraps libusb's blocking C API into Swift async TransportProtocol.
 /// All libusb calls run on a dedicated serial DispatchQueue to avoid blocking
 /// the Swift cooperative thread pool.
@@ -35,6 +63,9 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     private var retired: [(handle: OpaquePointer?, context: OpaquePointer?)] = []
     private var inEndpoint: UInt8 = 0x81
     private var outEndpoint: UInt8 = 0x01
+    /// openDevice 时记下的已连接设备身份，reset 重试按它
+    /// 认设备；cleanup 时清除（断开后不再碰任何设备）。
+    private var connectedIdentity: USBDeviceIdentity?
 
     /// 借用当前 handle（引用计数 +1），用完必须 releaseHandle。
     private func acquireHandle() -> OpaquePointer? {
@@ -136,6 +167,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
     /// 感知不到，报成功就是假通知。失败再开独立
     /// context 重试，共 3 次。
     private func resetDevice() -> Bool {
+        let identity = handleLock.withLock { connectedIdentity }
         if let current = acquireHandle() {
             // 借用期间 cleanup 只退役不 close，reset 不会
             // 用到已关闭的 handle。
@@ -147,13 +179,18 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                 return true
             }
         }
+        // 重试只开身份对上的那台。旧版按 VID/PID 盲开第一台，
+        // 多台 Switch 同时插着时可能去配置/reset 另一台；
+        // 没有已连接身份（从未连上/已断开）直接放弃，不碰设备。
+        guard identity != nil else { return false }
         for attempt in 0..<3 {
             if attempt > 0 { Thread.sleep(forTimeInterval: 0.3) }
             var ctx: OpaquePointer?
             guard libusb_init(&ctx) == 0, let ctx else { continue }
             defer { libusb_exit(ctx) }
-            guard let dev = libusb_open_device_with_vid_pid(
-                ctx, Self.vendorID, Self.productID) else { continue }
+            guard let dev = openIdentityMatchedDevice(ctx: ctx,
+                                                      identity: identity)
+            else { continue }
             let unconfigure = libusb_set_configuration(dev, 0)
             let reset = libusb_reset_device(dev)
             libusb_close(dev)
@@ -163,6 +200,46 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
             }
         }
         return false
+    }
+
+    /// 枚举 VID/PID 候选，只打开身份唯一对上的那台；
+    /// 对不上/对上多台返回 nil。
+    private func openIdentityMatchedDevice(
+        ctx: OpaquePointer, identity: USBDeviceIdentity?) -> OpaquePointer? {
+        var list: UnsafeMutablePointer<OpaquePointer?>?
+        let count = libusb_get_device_list(ctx, &list)
+        guard count >= 0, let list else { return nil }
+        defer { libusb_free_device_list(list, 1) }
+
+        var devices: [OpaquePointer] = []
+        var identities: [USBDeviceIdentity] = []
+        for index in 0..<count {
+            guard let device = list[index] else { continue }
+            var descriptor = libusb_device_descriptor()
+            guard libusb_get_device_descriptor(device, &descriptor) == 0,
+                  descriptor.idVendor == Self.vendorID,
+                  descriptor.idProduct == Self.productID else { continue }
+            devices.append(device)
+            identities.append(Self.identity(of: device))
+        }
+        guard let selected = USBDeviceIdentity.selectIndex(
+            candidates: identities, target: identity) else { return nil }
+        var devHandle: OpaquePointer?
+        guard libusb_open(devices[selected], &devHandle) == 0 else { return nil }
+        return devHandle
+    }
+
+    private static func identity(of device: OpaquePointer) -> USBDeviceIdentity {
+        var ports = [UInt8](repeating: 0, count: 7)
+        let portCount = ports.withUnsafeMutableBufferPointer { buffer in
+            libusb_get_port_numbers(device, buffer.baseAddress,
+                                    Int32(buffer.count))
+        }
+        return USBDeviceIdentity(
+            busNumber: libusb_get_bus_number(device),
+            deviceAddress: libusb_get_device_address(device),
+            portPath: portCount > 0 ? Array(ports[0..<Int(portCount)]) : []
+        )
     }
 
     public func read(maxLength: Int) async throws -> Data {
@@ -435,7 +512,11 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
         guard let dev else {
             throw USBError.deviceNotFound
         }
-        handleLock.withLock { self.handle = dev }
+        let identity = libusb_get_device(dev).map { Self.identity(of: $0) }
+        handleLock.withLock {
+            self.handle = dev
+            self.connectedIdentity = identity
+        }
 
         // Detach kernel driver if active
         if libusb_kernel_driver_active(dev, 0) == 1 {
@@ -494,6 +575,7 @@ public final class USBTransport: TransportProtocol, @unchecked Sendable {
                     handle = nil
                     context = nil
                 }
+                connectedIdentity = nil
                 guard handleUsers == 0, !retired.isEmpty else { return [] }
                 let drained = retired
                 retired = []

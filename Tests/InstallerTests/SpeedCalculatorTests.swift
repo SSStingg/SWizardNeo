@@ -141,3 +141,39 @@ final class SpeedCalculatorTests: XCTestCase {
         XCTAssertEqual(stats.estimatedTimeRemaining, 0)
     }
 }
+
+extension SpeedCalculatorTests {
+    // 停滞判定：字节超一个窗口没增长，轮询读（传真实当前
+    // 时间）必须看到瞬时速度归零、ETA 消失，不能冻在旧值。
+    func testStalledWhenPolledAfterWindowWithoutIncrease() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let calc = SpeedCalculator(startTime: start, windowSize: 5.0)
+        calc.addSample(totalBytes: 0, at: start)
+        calc.addSample(totalBytes: 5_000_000, at: start.addingTimeInterval(1))
+
+        let moving = calc.currentStats(totalBytes: 5_000_000,
+                                       remainingBytes: 5_000_000,
+                                       at: start.addingTimeInterval(3))
+        XCTAssertGreaterThan(moving.bytesPerSecond, 0)
+        XCTAssertNotNil(moving.estimatedTimeRemaining)
+
+        let stalled = calc.currentStats(totalBytes: 5_000_000,
+                                        remainingBytes: 5_000_000,
+                                        at: start.addingTimeInterval(7))
+        XCTAssertEqual(stalled.bytesPerSecond, 0)
+        XCTAssertNil(stalled.estimatedTimeRemaining)
+    }
+
+    // 已传完不算停滞：收尾统计保持 ETA 0。
+    func testCompletedIsNotStalled() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let calc = SpeedCalculator(startTime: start, windowSize: 5.0)
+        calc.addSample(totalBytes: 0, at: start)
+        calc.addSample(totalBytes: 5_000_000, at: start.addingTimeInterval(1))
+
+        let done = calc.currentStats(totalBytes: 5_000_000,
+                                     remainingBytes: 0,
+                                     at: start.addingTimeInterval(60))
+        XCTAssertEqual(done.estimatedTimeRemaining, 0)
+    }
+}

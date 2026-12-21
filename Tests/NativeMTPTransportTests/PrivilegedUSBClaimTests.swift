@@ -62,7 +62,7 @@ final class PrivilegedUSBClaimTests: XCTestCase {
 
     func testClaimFailedIncludesDetail() {
         let error = IOUSBHostError.claimFailed("Privileged claim failed: timeout")
-        XCTAssertTrue(error.errorDescription!.contains("特权接管失败"))
+        XCTAssertTrue(error.errorDescription!.contains("Privileged claim failed: timeout"))
     }
     // pipe 先读后等：输出远超 pipe 缓冲（64KB）也不能死锁。
     // 旧版先 waitUntilExit 再读，子进程阻塞 write、父进程

@@ -174,3 +174,23 @@ extension TransferProgressTests {
         XCTAssertEqual(progress.liveElapsedTime, 53.4, accuracy: 1)
     }
 }
+
+extension TransferProgressTests {
+    // 停滞接线：进度回调停了以后，overallStats/stats(at:)
+    // 按当前时间现算，瞬时速度归零、ETA 消失，不冻旧值。
+    func testStatsShowStallAfterProgressStops() {
+        let progress = TransferProgress()
+        progress.register(name: "game.nsp", totalBytes: 1000)
+        progress.beginTransfer(at: Date().addingTimeInterval(-10))
+        progress.updateProgress(fileName: "game.nsp", transferredBytes: 500)
+
+        let now = Date()
+        XCTAssertGreaterThan(progress.stats(at: now).bytesPerSecond, 0)
+        XCTAssertNotNil(progress.stats(at: now).estimatedTimeRemaining)
+        XCTAssertGreaterThan(progress.overallStats.bytesPerSecond, 0)
+
+        let stalled = progress.stats(at: now.addingTimeInterval(6))
+        XCTAssertEqual(stalled.bytesPerSecond, 0)
+        XCTAssertNil(stalled.estimatedTimeRemaining)
+    }
+}

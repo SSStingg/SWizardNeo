@@ -19,7 +19,25 @@ public final class TransferProgress: @unchecked Sendable {
 
     public var files: [FileProgress] = []
     public var currentFileName: String?
-    public var overallStats: TransferStats = .zero
+    /// 实时统计：每次读都按当前时间现算。旧版是刷新时存下的
+    /// 快照，进度回调一停（停滞/断流）瞬时速度与 ETA 就冻在
+    /// 旧值上，SpeedCalculator 的停滞判定永远没人轮询到。
+    /// 界面 TimelineView 每秒重绘读这里，停滞超窗口后瞬时
+    /// 速度归零、ETA 消失。
+    public var overallStats: TransferStats { stats() }
+
+    public func stats(at date: Date = Date()) -> TransferStats {
+        guard let speedCalculator else { return .zero }
+        let totalTransferred = files.reduce(0) { $0 + $1.transferredBytes }
+        let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
+        let remaining = totalBytes > totalTransferred
+            ? totalBytes - totalTransferred : 0
+        return speedCalculator.currentStats(
+            totalBytes: totalTransferred,
+            remainingBytes: remaining,
+            at: date
+        )
+    }
 
     private var speedCalculator: SpeedCalculator?
     /// 每文件已实际发送的字节区间（合并后）。DBIbackend 是随机读：
@@ -153,14 +171,7 @@ public final class TransferProgress: @unchecked Sendable {
         }
 
         let totalTransferred = files.reduce(0) { $0 + $1.transferredBytes }
-        let totalBytes = files.reduce(0) { $0 + $1.totalBytes }
-        let remaining = totalBytes > totalTransferred ? totalBytes - totalTransferred : 0
-
         speedCalculator?.addSample(totalBytes: totalTransferred)
-        overallStats = speedCalculator?.currentStats(
-            totalBytes: totalTransferred,
-            remainingBytes: remaining
-        ) ?? .zero
     }
 
     /// Keeps the queued files but starts every one from 0% (used when retrying).
@@ -173,7 +184,6 @@ public final class TransferProgress: @unchecked Sendable {
         sentRanges.removeAll()
         transferStartedAt = nil
         baselineTransferred = 0
-        overallStats = .zero
     }
 
     public func clear() {
@@ -183,6 +193,5 @@ public final class TransferProgress: @unchecked Sendable {
         sentRanges.removeAll()
         transferStartedAt = nil
         baselineTransferred = 0
-        overallStats = .zero
     }
 }

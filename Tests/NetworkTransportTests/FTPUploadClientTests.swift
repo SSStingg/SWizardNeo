@@ -192,6 +192,70 @@ extension FTPUploadClientTests {
         close(c2); close(d1); close(d2)
     }
 
+    func testParseExtendedPassivePort() {
+        XCTAssertEqual(FTPUploadClient.parseExtendedPassivePort(
+            "229 Entering Extended Passive Mode (|||6446|)"), 6446)
+        XCTAssertEqual(FTPUploadClient.parseExtendedPassivePort(
+            "229 Entering Extended Passive Mode (!!!5000!)"), 5000)
+        XCTAssertNil(FTPUploadClient.parseExtendedPassivePort(
+            "229 no port here"))
+        XCTAssertNil(FTPUploadClient.parseExtendedPassivePort(
+            "229 Entering Extended Passive Mode (|||0|)"))
+        XCTAssertNil(FTPUploadClient.parseExtendedPassivePort(
+            "229 Entering Extended Passive Mode (|||99999|)"))
+        XCTAssertNil(FTPUploadClient.parseExtendedPassivePort(
+            "227 Entering Passive Mode (127,0,0,1,19,136)"))
+    }
+
+    /// 纯 IPv6 控制连接必须走 EPSV 开数据通道（PASV 的
+    /// 227 只能带 IPv4 地址），且不发 PASV。
+    func testIPv6UploadUsesEPSV() async throws {
+        let server = FakeFTPServer()
+        server.useIPv6Control = true
+        server.useIPv6Data = true
+        server.storFinalReply = "226 Done"
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_epsv_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        try await FTPUploadClient().upload(
+            file: file,
+            to: FTPConnectionInfo(host: "::1", port: port),
+            onProgress: { _ in }, onLog: { _ in })
+
+        XCTAssertTrue(server.commands.contains("EPSV"),
+                      "IPv6 必须发 EPSV，实际命令：\(server.commands)")
+        XCTAssertFalse(server.commands.contains("PASV"),
+                       "EPSV 成功后不应再发 PASV，实际命令：\(server.commands)")
+    }
+
+    /// EPSV 被拒（旧 DBI 不认）时回落 PASV，双栈仍能传。
+    func testIPv6UploadFallsBackToPASVWhenEPSVRejected() async throws {
+        let server = FakeFTPServer()
+        server.useIPv6Control = true
+        server.rejectEPSV = true
+        server.storFinalReply = "226 Done"
+        let port = try server.start()
+        defer { server.stop() }
+
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_epsv_fallback_\(UUID().uuidString).nsp")
+        try Data(count: 64 * 1024).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        try await FTPUploadClient().upload(
+            file: file,
+            to: FTPConnectionInfo(host: "::1", port: port),
+            onProgress: { _ in }, onLog: { _ in })
+
+        XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
+                       ["EPSV", "PASV"])
+    }
+
     private func waitUntil(timeout: TimeInterval,
                            _ condition: @escaping () -> Bool) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
@@ -226,14 +290,21 @@ private final class FakeFTPServer: @unchecked Sendable {
     /// 数据连接开始 recv 前的延迟：让客户端先收到异常
     /// 应答并 RST，再看数据连接终止方式。
     var dataReadDelay: TimeInterval = 0
+    /// 控制/数据监听改走 IPv6 ::1（EPSV 测试用）。
+    var useIPv6Control = false
+    var useIPv6Data = false
+    /// EPSV 回 502，测客户端回落 PASV。
+    var rejectEPSV = false
 
     var commands: [String] { lock.withLock { recordedCommands } }
     var dataResult: String? { lock.withLock { recordedDataResult } }
     private var isStopped: Bool { lock.withLock { stopped } }
 
     func start() throws -> UInt16 {
-        let control = try Self.makeListener()
-        let data = try Self.makeListener()
+        let control = useIPv6Control
+            ? try Self.makeListenerIPv6() : try Self.makeListener()
+        let data = useIPv6Data
+            ? try Self.makeListenerIPv6() : try Self.makeListener()
         controlListener = control.fd
         dataListener = data.fd
         dataPort = data.port
@@ -264,6 +335,13 @@ private final class FakeFTPServer: @unchecked Sendable {
             case "PASV":
                 Self.sendLine(conn, "227 Entering Passive Mode "
                     + "(127,0,0,1,\(dataPort / 256),\(dataPort % 256)).")
+            case "EPSV":
+                if rejectEPSV {
+                    Self.sendLine(conn, "502 EPSV not implemented")
+                } else {
+                    Self.sendLine(conn, "229 Entering Extended Passive Mode "
+                        + "(|||\(dataPort)|)")
+                }
             case "STOR":
                 Self.sendLine(conn, "150 Opening data connection")
                 if let storFinalReply {
@@ -351,6 +429,41 @@ private final class FakeFTPServer: @unchecked Sendable {
             }
         }
         return (fd, UInt16(bigEndian: actual.sin_port))
+    }
+
+    private static func makeListenerIPv6() throws -> (fd: Int32, port: UInt16) {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET6
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo("::1", "0", &hints, &result) == 0,
+              let first = result else {
+            throw FTPUploadError.connectionFailed("getaddrinfo ::1 失败")
+        }
+        defer { freeaddrinfo(result) }
+        let fd = socket(first.pointee.ai_family,
+                        first.pointee.ai_socktype,
+                        first.pointee.ai_protocol)
+        guard fd >= 0 else {
+            throw FTPUploadError.connectionFailed("socket 失败")
+        }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR,
+                   &reuse, socklen_t(MemoryLayout<Int32>.size))
+        guard bind(fd, first.pointee.ai_addr,
+                   first.pointee.ai_addrlen) == 0,
+              listen(fd, 1) == 0 else {
+            close(fd)
+            throw FTPUploadError.connectionFailed("bind/listen 失败")
+        }
+        var actual = sockaddr_in6()
+        var length = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        withUnsafeMutablePointer(to: &actual) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                _ = getsockname(fd, $0, &length)
+            }
+        }
+        return (fd, UInt16(bigEndian: actual.sin6_port))
     }
 
     private static func setRecvTimeout(_ fd: Int32, seconds: Int) {

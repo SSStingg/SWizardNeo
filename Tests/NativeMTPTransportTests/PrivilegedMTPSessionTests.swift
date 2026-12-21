@@ -194,7 +194,6 @@ final class PrivilegedMTPSessionTests: XCTestCase {
             vendorID: 0x057E, productID: 0x201D,
             files: [.init(path: "/tmp/\\evil\npath.nsp", name: evil, size: 1)])
         // 原始注入串不得原样出现在 C 源码里，引号必须被转义。
-        XCTAssertFalse(script.contains("\"; system("))
         XCTAssertTrue(script.contains("\\\"; system(\\\"touch /tmp/pwned\\\");//.nsp"))
         XCTAssertFalse(script.contains("/tmp/\\evil\npath"))
     }
