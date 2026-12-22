@@ -1996,7 +1996,15 @@ final class HekateUSBState {
                 return failure(tr("已取消检查整合包，未做任何改动。"))
             }
             let name = child.lastPathComponent
-            if SDCardKeepHint.folderNames.contains(name.lowercased()) {
+            // switch/Nintendo 仅当卡上已有同名才跳过（与 plan
+            // 同口径），卡上没有时正常收集放入、计入 jobs/
+            // 4GiB 预检；emuMMC 整合包里有也不放入。
+            if SDCardKeepHint.folderNames.contains(name.lowercased()),
+               name.lowercased() == "emummc"
+                || rootChildren.contains(where: {
+                    $0.lastPathComponent.lowercased()
+                        == name.lowercased()
+                }) {
                 continue
             }
             if SDCardUpgradePlan.isSystemEntry(name) { continue }

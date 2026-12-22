@@ -96,8 +96,10 @@ enum SDFolderHints {
     }
 }
 
-/// 一键升级整合包清单：保留 switch/Nintendo/emuMMC 不动，
-/// 其余旧条目全删，整合包新条目全放入；
+/// 一键升级整合包清单：卡上已有的 switch/Nintendo/emuMMC
+/// 一律不删不动；整合包的 switch/Nintendo 仅当卡上没有
+/// 时放入，卡上有就跳过保留原有；整合包的 emuMMC
+/// 永远不放入。其余旧条目全删，新条目全放入；
 /// atmosphere/contents 旧金手指合并保留不被覆盖。
 struct SDCardUpgradePlan: Equatable, Sendable {
     /// 卡上将删除的顶层条目名。
@@ -149,15 +151,26 @@ struct SDCardUpgradePlan: Equatable, Sendable {
                 $0.localizedStandardCompare($1) == .orderedAscending
             }
         }
+        // 整合包 switch/Nintendo 仅当卡上已有同名（大小写
+        // 不敏感）才跳过，卡上没有就正常放入；emuMMC
+        // 整合包里正常不会有，即使有也永远不放入。
+        let existingLower = Set(existingNames.map { $0.lowercased() })
+        func isSkippedPackKeep(_ name: String) -> Bool {
+            let lowered = name.lowercased()
+            guard isKeep(name) else { return false }
+            return lowered == "emummc"
+                || existingLower.contains(lowered)
+        }
         return SDCardUpgradePlan(
             deleteNames: sorted(existingNames.filter {
                 !isKeep($0) && !isSystemEntry($0)
             }),
             installNames: sorted(packNames.filter {
-                !isKeep($0) && !isSystemEntry($0)
+                !isSkippedPackKeep($0) && !isSystemEntry($0)
             }),
             keepNames: sorted(existingNames.filter(isKeep)),
-            skippedPackKeepNames: sorted(packNames.filter(isKeep)),
+            skippedPackKeepNames: sorted(
+                packNames.filter(isSkippedPackKeep)),
             ignoredSystemNames: sorted(existingNames.filter(isSystemEntry)),
             mergeContents: oldHasContents)
     }

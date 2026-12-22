@@ -321,10 +321,18 @@ enum UpgradeBackupEngine {
         }
 
         // 1. 删新条目：放入的 + 原删除清单的顶层条目，
-        //    保留三文件夹与系统条目绝不碰；
+        //    系统条目绝不碰；保留三文件夹卡上原有的绝不碰，
+        //    但卡上原本没有、这次从整合包放入的（在
+        //    installNames 里）回滚时必须删掉恢复原状；
         //    atmosphere 只删 contents/点开头以外。
         let targets = Set((installNames + deleteNames)
             .map { $0.lowercased() })
+        let installedKeepNames = Set(installNames.map { $0.lowercased() })
+            .intersection(SDCardKeepHint.folderNames)
+        func isProtectedKeep(_ name: String) -> Bool {
+            SDCardKeepHint.folderNames.contains(name.lowercased())
+                && !installedKeepNames.contains(name.lowercased())
+        }
         func cleanupChildren(_ url: URL,
                              keys: [URLResourceKey]? = nil) -> [URL] {
             do {
@@ -338,7 +346,7 @@ enum UpgradeBackupEngine {
         for child in cleanupChildren(volumeURL) {
             let name = child.lastPathComponent
             guard targets.contains(name.lowercased()),
-                  !SDCardKeepHint.folderNames.contains(name.lowercased()),
+                  !isProtectedKeep(name),
                   !SDCardUpgradePlan.isSystemEntry(name) else { continue }
             if mergeContents, name.lowercased() == "atmosphere" {
                 for sub in cleanupChildren(child)
@@ -506,7 +514,7 @@ enum UpgradeBackupEngine {
             let name = child.lastPathComponent
             let key = name.lowercased()
             guard targets.contains(key), !originalNames.contains(key),
-                  !SDCardKeepHint.folderNames.contains(key),
+                  !isProtectedKeep(name),
                   !SDCardUpgradePlan.isSystemEntry(name),
                   !(mergeContents && key == "atmosphere") else { continue }
             problems.append(name)

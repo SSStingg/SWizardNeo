@@ -139,6 +139,100 @@ final class FileSelectionTests: XCTestCase {
         XCTAssertTrue(plan.mergeContents)
     }
 
+    func testUpgradePlanKeepFoldersInstalledWhenMissingOnCard() {
+        // 卡上没有 switch/Nintendo 时，整合包里的照常放入
+        for keep in ["switch", "Nintendo"] {
+            let plan = SDCardUpgradePlan.make(
+                existingNames: ["atmosphere", "bootloader"],
+                packNames: ["atmosphere", "bootloader", keep],
+                oldHasContents: false)
+            XCTAssertTrue(plan.installNames.contains(keep), keep)
+            XCTAssertTrue(plan.skippedPackKeepNames.isEmpty, keep)
+            XCTAssertTrue(plan.keepNames.isEmpty, keep)
+        }
+        // emuMMC 不管卡上有没有，整合包里的永远不放入
+        let emummc = SDCardUpgradePlan.make(
+            existingNames: ["atmosphere", "bootloader"],
+            packNames: ["atmosphere", "bootloader", "emuMMC"],
+            oldHasContents: false)
+        XCTAssertFalse(emummc.installNames.contains("emuMMC"))
+        XCTAssertEqual(emummc.skippedPackKeepNames, ["emuMMC"])
+        // 卡上有同名才跳过整合包的、保留卡上原有
+        let existing = SDCardUpgradePlan.make(
+            existingNames: ["atmosphere", "bootloader", "switch"],
+            packNames: ["atmosphere", "bootloader", "switch",
+                        "Nintendo"],
+            oldHasContents: false)
+        XCTAssertEqual(existing.skippedPackKeepNames, ["switch"])
+        XCTAssertFalse(existing.installNames.contains("switch"))
+        XCTAssertTrue(existing.installNames.contains("Nintendo"))
+        // 大小写不同也算卡上已有：卡上 Switch、整合包 switch 跳过
+        let cased = SDCardUpgradePlan.make(
+            existingNames: ["atmosphere", "bootloader", "Switch",
+                           "NINTENDO", "EmuMMC"],
+            packNames: ["atmosphere", "bootloader", "switch",
+                        "Nintendo", "emuMMC"],
+            oldHasContents: false)
+        XCTAssertEqual(Set(cased.skippedPackKeepNames),
+                       ["switch", "Nintendo", "emuMMC"])
+        XCTAssertEqual(Set(cased.installNames),
+                       ["atmosphere", "bootloader"])
+        XCTAssertEqual(Set(cased.keepNames),
+                       ["Switch", "NINTENDO", "EmuMMC"])
+    }
+
+    func testOneClickUpgradeInstallsKeepFoldersMissingOnCard() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sd = base.appendingPathComponent("sd", isDirectory: true)
+        let pack = base.appendingPathComponent("pack", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        func write(_ root: URL, _ relative: String,
+                   _ contents: String) throws {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        func read(_ root: URL, _ relative: String) -> String? {
+            try? String(contentsOf: root.appendingPathComponent(relative),
+                        encoding: .utf8)
+        }
+        // 卡上只有旧 atmosphere/bootloader，没有保留三文件夹
+        try write(sd, "atmosphere/package3", "old")
+        try write(sd, "bootloader/old.bin", "old")
+        try write(pack, "atmosphere/package3", "new")
+        try write(pack, "bootloader/update.bin", "new")
+        try write(pack, "switch/homebrew.nro", "nro")
+        try write(pack, "Nintendo/content.dat", "nin")
+        try write(pack, "emuMMC/emummc.ini", "ini")
+
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = base.appendingPathComponent(
+            "backups", isDirectory: true)
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        let preview = try XCTUnwrap(state.upgradePreview)
+        XCTAssertFalse(preview.plan.skippedPackKeepNames
+            .contains("switch"))
+        XCTAssertTrue(Set(preview.plan.installNames).isSuperset(
+            of: ["switch", "Nintendo"]))
+        XCTAssertFalse(preview.plan.installNames.contains("emuMMC"))
+        XCTAssertEqual(preview.plan.skippedPackKeepNames, ["emuMMC"])
+        state.requestUpgradeConfirm()
+        state.requestUpgradeDangerConfirm()
+        await state.confirmUpgrade()
+        XCTAssertNil(state.errorMessage)
+        XCTAssertTrue(state.upgradeCompletedPrompt)
+        // 卡上原本没有的 switch/Nintendo 已从整合包放入；
+        // emuMMC 即使整合包里有也不放入
+        XCTAssertEqual(read(sd, "switch/homebrew.nro"), "nro")
+        XCTAssertEqual(read(sd, "Nintendo/content.dat"), "nin")
+        XCTAssertNil(read(sd, "emuMMC/emummc.ini"))
+        XCTAssertEqual(read(sd, "atmosphere/package3"), "new")
+    }
+
     func testOneClickUpgradeEndToEnd() async throws {
         let base = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
