@@ -26,6 +26,6 @@ final class MockFileServer: FileServing, @unchecked Sendable {
     }
 }
 
-enum MockFileServerError: Error {
+enum MockFileServerError: Error, Equatable {
     case fileNotFound(String)
 }

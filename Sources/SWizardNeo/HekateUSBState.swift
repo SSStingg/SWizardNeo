@@ -150,6 +150,70 @@ final class TransferCancelFlag: @unchecked Sendable {
     }
 }
 
+/// 阻塞等待看门狗（纯逻辑可测）：进度/心跳持续推进就绝不
+/// 误杀正常大文件拷贝；无进展先警告、到 stallAfter 请求
+/// 取消，取消后 graceAfterCancel 内 worker 仍不退出就放弃
+/// 等待（等待真正结束，worker 本身靠写计数闸门挡住新写
+/// 操作与弹出，直到它真退出）。用户主动取消同样起宽限
+/// 计时，阻塞在系统调用里的 worker 不会让界面无限等。
+struct StallWatchdog {
+    enum Decision: Equatable {
+        case waiting
+        case warn
+        case requestCancel
+        case abandon
+    }
+
+    let warnAfter: TimeInterval
+    let stallAfter: TimeInterval
+    let graceAfterCancel: TimeInterval
+    private var lastProgress: UInt64 = 0
+    private var lastProgressAt: Date
+    private var warned = false
+    private var cancelRequestedAt: Date?
+
+    init(now: Date = Date(), warnAfter: TimeInterval = 10,
+         stallAfter: TimeInterval = 60,
+         graceAfterCancel: TimeInterval = 30) {
+        self.warnAfter = warnAfter
+        self.stallAfter = stallAfter
+        self.graceAfterCancel = graceAfterCancel
+        lastProgressAt = now
+    }
+
+    mutating func evaluate(now: Date, progress: UInt64,
+                           isCancelled: Bool) -> Decision {
+        if progress != lastProgress {
+            lastProgress = progress
+            lastProgressAt = now
+            warned = false
+            // 取消后仍有进展说明 worker 在收尾，宽限重新计，
+            // 不在它快退出时放弃等待去并发回滚。
+            if cancelRequestedAt != nil {
+                cancelRequestedAt = isCancelled ? now : nil
+            }
+            return .waiting
+        }
+        if isCancelled, cancelRequestedAt == nil {
+            cancelRequestedAt = now
+        }
+        if let cancelAt = cancelRequestedAt,
+           now.timeIntervalSince(cancelAt) >= graceAfterCancel {
+            return .abandon
+        }
+        let stalledFor = now.timeIntervalSince(lastProgressAt)
+        if cancelRequestedAt == nil, stalledFor >= stallAfter {
+            cancelRequestedAt = now
+            return .requestCancel
+        }
+        if !warned, stalledFor >= warnAfter {
+            warned = true
+            return .warn
+        }
+        return .waiting
+    }
+}
+
 /// 线程安全写操作 in-flight 计数：后台 worker 真正退出
 /// 才减（取消后界面先复位、worker 还在写时计数仍 >0），
 /// 安全弹出据此等真收尾，不等界面状态。
@@ -458,6 +522,9 @@ final class HekateUSBState {
     /// 在主线程每秒执行，慢速 FAT 卡会把界面和文件面板拖到转圈。
     private var isScanningVolumes = false
     private var refreshGeneration = 0
+    /// 已报告过的 .swz-backup-* 残留路径（旧格式、原位
+    /// 已有同名条目等保留未删的，防每次刷新刷屏）。
+    private var reportedBackupResidues: Set<String> = []
     private var manualRefreshGeneration = -1
     private enum NamePromptResult: Sendable { case success(String), failure(String) }
     private var cancelRequested = false
@@ -846,8 +913,9 @@ final class HekateUSBState {
         let sweepPartials = transfer == nil && writeInFlight == 0
         let logBox = self.logBox
         let counter = writeCounter
+        let alreadyReported = reportedBackupResidues
         Task { [weak self] in
-            let (listed, directory) = await Self.runBlocking {
+            let (listed, directory, newlyReported) = await Self.runBlocking {
             var directory = currentURL
             var isDirectory: ObjCBool = false
             if !Self.isWithinVolume(directory, volumeURL: volumeURL)
@@ -856,21 +924,21 @@ final class HekateUSBState {
                 || !isDirectory.boolValue {
                 directory = volumeURL
             }
+            var newlyReported: Set<String> = []
             if sweepPartials {
-                let names = (try? FileManager.default
-                    .contentsOfDirectory(atPath: directory.path)) ?? []
-                for name in names where name.hasPrefix(".swz-partial-")
-                    && UUID(uuidString: String(name.dropFirst(".swz-partial-".count))) != nil {
-                    // 删前重查：捕获 sweepPartials 后若传输已开始，
-                    // 正在写的半成品绝不能被清扫删掉。
-                    guard counter.current == 0 else { break }
-                    let partial = directory.appendingPathComponent(name)
-                    do {
-                        try FileManager.default.removeItem(at: partial)
-                        logBox.log(trf("[Hekate USB] 已清扫半成品残留：{0}。", partial.path), .warning)
-                    } catch {
-                        logBox.log(trf("[Hekate USB] 半成品残留删除失败：{0}：{1}。请手动删除。", partial.path, error.localizedDescription), .error)
-                    }
+                // 清扫自家残留：.swz-partial-* 半成品直接删；
+                // .swz-backup-* 是目录替换时移开的旧目录，崩溃
+                // 残留可能是唯一副本——新格式编码了原目录名，
+                // 原位置缺失则把备份恢复回原名；原位置已有
+                // 同名条目无法证明是新目录落位（也可能是崩溃
+                // 后用户手动新建），保守保留并报告（去重），
+                // 绝不盲删唯一副本；旧格式无法证明归属，同样
+                // 只报告保留。写操作进行中绝不扫。
+                newlyReported = Self.sweepResidues(
+                    in: directory,
+                    isWriteActive: { counter.current != 0 },
+                    alreadyReported: alreadyReported) { message, level in
+                    logBox.log(message, level)
                 }
             }
             let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey,
@@ -889,8 +957,9 @@ final class HekateUSBState {
                 if $0.isDirectory != $1.isDirectory { return $0.isDirectory }
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }
-            return (listed, directory)
+            return (listed, directory, newlyReported)
             }
+            self?.reportedBackupResidues.formUnion(newlyReported)
             self?.applyRefresh(listed, directory: directory,
                                generation: generation)
         }
@@ -1467,7 +1536,24 @@ final class HekateUSBState {
 
     // MARK: - 传输（上传到 SD 卡 / 下载到 Mac，同一套拷贝引擎）
 
+    /// 拖放落点完整目标快照：松手当刻锁定目标目录 URL，
+    /// 异步读 URL 期间导航/过滤/滚动都不改落点。
+    func dropDestinationSnapshot(toFolder folder: HekateLocalItem? = nil)
+        -> URL? {
+        folder?.url ?? currentURL
+    }
+
     func upload(urls: [URL], toFolder folder: HekateLocalItem? = nil) async {
+        guard let destination = dropDestinationSnapshot(toFolder: folder)
+        else {
+            errorMessage = tr("SD 卡未挂载或当前目录未知，无法上传。")
+            logHandler(trf("[Hekate USB] 上传中止：当前目录未知（卷={0}）。", volume?.name ?? tr("无")), .error)
+            return
+        }
+        await upload(urls: urls, toDestination: destination)
+    }
+
+    func upload(urls: [URL], toDestination destination: URL) async {
         logHandler(trf("[Hekate USB] 收到上传请求：{0} 项（{1}）。", urls.count, urls.map(\.lastPathComponent).joined(separator: "、")), .info)
         guard !isEjecting else {
             errorMessage = tr("正在弹出 SD 卡，不能上传。")
@@ -1485,13 +1571,7 @@ final class HekateUSBState {
             logHandler(tr("[Hekate USB] 上传中止：文件列表为空。"), .error)
             return
         }
-        guard let currentURL else {
-            errorMessage = tr("SD 卡未挂载或当前目录未知，无法上传。")
-            logHandler(trf("[Hekate USB] 上传中止：当前目录未知（卷={0}）。", volume?.name ?? tr("无")), .error)
-            return
-        }
-        let destination = folder?.url ?? currentURL
-        guard isWithinVolume(destination) else {
+        guard volume != nil, isWithinVolume(destination) else {
             errorMessage = tr("目标目录不在 SD 卡卷内，已拒绝上传。")
             logHandler(trf("[Hekate USB] 上传中止：目标 {0} 不在卷 {1} 内。", destination.path, volume?.url.path ?? tr("无")), .error)
             return
@@ -1937,6 +2017,34 @@ final class HekateUSBState {
             let more = errors.count > 5 ? trf("，另有 {0} 项", errors.count - 5) : ""
             return failure(trf("整合包有 {0} 项读不到，已中止（未删任何文件）：{1}{2}", errors.count, shown, more))
         }
+        if (try? volumeURL.resourceValues(
+            forKeys: [.volumeSupportsCaseSensitiveNamesKey]))?
+            .volumeSupportsCaseSensitiveNames != true {
+            // 大小写查重覆盖全部任务（含 contents 金手指合并
+            // 任务）与待建目录：只差大小写的两个目标在 FAT 卷
+            // 上是同一个，漏查会互相覆盖/合并。
+            let destinationPaths = result.directories.map(\.path)
+                + result.jobs.map {
+                    $0.destinationDirectory
+                        .appendingPathComponent($0.source.lastPathComponent).path
+                }
+            if cancelFlag.isCancelled {
+                return failure(tr("已取消检查整合包，未做任何改动。"))
+            }
+            if let collision = Self.caseInsensitiveCollision(
+                paths: destinationPaths) {
+                return failure(tr("一键升级已中止。") + " " + collision)
+            }
+        }
+        // FAT32 4GiB 单文件预检：整合包有超限文件就在预览
+        // 阶段中止，绝不删了旧文件拷到一半才失败再回滚。
+        for job in result.jobs {
+            if let message = fat32PrecheckError(
+                sourceName: job.source.lastPathComponent, size: job.size,
+                destinationDirectory: job.destinationDirectory) {
+                return failure(message + tr("一键升级已中止，未删任何文件。"))
+            }
+        }
         // 自动备份预检：旧文件读不到就无法备份，绝不升级。
         let backupScan = UpgradeBackupEngine.scan(
             deleteURLs: result.deleteURLs,
@@ -2132,10 +2240,21 @@ final class HekateUSBState {
 
         let volumeURL = volume.url
         let mergeContents = preview.plan.mergeContents
-        let contentsSnapshot = await Self.runBlocking {
+        // 金手指清单枚举带超时：慢速卡上阻塞枚举不许无限等，
+        // 超时在删任何文件前中止（后台只读枚举自行跑完无害）。
+        let snapshotOrNil = await Self.raceBlocking(seconds: 30) {
             UpgradeBackupEngine.contentsSnapshot(volumeURL: volumeURL)
         }
         guard isCurrent() else { return }
+        guard let contentsSnapshot = snapshotOrNil else {
+            finish(tr("读取 atmosphere/contents 清单超过 30 秒无响应，一键升级已中止，未删除卡上任何文件。"),
+                   level: .error)
+            return
+        }
+        if mergeContents, let readError = contentsSnapshot.readError {
+            finish(readError, level: .error)
+            return
+        }
 
         // 自动备份阶段：旧文件全备份到 Mac 并校验，
         // 校验通过才开始删除；备份失败/取消/空间不足
@@ -2155,6 +2274,7 @@ final class HekateUSBState {
                        preview.backupFileCount,
                        Self.formatBytes(preview.backupBytes)), .info)
         let backupProgress = CopyProgressBox()
+        let scanProgress = CopyProgressBox()
         let backupOutcome = UpgradeBackupOutcomeBox()
         let backupCounter = writeCounter
         let volumeName = volume.name
@@ -2163,7 +2283,9 @@ final class HekateUSBState {
             defer { backupCounter.end() }
             let scan = UpgradeBackupEngine.scan(
                 deleteURLs: deleteURLs, mergeContents: mergeContents,
-                cancelFlag: cancelFlag)
+                cancelFlag: cancelFlag) {
+                scanProgress.add(1)
+            }
             if cancelFlag.isCancelled {
                 backupOutcome.set(.cancelled)
                 return
@@ -2175,9 +2297,9 @@ final class HekateUSBState {
             do {
                 let info = try UpgradeBackupEngine.performBackup(
                     scan: scan, backupRoot: backupRoot,
-                    volumeName: volumeName, cancelFlag: cancelFlag) {
-                    backupProgress.add($0)
-                }
+                    volumeName: volumeName, cancelFlag: cancelFlag,
+                    onChunk: { backupProgress.add($0) },
+                    onHeartbeat: { scanProgress.add(1) })
                 backupOutcome.set(.success(info))
             } catch is CancellationError {
                 backupOutcome.set(.cancelled)
@@ -2187,33 +2309,49 @@ final class HekateUSBState {
                 backupOutcome.set(.failure(error.localizedDescription))
             }
         }
-        var backupLastProgress: UInt64 = 0
-        var backupLastProgressAt = Date()
+        // 备份等待看门狗：扫描/拷贝/校验心跳持续推进就不误杀；
+        // 30 秒无进展请求取消，取消后 30 秒 worker 还不退出就
+        // 放弃等待报错（卡上未删任何文件，写闸门仍挡新操作）。
+        var backupWatchdog = StallWatchdog(stallAfter: 30)
         var backupStalled = false
+        var backupAbandoned = false
         while backupOutcome.value == nil {
             try? await Task.sleep(for: .milliseconds(200))
             guard isCurrent() else { return }
-            transfer?.noteSent(backupProgress.total)
-            if backupProgress.total != backupLastProgress {
-                backupLastProgress = backupProgress.total
-                backupLastProgressAt = Date()
-            } else if Date().timeIntervalSince(backupLastProgressAt) > 10,
-                      !cancelFlag.isCancelled {
+            let bytes = backupProgress.total
+            transfer?.noteSent(bytes)
+            switch backupWatchdog.evaluate(
+                now: Date(), progress: bytes + scanProgress.total,
+                isCancelled: cancelFlag.isCancelled) {
+            case .waiting:
+                break
+            case .warn:
+                logHandler(tr("[Hekate USB] 自动备份超过 10 秒无进展，继续等待…"), .warning)
+            case .requestCancel:
                 cancelFlag.cancel()
                 backupStalled = true
+            case .abandon:
+                backupAbandoned = true
             }
+            if backupAbandoned { break }
+        }
+        if backupAbandoned {
+            finish(tr("自动备份长时间无响应且取消后未退出，一键升级已中止，未删除卡上任何文件。请不要拔卡，等后台收尾后再试。"),
+                   level: .error)
+            return
         }
         let backupInfo: UpgradeBackupInfo
         switch backupOutcome.value {
         case .success(let info):
             backupInfo = info
+            pendingBackupCleanupAfterEject = false
             lastUpgradeBackup = info
             logHandler(trf("[Hekate USB] 自动备份完成并校验通过：{0} 个文件（{1}），备份文件夹「{2}」。开始删除旧文件。",
                            info.fileCount, Self.formatBytes(info.bytes),
                            info.folderName), .info)
         case .cancelled:
             finish(backupStalled
-                ? tr("自动备份超过 10 秒无进展，升级已中止，未删除卡上任何文件。")
+                ? tr("自动备份长时间无进展，升级已中止，未删除卡上任何文件。")
                 : tr("已取消自动备份，未删除卡上任何文件，升级已中止。"),
                    level: .error)
             return
@@ -2225,6 +2363,13 @@ final class HekateUSBState {
             finish(tr("一键升级已中止。"), level: .error)
             return
         }
+        // 备份完成到删除开始之间取消：卡上还没动任何文件，
+        // 直接中止，不走完整回滚。备份文件夹保留可自行删除。
+        if cancelFlag.isCancelled {
+            finish(trf("已取消一键升级，未删除卡上任何文件。备份文件夹「{0}」保留在 Mac 上，可自行删除。",
+                       backupInfo.folderName), level: .error)
+            return
+        }
         transfer = TransferState(
             title: tr("一键升级：正在删除旧文件…"),
             sent: 0, total: preview.installBytes, startedAt: Date())
@@ -2233,7 +2378,18 @@ final class HekateUSBState {
         /// 还在删/拷的 worker 并发会互相破坏），再删新文件、
         /// 拷回备份并校验。回滚不可取消、不放弃。
         func rollbackAndFinish(_ message: String) async {
+            // 等 worker 真退出带上限：取消已发出 30 秒它还堵在
+            // 系统调用里，就放弃本次回滚并明说（与它并发回滚会
+            // 互相破坏），备份保留、写闸门挡住新操作与弹出，
+            // 等它真退出后可手动恢复。等待不无限挂起。
+            let workerWaitDeadline = Date().addingTimeInterval(30)
             while writeCounter.current > baselineWriteCount {
+                if Date() >= workerWaitDeadline {
+                    finish(message + " " + trf(
+                        "后台写操作长时间未退出，未执行自动回滚以免并发破坏。备份文件夹「{0}」保留在 Mac 上，请勿删除；请不要拔卡，等后台收尾后手动把备份里 card-root 文件夹中的文件拷回 SD 卡根目录恢复。",
+                        backupInfo.folderName), level: .error)
+                    return
+                }
                 try? await Task.sleep(for: .milliseconds(200))
                 guard isCurrent() else { return }
             }
@@ -2266,12 +2422,36 @@ final class HekateUSBState {
                     outcome.set(.failure(error.localizedDescription))
                 }
             }
+            // 回滚不可取消，但等待带看门狗：60 秒无进展先警告，
+            // 再 30 秒仍无进展放弃等待并报回滚失败（备份保留，
+            // 写闸门挡新操作），不让界面无限卡在回滚中。
+            var rollbackWatchdog = StallWatchdog()
+            var rollbackAbandoned = false
             while outcome.value == nil {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard isCurrent() else { return }
                 transfer?.noteSent(progress.total)
+                switch rollbackWatchdog.evaluate(
+                    now: Date(), progress: progress.total,
+                    isCancelled: false) {
+                case .waiting:
+                    break
+                case .warn:
+                    logHandler(tr("[Hekate USB] 自动回滚超过 10 秒无进展，继续等待，请不要拔卡…"), .warning)
+                case .requestCancel:
+                    logHandler(tr("[Hekate USB] 自动回滚长时间无进展，继续等待最后宽限，请不要拔卡…"), .error)
+                case .abandon:
+                    rollbackAbandoned = true
+                }
+                if rollbackAbandoned { break }
             }
             isUpgradeRollingBack = false
+            if rollbackAbandoned {
+                finish(message + " " + trf(
+                    "自动回滚长时间无响应，已停止等待。备份文件夹「{0}」保留在 Mac 上，请勿删除；请不要拔卡，等后台收尾后手动把备份里 card-root 文件夹中的文件拷回 SD 卡根目录恢复。",
+                    backupInfo.folderName), level: .error)
+                return
+            }
             switch outcome.value {
             case .rolledBack:
                 finish(message + " " + trf(
@@ -2418,6 +2598,7 @@ final class HekateUSBState {
             let outcome = CopyOutcomeBox()
             let baseSent = sent
             let jobSource = job.source
+            let jobSize = job.size
             let flag = cancelFlag
             let counter = writeCounter
             let logBox = self.logBox
@@ -2427,6 +2608,7 @@ final class HekateUSBState {
                 do {
                     try Self.copyFileBlocking(
                         jobSource, to: destinationSnapshot,
+                        expectedSize: jobSize,
                         replaceExisting: exists, cancelFlag: flag,
                         onEvent: { message, level in
                             logBox.log("[Hekate USB] \(message)", level)
@@ -2440,30 +2622,34 @@ final class HekateUSBState {
                     outcome.set(.failure(error.localizedDescription))
                 }
             }
-            var lastProgress: UInt64 = 0
-            var lastProgressAt = Date()
+            // 拷贝等待看门狗：进度持续推进绝不误杀正常大文件；
+            // 60 秒无进展请求取消，取消后等 worker 真退出再回滚
+            // （rollbackAndFinish 内带 30 秒上限，堵死也不无限等）。
+            var copyWatchdog = StallWatchdog()
             var stalled = false
             while outcome.value == nil {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard isCurrent() else { return }
                 transfer?.noteSent(baseSent + progress.total)
-                if progress.total != lastProgress {
-                    lastProgress = progress.total
-                    lastProgressAt = Date()
-                } else if Date().timeIntervalSince(lastProgressAt) > 10 {
+                switch copyWatchdog.evaluate(
+                    now: Date(), progress: progress.total,
+                    isCancelled: cancelFlag.isCancelled) {
+                case .waiting:
+                    break
+                case .warn:
+                    logHandler(trf("[Hekate USB] 拷贝「{0}」超过 10 秒无进展，继续等待…",
+                                   job.source.lastPathComponent), .warning)
+                case .requestCancel:
                     cancelFlag.cancel()
                     stalled = true
-                    break
+                case .abandon:
+                    stalled = true
                 }
+                if stalled { break }
             }
             if stalled {
-                // 等拷贝 worker 真退出再回滚，防它回滚后又写新文件
-                while outcome.value == nil {
-                    try? await Task.sleep(for: .milliseconds(200))
-                    guard isCurrent() else { return }
-                }
                 await rollbackAndFinish(trf(
-                    "拷贝「{0}」超过 10 秒无进展，一键升级已中止。",
+                    "拷贝「{0}」长时间无进展，一键升级已中止。",
                     job.source.lastPathComponent))
                 return
             }
@@ -2485,6 +2671,10 @@ final class HekateUSBState {
                 await rollbackAndFinish(tr("一键升级已中止。"))
                 return
             }
+        }
+        if cancelFlag.isCancelled {
+            await rollbackAndFinish(tr("一键升级已取消。"))
+            return
         }
         finish(trf("一键升级完成：放入 {0} 个文件，保留 {1}", copied, preview.plan.keepNames.joined(separator: "、"))
                + (preview.plan.mergeContents
@@ -2688,6 +2878,16 @@ final class HekateUSBState {
             directories = collected.directories
         }
 
+        // FAT32 4GiB 整批预检：有超限文件整批中止，
+        // 不拷一半才失败。下载到 Mac（APFS）不受影响。
+        for job in jobs {
+            if let message = Self.fat32PrecheckError(
+                sourceName: job.source.lastPathComponent, size: job.size,
+                destinationDirectory: job.destinationDirectory) {
+                finishEarly(message + tr("未拷任何文件。"), level: .error)
+                return
+            }
+        }
         let total = jobs.reduce(UInt64(0)) { $0 + $1.size }
         transfer = TransferState(
             title: effectiveSources.count == 1
@@ -2696,6 +2896,7 @@ final class HekateUSBState {
             sent: 0, total: total, startedAt: Date())
         logHandler(trf("[Hekate USB] 开始{0}，共 {1} 个文件。", title, jobs.count), .info)
 
+        var replaceDirectory = false
         var sent: UInt64 = 0
         var copied = 0, skipped = selfSkipped
         var rememberedDecision: ConflictDecision?
@@ -2827,26 +3028,7 @@ final class HekateUSBState {
                                 transfer?.noteSent(sent)
                                 continue
                             }
-                            let removeTarget = destinationFile
-                            let removeError = await Self.raceBlockingTracked(
-                                counter: writeCounter) { () -> String in
-                                do {
-                                    try FileManager.default.removeItem(at: removeTarget)
-                                    return ""
-                                } catch {
-                                    return error.localizedDescription
-                                }
-                            }
-                            guard isCurrent() else { return }
-                            guard let removeError else {
-                                abortStalled(tr("删同名文件夹"))
-                                return
-                            }
-                            if !removeError.isEmpty {
-                                errorMessage = trf("删同名文件夹「{0}」失败：{1}", job.source.lastPathComponent, removeError)
-                                logHandler("[Hekate USB] \(errorMessage ?? "")。", .error)
-                                stopped = true
-                            }
+                            replaceDirectory = true
                         } else {
                             // 不先删旧文件：新文件拷到临时名后原子替换，
                             // 中途失败/取消旧文件完好。
@@ -2863,8 +3045,11 @@ final class HekateUSBState {
                 let outcome = CopyOutcomeBox()
                 let baseSent = sent
                 let jobSource = job.source
+                let jobSize = job.size
                 let jobDestination = destinationFile
                 let jobReplace = replaceExisting
+                let jobReplaceDirectory = replaceDirectory
+                replaceDirectory = false
                 let flag = cancelFlag
                 let counter = writeCounter
                 let logBox = self.logBox
@@ -2874,7 +3059,9 @@ final class HekateUSBState {
                     do {
                         try Self.copyFileBlocking(
                             jobSource, to: jobDestination,
+                            expectedSize: jobSize,
                             replaceExisting: jobReplace,
+                            replaceDirectory: jobReplaceDirectory,
                             cancelFlag: flag,
                             onEvent: { message, level in
                                 logBox.log("[Hekate USB] \(message)", level)
@@ -2888,22 +3075,25 @@ final class HekateUSBState {
                         outcome.set(.failure(error.localizedDescription))
                     }
                 }
-                var lastProgress: UInt64 = 0
-                var lastProgressAt = Date()
+                var copyWatchdog = StallWatchdog()
                 while outcome.value == nil {
                     try? await Task.sleep(for: .milliseconds(200))
                     guard isCurrent() else { return }
                     transfer?.noteSent(baseSent + progress.total)
-                    if progress.total != lastProgress {
-                        lastProgress = progress.total
-                        lastProgressAt = Date()
-                    } else if Date().timeIntervalSince(lastProgressAt) > 10 {
-                        cancelFlag.cancel()
-                        errorMessage = trf("拷贝「{0}」超过 10 秒无进展，已中止传输。SD 卡可能卡住，检查 hekate USB 连接后重试。", job.source.lastPathComponent)
-                        logHandler(trf("[Hekate USB] 拷贝「{0}」超过 10 秒无进展，已中止传输。", job.source.lastPathComponent), .error)
-                        stopped = true
+                    switch copyWatchdog.evaluate(
+                        now: Date(), progress: progress.total,
+                        isCancelled: cancelFlag.isCancelled) {
+                    case .waiting:
                         break
+                    case .warn:
+                        logHandler(trf("[Hekate USB] 拷贝「{0}」超过 10 秒无进展，继续等待…", job.source.lastPathComponent), .warning)
+                    case .requestCancel, .abandon:
+                        cancelFlag.cancel()
+                        errorMessage = trf("拷贝「{0}」长时间无进展，已中止传输。SD 卡可能卡住，检查 hekate USB 连接后重试。", job.source.lastPathComponent)
+                        logHandler(trf("[Hekate USB] 拷贝「{0}」长时间无进展，已中止传输。", job.source.lastPathComponent), .error)
+                        stopped = true
                     }
+                    if stopped { break }
                 }
                 if stopped { break }
                 guard isCurrent() else { return }
@@ -3081,15 +3271,213 @@ final class HekateUSBState {
         return (resolved, targetAttributes)
     }
 
+    /// 目录替换备份名：编码原目录名（base64url），崩溃残留
+    /// 清扫时凭它判断恢复还是删除，不靠猜。
+    nonisolated static func backupResidueName(
+        forDestinationName name: String) -> String {
+        let encoded = Data(name.utf8).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return ".swz-backup-\(UUID().uuidString)-\(encoded)"
+    }
+
+    /// 解析 .swz-backup-* 残留名：新格式返回原目录名；
+    /// 旧格式（只有 UUID）原名 nil；非自家命名返回 nil。
+    nonisolated static func parseBackupResidueName(
+        _ name: String) -> (isResidue: Bool, originalName: String?) {
+        let prefix = ".swz-backup-"
+        guard name.hasPrefix(prefix) else { return (false, nil) }
+        let rest = String(name.dropFirst(prefix.count))
+        if UUID(uuidString: rest) != nil { return (true, nil) }
+        guard rest.count > 37,
+              UUID(uuidString: String(rest.prefix(36))) != nil,
+              rest[rest.index(rest.startIndex, offsetBy: 36)] == "-"
+        else { return (false, nil) }
+        var encoded = String(rest.dropFirst(37))
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        while encoded.count % 4 != 0 { encoded += "=" }
+        guard let data = Data(base64Encoded: encoded),
+              let original = String(data: data, encoding: .utf8),
+              !original.isEmpty, !original.contains("/"),
+              original != ".", original != "..",
+              !original.hasPrefix(".swz-")
+        else { return (true, nil) }
+        return (true, original)
+    }
+
+    /// 清扫目录内自家残留，返回新报告的保留未删备份路径
+    /// （旧格式、原位已有同名条目、处理失败；调用方并入
+    /// alreadyReported 去重，防每次刷新刷屏）。
+    /// isWriteActive 为真（当前操作进行中）立即停手，
+    /// 绝不删正在写的临时文件/正在用的备份。
+    nonisolated static func sweepResidues(
+        in directory: URL,
+        isWriteActive: () -> Bool,
+        alreadyReported: Set<String>,
+        log: (String, LogLevel) -> Void) -> Set<String> {
+        var newlyReported: Set<String> = []
+        let names = (try? FileManager.default
+            .contentsOfDirectory(atPath: directory.path)) ?? []
+        for name in names.sorted() {
+            if isWriteActive() { break }
+            let url = directory.appendingPathComponent(name)
+            if name.hasPrefix(".swz-partial-"),
+               UUID(uuidString: String(
+                   name.dropFirst(".swz-partial-".count))) != nil {
+                guard let attributes = try? FileManager.default
+                    .attributesOfItem(atPath: url.path),
+                    (attributes[.type] as? FileAttributeType)
+                        == .typeRegular else { continue }
+                if isWriteActive() { break }
+                do {
+                    guard unlink(url.path) == 0 else {
+                        throw NSError(domain: NSPOSIXErrorDomain,
+                                      code: Int(errno))
+                    }
+                    log(trf("[Hekate USB] 已清扫半成品残留：{0}。", url.path),
+                        .warning)
+                } catch {
+                    log(trf("[Hekate USB] 半成品残留删除失败：{0}：{1}。请手动删除。", url.path, error.localizedDescription), .error)
+                }
+                continue
+            }
+            let parsed = parseBackupResidueName(name)
+            guard parsed.isResidue else { continue }
+            guard let attributes = try? FileManager.default
+                .attributesOfItem(atPath: url.path),
+                (attributes[.type] as? FileAttributeType)
+                    == .typeDirectory else {
+                if !alreadyReported.contains(url.path) {
+                    newlyReported.insert(url.path)
+                    log(trf("[Hekate USB] 发现备份残留但类型异常，已保留未删：{0}。请确认后手动处理。", url.path), .warning)
+                }
+                continue
+            }
+            guard let originalName = parsed.originalName else {
+                if !alreadyReported.contains(url.path) {
+                    newlyReported.insert(url.path)
+                    log(trf("[Hekate USB] 发现旧格式备份残留，无法确认归属，已保留未删：{0}。它可能是某次目录替换的旧目录唯一副本，请确认后手动处理。", url.path), .warning)
+                }
+                continue
+            }
+            let destination = directory
+                .appendingPathComponent(originalName)
+            if isWriteActive() { break }
+            // 原位已有同名条目（大小写变体、断链符号链接
+            // 都算）：无法证明它是替换落位的新目录，也可能
+            // 是崩溃后用户手动新建的，备份仍是旧目录唯一
+            // 副本——保守保留并报告（去重），绝不盲删。
+            let destinationOccupied = names.contains {
+                $0.lowercased() == originalName.lowercased()
+            } || (try? FileManager.default.attributesOfItem(
+                atPath: destination.path)) != nil
+            if destinationOccupied {
+                if !alreadyReported.contains(url.path) {
+                    newlyReported.insert(url.path)
+                    log(trf("[Hekate USB] 发现备份残留且原位置已有同名条目，无法确认是新目录落位还是手动新建，已保留未删：{0}（原位置：{1}）。它可能是旧目录唯一副本，请确认后手动处理。", url.path, destination.path), .warning)
+                }
+                continue
+            }
+            do {
+                // 原位置缺失：备份是唯一副本，恢复回原名。
+                try FileManager.default.moveItem(
+                    at: url, to: destination)
+                syncDirectory(directory)
+                log(trf("[Hekate USB] 已恢复备份残留到原位置：{0}。", destination.path), .warning)
+            } catch {
+                // 恢复失败同样去重报告：仍每次清扫重试恢复，
+                // 但不每次刷新刷屏报错。
+                if !alreadyReported.contains(url.path) {
+                    newlyReported.insert(url.path)
+                    log(trf("[Hekate USB] 备份残留处理失败：{0}：{1}。请手动处理。", url.path, error.localizedDescription), .error)
+                }
+            }
+        }
+        return newlyReported
+    }
+
+    /// 大小写不敏感目标查重：返回第一个冲突路径，无冲突 nil。
+    nonisolated static func caseInsensitiveCollision(
+        paths: [String]) -> String? {
+        var seen: Set<String> = []
+        for path in paths {
+            guard seen.insert(path.uppercased()).inserted else {
+                return path
+            }
+        }
+        return nil
+    }
+
+    /// FAT32 单文件上限 4GiB-1 字节；exFAT/APFS 无此限。
+    nonisolated static let fat32MaxFileSize: UInt64 = 4_294_967_295
+
+    nonisolated static func exceedsFAT32Limit(
+        size: UInt64, fileSystemType: String?) -> Bool {
+        size > fat32MaxFileSize && fileSystemType == "msdos"
+    }
+
+    /// 目标目录所在卷的文件系统类型（statfs f_fstypename，
+    /// FAT32 为 msdos、exFAT 为 exfat）；目录还不存在时
+    /// 逐级上溯到已存在的祖先。
+    nonisolated static func fileSystemType(
+        ofDirectory directory: URL) -> String? {
+        var current = directory.standardizedFileURL
+        while true {
+            var info = statfs()
+            if statfs(current.path, &info) == 0 {
+                let capacity = MemoryLayout.size(
+                    ofValue: info.f_fstypename)
+                return withUnsafePointer(to: &info.f_fstypename) {
+                    $0.withMemoryRebound(
+                        to: CChar.self, capacity: capacity) {
+                        String(cString: $0)
+                    }
+                }
+            }
+            let parent = current.deletingLastPathComponent()
+                .standardizedFileURL
+            if parent.path == current.path { return nil }
+            current = parent
+        }
+    }
+
+    /// FAT32 4GiB 单文件预检：拷贝前拦截报错，不拷到一半
+    /// 才被文件系统拒绝留半成品。返回错误文案，合法 nil。
+    nonisolated static func fat32PrecheckError(
+        sourceName: String, size: UInt64,
+        destinationDirectory: URL) -> String? {
+        guard exceedsFAT32Limit(
+            size: size,
+            fileSystemType: fileSystemType(ofDirectory: destinationDirectory))
+        else { return nil }
+        return trf("「{0}」大小 {1} 超过 FAT32 单文件 4GiB 上限，无法拷到这张 SD 卡，已中止。", sourceName, formatBytes(size))
+    }
+
     /// 拷到目标目录内的临时名，写完同步后原子落位：
     /// replace 用 replaceItemAt 换掉旧文件，新文件用 moveItem；
     /// 取消/失败删临时文件，目标位置不留半成品、旧文件不先删。
     nonisolated private static func copyFileBlocking(
         _ source: URL, to destination: URL,
-        replaceExisting: Bool, cancelFlag: TransferCancelFlag,
+        expectedSize: UInt64? = nil,
+        replaceExisting: Bool, replaceDirectory: Bool = false,
+        cancelFlag: TransferCancelFlag,
         onEvent: @Sendable (String, LogLevel) -> Void = { _, _ in },
         onChunk: @Sendable (UInt64) -> Void) throws {
         let directory = destination.deletingLastPathComponent()
+        // FAT32 4GiB 预检在建临时文件前：超限直接报错，
+        // 目标位置与旧文件原样不动。
+        let measuredSize = ((try? FileManager.default.attributesOfItem(
+            atPath: canonicalPath(source)))?[.size] as? NSNumber)?
+            .uint64Value ?? 0
+        let sourceSize = expectedSize ?? measuredSize
+        if let message = fat32PrecheckError(
+            sourceName: source.lastPathComponent, size: sourceSize,
+            destinationDirectory: directory) {
+            throw NSError(domain: "SWizardNeo.HekateCopy", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: message])
+        }
         var temporary = directory.appendingPathComponent(
             ".swz-partial-\(UUID().uuidString)")
         while FileManager.default.fileExists(atPath: temporary.path) {
@@ -3105,12 +3493,20 @@ final class HekateUSBState {
             }
             let writer = try FileHandle(forWritingTo: temporary)
             do {
+                var written: UInt64 = 0
                 while true {
                     if cancelFlag.isCancelled { throw CancellationError() }
                     let data = try reader.read(upToCount: 262_144) ?? Data()
                     if data.isEmpty { break }
                     try writer.write(contentsOf: data)
+                    written += UInt64(data.count)
                     onChunk(UInt64(data.count))
+                }
+                // 源文件拷贝中被改大/改小都算不一致：写出字节
+                // 与收集时大小不等就中止，不落位对不上的文件。
+                if let expectedSize, written != expectedSize {
+                    if cancelFlag.isCancelled { throw CancellationError() }
+                    throw CocoaError(.fileReadCorruptFile)
                 }
                 // mtime 在 sync 前落好，sync 后不再改元数据。
                 // attributesOfItem 不跟随符号链接，源是链接时
@@ -3131,7 +3527,37 @@ final class HekateUSBState {
             // 收尾阶段再查取消：改名前取消就删临时文件按取消报；
             // 一旦改名落地就是成功，之后到达的取消不再翻案。
             if cancelFlag.isCancelled { throw CancellationError() }
-            if replaceExisting,
+            if replaceDirectory {
+                let backup = directory.appendingPathComponent(
+                    backupResidueName(
+                        forDestinationName: destination.lastPathComponent))
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(
+                    atPath: destination.path, isDirectory: &isDirectory),
+                    isDirectory.boolValue else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try FileManager.default.moveItem(at: destination, to: backup)
+                do {
+                    if cancelFlag.isCancelled { throw CancellationError() }
+                    try FileManager.default.moveItem(at: temporary, to: destination)
+                } catch {
+                    do {
+                        try FileManager.default.moveItem(at: backup, to: destination)
+                        syncDirectory(directory)
+                    } catch let restoreError {
+                        onEvent("\(backup.path)：\(restoreError.localizedDescription)", .error)
+                        throw restoreError
+                    }
+                    throw error
+                }
+                syncDirectory(directory)
+                do {
+                    try FileManager.default.removeItem(at: backup)
+                } catch {
+                    onEvent(trf("删同名文件夹「{0}」失败：{1}", backup.path, error.localizedDescription), .error)
+                }
+            } else if replaceExisting,
                FileManager.default.fileExists(atPath: destination.path) {
                 _ = try FileManager.default.replaceItemAt(
                     destination, withItemAt: temporary,

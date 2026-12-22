@@ -53,6 +53,9 @@ enum DropFileFilter {
     static func classify(_ url: URL) -> Kind {
         if isGamePackage(url) { return .gamePackage }
         let ext = url.pathExtension.lowercased()
+        if ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].contains(ext) {
+            return .archive
+        }
         let components = url.pathComponents.map { $0.lowercased() }
         let name = url.lastPathComponent.lowercased()
         // 金手指：.pchtxt 是金手指专用格式；cheats 目录下的
@@ -80,9 +83,6 @@ enum DropFileFilter {
         // 先指路解压、「汉化.nro」是自制程序，不能被名字
         // 带偏成模组补丁。
         if ext == "nro" { return .homebrew }
-        if ["zip", "rar", "7z", "tar", "gz", "bz2", "xz"].contains(ext) {
-            return .archive
-        }
         if name.contains("汉化") || name.contains("補丁")
             || name.contains("补丁") {
             return .modPatch

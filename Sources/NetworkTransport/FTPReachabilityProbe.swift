@@ -26,6 +26,7 @@ public struct NWFTPReachabilityProbe: FTPReachabilityProbing {
     }
 
     public func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
+        if Task.isCancelled { return .unreachable(tr("连接已取消")) }
         guard let port = NWEndpoint.Port(rawValue: connection.port) else {
             return .unreachable(trf("端口无效：{0}", connection.port))
         }
@@ -34,9 +35,10 @@ public struct NWFTPReachabilityProbe: FTPReachabilityProbing {
         let queue = DispatchQueue(label: "com.swizardneo.ftp-probe")
         let gate = ProbeGate()
 
-        return await withCheckedContinuation { continuation in
+        let attempt: @Sendable (CheckedContinuation<FTPProbeResult, Never>) -> Void = { [timeout] continuation in
             @Sendable func finish(_ result: FTPProbeResult) {
                 guard gate.claim() else { return }
+                nwConnection.stateUpdateHandler = nil
                 nwConnection.cancel()
                 continuation.resume(returning: result)
             }
@@ -57,6 +59,13 @@ public struct NWFTPReachabilityProbe: FTPReachabilityProbing {
                     break
                 }
             }
+            // 取消可能先于 attempt 执行到达（onCancel 只 cancel
+            // 了未启动的连接）：gate 记下的取消标志在这里兜底，
+            // 绝不把已取消的连接又 start 起来等超时。
+            if Task.isCancelled || gate.isCancelRequested {
+                finish(.unreachable(tr("连接已取消")))
+                return
+            }
             nwConnection.start(queue: queue)
             queue.asyncAfter(deadline: .now() + timeout) {
                 if let error = gate.waitingError {
@@ -66,6 +75,14 @@ public struct NWFTPReachabilityProbe: FTPReachabilityProbing {
                 }
             }
         }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation(attempt)
+        } onCancel: {
+            gate.requestCancel()
+            nwConnection.cancel()
+        }
+        if Task.isCancelled { return .unreachable(tr("连接已取消")) }
+        return result
     }
 
     private static func timeoutMessage(connection: FTPConnectionInfo) -> String {
@@ -100,9 +117,11 @@ public struct NWFTPReachabilityProbe: FTPReachabilityProbing {
 }
 
 /// 保证 continuation 只 resume 一次，并暂存 waiting 阶段的错误。
-private final class ProbeGate: @unchecked Sendable {
+/// 取消标志独立于 claim：取消先于 attempt 到达时也能被查到。
+final class ProbeGate: @unchecked Sendable {
     private let lock = NSLock()
     private var claimed = false
+    private var cancelRequested = false
     private var storedWaitingError: NWError?
 
     func claim() -> Bool {
@@ -111,6 +130,14 @@ private final class ProbeGate: @unchecked Sendable {
             claimed = true
             return true
         }
+    }
+
+    func requestCancel() {
+        lock.withLock { cancelRequested = true }
+    }
+
+    var isCancelRequested: Bool {
+        lock.withLock { cancelRequested }
     }
 
     func recordWaitingError(_ error: NWError) {

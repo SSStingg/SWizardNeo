@@ -84,6 +84,7 @@ static _Atomic uint64_t g_cancel_target_id = 0;
 static _Atomic int g_blocking_depth = 0;
 static _Atomic int g_session_interrupted = 0;
 static _Atomic int64_t g_interrupt_at_ms = 0;
+static pthread_mutex_t g_usb_reset_mutex = PTHREAD_MUTEX_INITIALIZER;
 /* 恢复会话/清理半成品期间抑制看门狗重置（取消标志仍置位），
  * 但有硬截止：超过仍卡在打开设备里就退出进程释放设备。 */
 static _Atomic int g_watchdog_suppressed = 0;
@@ -131,7 +132,14 @@ static int cancel_pending(void) {
 
 /* 可能阻塞的 libmtp 调用统一纳入看门狗覆盖范围。 */
 static void begin_blocking(void) { g_blocking_depth++; }
-static void end_blocking(void) { g_blocking_depth--; }
+static void end_blocking(void) {
+    g_blocking_depth--;
+    if (g_blocking_depth == 0) {
+        /* 主线程离开阻塞区前，确保旧会话的 USB 重置已经结束。 */
+        pthread_mutex_lock(&g_usb_reset_mutex);
+        pthread_mutex_unlock(&g_usb_reset_mutex);
+    }
+}
 
 static void clear_errorstack(void) {
     if (g_dev) LIBMTP_Clear_Errorstack(g_dev);
@@ -836,8 +844,10 @@ static void send_list_failure(uint64_t id, const char *stack) {
  * 用独立 libusb 上下文打开同一设备（root 下可与 libmtp 的句柄并存），
  * reset 后设备重新枚举，主线程的调用以 USB 错误返回，
  * 随后由主线程关闭旧会话并重开，进程不退出。 */
-static void interrupt_blocked_transfer(void) {
+static void perform_usb_reset(void) {
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (g_blocking_depth <= 0 || !g_session_interrupted ||
+            g_watchdog_suppressed || !cancel_pending()) return;
         libusb_context *ctx = NULL;
         if (libusb_init(&ctx) != 0) {
             send_log_event("重置 USB 第 %d 次失败（libusb 初始化失败），%s",
@@ -871,6 +881,34 @@ static void interrupt_blocked_transfer(void) {
     }
     send_log_event("重置 USB 多次失败，Switch 可能未收到取消通知；"
                    "若 DBI 仍卡住，请在 Switch 上按 B 退出。");
+}
+
+/* USB 调用自身也可能阻塞；独立计时，不依赖重置线程返回。 */
+static void *usb_reset_deadline(void *arg) {
+    _Atomic int64_t *deadline = arg;
+    for (;;) {
+        int64_t until = *deadline;
+        if (!until) return NULL;
+        int64_t remaining = until - mono_ms();
+        if (remaining <= 0) {
+            if (*deadline) _exit(70);
+            return NULL;
+        }
+        sleep_ms(remaining < 100 ? remaining : 100);
+    }
+}
+
+static void interrupt_blocked_transfer(void) {
+    _Atomic int64_t deadline = g_interrupt_at_ms + CANCEL_HARD_MS;
+    pthread_t timer;
+    if (pthread_create(&timer, NULL, usb_reset_deadline, &deadline) != 0) {
+        /* 无独立计时保障时不进入可能阻塞的 USB 调用；
+         * 原看门狗继续检查同一硬截止。 */
+        return;
+    }
+    perform_usb_reset();
+    deadline = 0;
+    pthread_join(timer, NULL);
 }
 
 /* 硬退出前先发 DEVICE_GONE 说明原因，界面不只看到连接莫名断开。 */
@@ -911,11 +949,19 @@ static void *cancel_watchdog(void *arg) {
         if (g_cancel_deadline_ms == 0)
             g_cancel_deadline_ms = now + CANCEL_GRACE_MS;
         if (!g_session_interrupted && now >= g_cancel_deadline_ms) {
+            pthread_mutex_lock(&g_usb_reset_mutex);
+            if (g_blocking_depth <= 0 || g_watchdog_suppressed ||
+                g_session_interrupted || !cancel_pending() ||
+                !g_cancel_deadline_ms || now < g_cancel_deadline_ms) {
+                pthread_mutex_unlock(&g_usb_reset_mutex);
+                continue;
+            }
             g_session_interrupted = 1;
             g_interrupt_at_ms = now;
             fprintf(stderr, "取消后命令未收尾，重置 USB 设备打断并准备重开会话。\n");
             fflush(stderr);
             interrupt_blocked_transfer();
+            pthread_mutex_unlock(&g_usb_reset_mutex);
         } else if (g_session_interrupted && g_interrupt_at_ms > 0 &&
                    now - g_interrupt_at_ms >= CANCEL_HARD_MS) {
             fprintf(stderr, "重置 USB 后命令仍未收尾，守护进程退出释放设备。\n");
@@ -989,8 +1035,11 @@ static int recover_session_after_cancel(int cleanup_mode, int failed) {
     if (recovered) {
         g_session_interrupted = 0;
         g_interrupt_at_ms = 0;
-        if (!g_client_gone)
+        if (!g_client_gone) {
+            /* 无主事件：重开会话后旧对象 ID 失效，先通知客户端作废排队请求。 */
+            send_error(0, "SESSION_REOPENED", "%s", "SESSION_REOPENED");
             send_log_event("已恢复连接，可继续浏览文件。");
+        }
     }
     g_watchdog_suppressed = 0;
     g_suppress_hard_deadline_ms = 0;
@@ -1335,6 +1384,56 @@ static int delete_remote_partial(uint32_t sid, uint32_t parent_id,
     return ret == 0 ? 1 : -1;
 }
 
+/* 会话重开后对象 ID 失效；上传前保存从根目录开始的路径分量。 */
+static char *snapshot_upload_parent(uint32_t sid, uint32_t parent_id,
+                                    char *buf, size_t capacity) {
+    char *p = buf + capacity;
+    *--p = '\0';
+    while (parent_id && parent_id != LIBMTP_FILES_AND_FOLDERS_ROOT) {
+        if (cancel_pending()) return NULL;
+        clear_errorstack();
+        begin_blocking();
+        LIBMTP_file_t *f = LIBMTP_Get_Filemetadata(g_dev, parent_id);
+        end_blocking();
+        clear_errorstack();
+        if (!f) return NULL;
+        if (f->storage_id != sid || f->item_id != parent_id ||
+            f->filetype != LIBMTP_FILETYPE_FOLDER ||
+            !f->filename || !f->filename[0]) {
+            LIBMTP_destroy_file_t(f);
+            return NULL;
+        }
+        size_t n = strlen(f->filename) + 1;
+        if (n > (size_t)(p - buf)) {
+            LIBMTP_destroy_file_t(f);
+            return NULL;
+        }
+        p -= n;
+        memcpy(p, f->filename, n);
+        parent_id = f->parent_id;
+        LIBMTP_destroy_file_t(f);
+    }
+    return p;
+}
+
+static int resolve_upload_parent(uint32_t sid, const char *path,
+                                 uint32_t *parent_id) {
+    if (!path || !find_storage(sid)) return 0;
+    uint32_t current = LIBMTP_FILES_AND_FOLDERS_ROOT;
+    while (*path) {
+        uint32_t child = 0;
+        int is_dir = 0;
+        int rc = find_in_parent(sid, current, path, &child, &is_dir,
+                                NULL, NULL, 0);
+        if (rc <= 0 || !is_dir || !child ||
+            child == LIBMTP_FILES_AND_FOLDERS_ROOT) return 0;
+        current = child;
+        path += strlen(path) + 1;
+    }
+    *parent_id = current;
+    return 1;
+}
+
 static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
                        const char *name, const char *staging_rel,
                        uint64_t size, int overwrite) {
@@ -1382,7 +1481,21 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
             send_error(id, "EXISTS", "同名文件已存在：%s", name);
             return;
         }
+    }
+    LIBMTP_file_t *meta = LIBMTP_new_file_t();
+    if (!meta) {
+        send_error(id, "MTP_ERROR", "守护进程内存不足。");
+        return;
+    }
+    meta->filename = strdup(name);
+    if (!meta->filename) {
+        LIBMTP_destroy_file_t(meta);
+        send_error(id, "MTP_ERROR", "守护进程内存不足。");
+        return;
+    }
+    if (rc > 0) {
         if (cancel_pending()) {
+            LIBMTP_destroy_file_t(meta);
             send_error(id, "CANCELLED", "上传已取消。");
             return;
         }
@@ -1398,30 +1511,30 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
                            "上传已取消（原文件是否已删除请刷新确认）。");
             else
                 send_error(id, "MTP_ERROR", "覆盖前删除旧文件失败：%s", stack);
+            LIBMTP_destroy_file_t(meta);
             return;
         }
         replaced = 1;
     }
     if (cancel_pending()) {
+        LIBMTP_destroy_file_t(meta);
         send_error(id, "CANCELLED", "上传已取消。%s",
                    replaced ? "注意：原文件已在覆盖前删除。" : "");
-        return;
-    }
-    LIBMTP_file_t *meta = LIBMTP_new_file_t();
-    if (!meta) {
-        send_error(id, "MTP_ERROR", "守护进程内存不足。");
-        return;
-    }
-    meta->filename = strdup(name);
-    if (!meta->filename) {
-        LIBMTP_destroy_file_t(meta);
-        send_error(id, "MTP_ERROR", "守护进程内存不足。");
         return;
     }
     meta->filesize = size;
     meta->filetype = LIBMTP_FILETYPE_UNKNOWN;
     meta->parent_id = parent_id;
     meta->storage_id = sid;
+    char parent_path[PATH_MAX];
+    const char *saved_parent = snapshot_upload_parent(
+        sid, parent_id, parent_path, sizeof(parent_path));
+    if (cancel_pending()) {
+        LIBMTP_destroy_file_t(meta);
+        send_error(id, "CANCELLED", "上传已取消。%s",
+                   replaced ? "注意：原文件已在覆盖前删除。" : "");
+        return;
+    }
     reset_progress();
     clear_errorstack();
     begin_blocking();
@@ -1468,7 +1581,9 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
         if (recovered) {
             g_suppress_hard_deadline_ms = mono_ms() + 15000;
             g_watchdog_suppressed = 1;
-            partial = delete_remote_partial(sid, parent_id, name, new_id);
+            partial = resolve_upload_parent(sid, saved_parent, &parent_id)
+                ? delete_remote_partial(sid, parent_id, name, 0)
+                : -1;
             g_watchdog_suppressed = 0;
             g_suppress_hard_deadline_ms = 0;
         }
@@ -1492,9 +1607,18 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
 
     take_errorstack(stack, sizeof(stack));
     /* 非取消失败同样可能让会话失步并留半成品：先重开会话，
-     * 再核对文件是否已完整落地；没落地就删半成品。
+     * 再清理半成品，不凭目录元数据将传输失败改判成功。
      * 恢复失败回 DEVICE_GONE，界面据此停批并自动重连。 */
     int recovered = recover_session_after_cancel(0, 1);
+    int partial = -1;
+    if (recovered) {
+        g_suppress_hard_deadline_ms = mono_ms() + 15000;
+        g_watchdog_suppressed = 1;
+        int resolved = resolve_upload_parent(sid, saved_parent, &parent_id);
+        g_watchdog_suppressed = 0;
+        g_suppress_hard_deadline_ms = 0;
+        if (!resolved) goto upload_cleanup_result;
+    }
     if (!recovered) {
         if (!g_client_gone && !g_got_sigterm) {
             send_error(id, "DEVICE_GONE",
@@ -1509,20 +1633,12 @@ static void cmd_upload(uint64_t id, uint32_t sid, uint32_t parent_id,
         }
         return;
     }
-    uint32_t landed = 0;
-    uint64_t landed_size = 0;
-    int landed_rc = find_in_parent(sid, parent_id, name, &landed, NULL,
-                                   &landed_size, NULL, 0);
-    if (landed_rc > 0 && landed_size == size) {
-        send_log_event("上传 %s 返回错误但回查已落地，按成功处理。", name);
-        send_ok(id, "%u %d 0", landed, replaced);
-        return;
-    }
     g_suppress_hard_deadline_ms = mono_ms() + 15000;
     g_watchdog_suppressed = 1;
-    int partial = delete_remote_partial(sid, parent_id, name, new_id);
+    partial = delete_remote_partial(sid, parent_id, name, 0);
     g_watchdog_suppressed = 0;
     g_suppress_hard_deadline_ms = 0;
+upload_cleanup_result:
     send_error(id, "MTP_ERROR", "上传失败：%s%s%s%s", stack,
                replaced ? "。注意：原文件已在覆盖前删除。" : "",
                partial < 0
@@ -1682,6 +1798,10 @@ static void delete_recursive(uint32_t sid, uint32_t item_id, int is_dir,
         stats->cancelled = 1;
         return;
     }
+    if (stats->deleted + stats->failed >= DELETE_MAX_ITEMS) {
+        stats->failed++;
+        return;
+    }
     clear_errorstack();
     begin_blocking();
     int ret = LIBMTP_Delete_Object(g_dev, item_id);
@@ -1738,7 +1858,7 @@ static void cmd_delete(uint64_t id, uint32_t item_id, int recursive) {
         }
     }
     DeleteStats stats = {0, 0, 0};
-    delete_recursive(sid, item_id, is_dir, 0, &stats);
+    delete_recursive(sid, item_id, is_dir && recursive, 0, &stats);
     if (stats.cancelled) {
         send_error(id, "CANCELLED", "删除已取消，已删除 %d 项。%s",
                    stats.deleted,

@@ -21,15 +21,11 @@ public final class FTPUploadClient: FTPUploadClientProtocol, @unchecked Sendable
     /// Mode (|||6446|)`。分隔符是括号内第一个字符，字段依次
     /// 为协议/地址（EPSV 应答里为空）/端口。格式不对返回 nil。
     static func parseExtendedPassivePort(_ text: String) -> UInt16? {
-        guard let open = text.firstIndex(of: "("),
-              let close = text.firstIndex(of: ")"), open < close else { return nil }
-        let inside = text[text.index(after: open)..<close]
-        guard let delimiter = inside.first, !delimiter.isNumber else { return nil }
-        let parts = inside.split(separator: delimiter,
-                                 omittingEmptySubsequences: false)
-        guard parts.count == 5,
-              let port = Int(parts[3]), (1...65535).contains(port) else { return nil }
-        return UInt16(port)
+        guard let range = text.range(of: #"\(([!-~])\1\1([0-9]+)\1\)"#,
+                                     options: .regularExpression),
+              let port = UInt16(text[range].dropFirst(4).dropLast(2)),
+              port > 0 else { return nil }
+        return port
     }
 
     public func upload(
@@ -80,12 +76,21 @@ final class SocketRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private var fds: [Int32: Role] = [:]
     private var cancelled = false
+    private var completed = false
     private var transferStarted = false
     /// 传输已开始后异常收尾：关闭时走 RST 不走 FIN（见
     /// markAbnormalTeardown）。
     private var abnormalTeardown = false
 
     var isCancelled: Bool { lock.withLock { cancelled } }
+
+    /// 最终确认与取消在同一把锁下裁决，只有一方能提交。
+    func completeTransfer() throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            completed = true
+        }
+    }
 
     /// fd 所有权模型：谁在锁内把 fd 从登记表摘走，谁负责
     /// 关闭；摘不到说明别人已关，绝不再关。旧版取消序列
@@ -106,6 +111,39 @@ final class SocketRegistry: @unchecked Sendable {
 
     func markTransferStarted() {
         lock.withLock { transferStarted = true }
+    }
+
+    /// STOR 最后一次写入与开始标记不可分割；等待可写时不持锁。
+    func sendStore(_ fd: Int32, data: Data) throws {
+        var offset = 0
+        var deadline = DispatchTime.now() + .seconds(30)
+        while offset < data.count {
+            let failure: Int32 = try lock.withLock {
+                guard !cancelled else { throw CancellationError() }
+                let sent = data.withUnsafeBytes { raw -> Int in
+                    send(fd, raw.baseAddress!.advanced(by: offset),
+                         data.count - offset, MSG_DONTWAIT)
+                }
+                guard sent > 0 else { return sent == 0 ? EPIPE : errno }
+                offset += sent
+                if offset == data.count { transferStarted = true }
+                return 0
+            }
+            if failure == 0 {
+                deadline = DispatchTime.now() + .seconds(30)
+                continue
+            }
+            if failure == EINTR { continue }
+            if failure == EAGAIN || failure == EWOULDBLOCK {
+                var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                let ready = poll(&pfd, 1, 100)
+                if ready < 0 && errno == EINTR { continue }
+                if ready >= 0 && DispatchTime.now() < deadline { continue }
+            }
+            if isCancelled { throw CancellationError() }
+            throw FTPUploadError.transferFailed(
+                trf("发送数据失败，连接可能已断开或长时间停滞（错误 {0}）", failure))
+        }
     }
 
     /// STOR 已开始后会话异常结束（发送失败/等 226 超时/
@@ -131,13 +169,15 @@ final class SocketRegistry: @unchecked Sendable {
         }
     }
 
-    func cancelAll(onLog: @Sendable (String) -> Void) {
+    func cancelAll(group: DispatchGroup? = nil,
+                   onLog: @escaping @Sendable (String) -> Void) {
         // 快照同时摘表取得所有权：ABOR 等待期间会话线程
         // defer 摘不到这些 fd、不会先关，取消序列是唯一
         // 关闭者，杜绝 double-close。
         let snapshot: (fds: [Int32: Role], transferStarted: Bool)? =
             lock.withLock {
-                guard !cancelled else { return nil }
+                guard !cancelled, !completed else { return nil }
+                group?.enter()
                 cancelled = true
                 let claimed = fds
                 fds = [:]
@@ -147,7 +187,23 @@ final class SocketRegistry: @unchecked Sendable {
         let controlFD = snapshot.fds.first(where: { $0.value == .control })?.key
         let dataFD = snapshot.fds.first(where: { $0.value == .data })?.key
 
-        if snapshot.transferStarted, let controlFD {
+        if let group {
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { group.leave() }
+                Self.finishCancellation(controlFD: controlFD, dataFD: dataFD,
+                                        transferStarted: snapshot.transferStarted,
+                                        onLog: onLog)
+            }
+        } else {
+            Self.finishCancellation(controlFD: controlFD, dataFD: dataFD,
+                                    transferStarted: snapshot.transferStarted, onLog: onLog)
+        }
+    }
+
+    private static func finishCancellation(controlFD: Int32?, dataFD: Int32?,
+                                           transferStarted: Bool,
+                                           onLog: @Sendable (String) -> Void) {
+        if transferStarted, let controlFD {
             onLog(tr("正在通知 Switch 中止传输（ABOR）…"))
             if Self.sendAbortCommand(controlFD) {
                 onLog(tr("已发送 ABOR，等待 Switch 端 DBI 中止安装…"))
@@ -175,7 +231,9 @@ final class SocketRegistry: @unchecked Sendable {
         var lingerValue = linger(l_onoff: 1, l_linger: 0)
         setsockopt(fd, SOL_SOCKET, SO_LINGER,
                    &lingerValue, socklen_t(MemoryLayout<linger>.size))
-        shutdown(fd, SHUT_RDWR)
+        // 不先 shutdown：shutdown 会先发 FIN，对端可能先读到
+        // EOF 而非 RST（全量并行测试下偶发）。linger=0 直接
+        // close 即发 RST 并唤醒阻塞 send/recv。
         close(fd)
     }
 
@@ -210,6 +268,7 @@ private final class FTPUploadSession: @unchecked Sendable {
     private let onProgress: @Sendable (UInt64) -> Void
     private let onLog: @Sendable (String) -> Void
     private let registry = SocketRegistry()
+    private let cancellationGroup = DispatchGroup()
     private var controlFD: Int32 = -1
     private var controlBuffer = Data()
 
@@ -222,11 +281,14 @@ private final class FTPUploadSession: @unchecked Sendable {
         self.onLog = onLog
     }
 
-    func cancel() { registry.cancelAll(onLog: onLog) }
+    func cancel() { registry.cancelAll(group: cancellationGroup, onLog: onLog) }
 
     func run() throws {
+        defer {
+            if registry.isCancelled { cancellationGroup.wait() }
+        }
         let fileSize = (try? FileManager.default
-            .attributesOfItem(atPath: file.path)[.size] as? UInt64) ?? 0
+            .attributesOfItem(atPath: file.resolvingSymlinksInPath().path)[.size] as? UInt64) ?? 0
         guard fileSize > 0 else {
             throw FTPUploadError.invalidFile(tr("读不到本地文件，确认文件还在且可读"))
         }
@@ -264,12 +326,10 @@ private final class FTPUploadSession: @unchecked Sendable {
         setTimeouts(dataFD, recv: 30, send: 120)
 
         do {
-            // STOR 一发出 DBI 就可能开始收文件：发送成功后、
-            // 等 150 之前就标记传输已开始——等 150 期间取消
-            // 也要走 ABOR 通知 DBI，不能等 150 到了才标记。
+            // STOR 完整写入与传输开始标记在注册表锁内原子完成。
             // 任何异常收尾都走 RST（见 catch）。
-            try sendCommand("STOR \(file.lastPathComponent)")
-            registry.markTransferStarted()
+            let store = Data("STOR \(file.lastPathComponent)\r\n".utf8)
+            try registry.sendStore(controlFD, data: store)
             try expectReply(codes: [150, 125], stage: tr("开始上传"))
 
             try sendFile(dataFD: dataFD, fileSize: fileSize)
@@ -286,6 +346,7 @@ private final class FTPUploadSession: @unchecked Sendable {
             guard [226, 250].contains(finalReply.code) else {
                 throw replyError(finalReply, stage: tr("等待 Switch 确认"))
             }
+            try registry.completeTransfer()
         } catch {
             // 传输开始后任何异常（发送失败、等 226 超时/断开、
             // 非 226 应答、取消）收尾都走 RST：defer 关闭时
@@ -383,7 +444,7 @@ private final class FTPUploadSession: @unchecked Sendable {
             // 把超出 fileSize 的字节也发过去，DBI 收到的
             // 文件与进度总量对不上（截断/变长都算坏包）。
             let wanted = min(UInt64(256 * 1024), fileSize - sent)
-            let chunk = handle.readData(ofLength: Int(wanted))
+            let chunk = try handle.read(upToCount: Int(wanted)) ?? Data()
             if chunk.isEmpty { break }
             try sendAll(dataFD, data: chunk)
             sent += UInt64(chunk.count)
@@ -413,7 +474,7 @@ private final class FTPUploadSession: @unchecked Sendable {
         // 探读 1 字节：还能读到说明文件在上传中变大了，
         // 已发的是旧大小的截断版，不能当完整文件收尾；
         // 抛错走异常 RST 收尾，DBI 丢弃截断包。
-        if !handle.readData(ofLength: 1).isEmpty {
+        if let extra = try handle.read(upToCount: 1), !extra.isEmpty {
             throw FTPUploadError.transferFailed(
                 tr("本地文件在上传中变大了，已中止传输，请确认文件写完后重试"))
         }
@@ -522,20 +583,46 @@ private final class FTPUploadSession: @unchecked Sendable {
     private func connectSocket(host: String, port: UInt16,
                                timeout: TimeInterval,
                                role: SocketRegistry.Role) throws -> Int32 {
-        var hints = addrinfo()
-        hints.ai_family = AF_UNSPEC
-        hints.ai_socktype = SOCK_STREAM
-        var result: UnsafeMutablePointer<addrinfo>?
-        guard getaddrinfo(host, String(port), &hints, &result) == 0,
-              let first = result else {
+        final class Resolution: @unchecked Sendable {
+            let done = DispatchSemaphore(value: 0)
+            var first: UnsafeMutablePointer<addrinfo>?
+            deinit { if let first = first { freeaddrinfo(first) } }
+        }
+
+        if registry.isCancelled { throw CancellationError() }
+        let deadline = DispatchTime.now() + timeout
+        let resolution = Resolution()
+        DispatchQueue.global(qos: .utility).async {
+            var hints = addrinfo()
+            hints.ai_family = AF_UNSPEC
+            hints.ai_socktype = SOCK_STREAM
+            var result: UnsafeMutablePointer<addrinfo>?
+            if getaddrinfo(host, String(port), &hints, &result) == 0 {
+                resolution.first = result
+            }
+            resolution.done.signal()
+        }
+        while resolution.done.wait(timeout: min(deadline, .now() + .milliseconds(50))) == .timedOut {
+            if registry.isCancelled { throw CancellationError() }
+            if DispatchTime.now() >= deadline { break }
+        }
+        if registry.isCancelled { throw CancellationError() }
+        defer { withExtendedLifetime(resolution) {} }
+        guard DispatchTime.now() < deadline, let first = resolution.first else {
             throw FTPUploadError.connectionFailed(
                 trf("解析不了 Switch 地址 {0}，检查 IP 是否填对", host))
         }
-        defer { freeaddrinfo(result) }
 
         var lastError: Int32 = 0
         var node: UnsafeMutablePointer<addrinfo>? = first
         while let current = node {
+            if registry.isCancelled { throw CancellationError() }
+            let now = DispatchTime.now()
+            guard now < deadline else {
+                lastError = ETIMEDOUT
+                break
+            }
+            let remaining = TimeInterval(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
             let fd = socket(current.pointee.ai_family,
                             current.pointee.ai_socktype,
                             current.pointee.ai_protocol)
@@ -545,7 +632,7 @@ private final class FTPUploadSession: @unchecked Sendable {
                            &noSigpipe, socklen_t(MemoryLayout<Int32>.size))
                 if connectWithTimeout(fd, address: current.pointee.ai_addr,
                                       length: current.pointee.ai_addrlen,
-                                      timeout: timeout) {
+                                      timeout: remaining) {
                     registry.register(fd, role: role)
                     if registry.isCancelled {
                         registry.unregisterAndClose(fd)

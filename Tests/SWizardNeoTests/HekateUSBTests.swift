@@ -302,21 +302,81 @@ final class HekateUSBTests: XCTestCase {
     func testReplaceKeepsOldFileUntilAtomicSwap() async throws {
         let root = try makeTempDirectory()
         let existing = root.appendingPathComponent("fusee.bin")
-        try Data(repeating: 0x01, count: 100).write(to: existing)
+        let oldContents = Data(repeating: 0x01, count: 100)
+        try oldContents.write(to: existing)
         let sourceDir = try makeTempDirectory()
-        let source = sourceDir.appendingPathComponent("fusee.bin")
-        try Data(repeating: 0x02, count: 200).write(to: source)
+        // 2GB 稀疏源文件：拷贝窗口足够宽，中途取消时
+        // 旧文件必须完好。先删旧文件再直写目标的退化
+        // 实现在这里必挂（取消后旧文件已没/只剩半成品）。
+        let bigSource = sourceDir.appendingPathComponent("fusee.bin")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: bigSource.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: bigSource)
+        try handle.truncate(atOffset: 2 * 1024 * 1024 * 1024)
+        try handle.close()
 
         let state = HekateUSBState(preferences: InMemoryPreferencesStore())
         state.adoptVolume(url: root, name: "SWITCH SD")
-        let task = Task { await state.upload(urls: [source]) }
+        var task = Task { await state.upload(urls: [bigSource]) }
         await waitUntil { state.conflictPrompt != nil }
         XCTAssertEqual(state.conflictPrompt?.existingIsDirectory, false)
         state.resolveConflict(.replace)
+
+        // 等半成品临时文件出现且已有字节（拷贝真在进行），
+        // 全程目标位置必须是旧文件原样：不消失、不变大小。
+        var sawPartialWithBytes = false
+        var destinationViolated = false
+        for _ in 0..<5000 where !sawPartialWithBytes {
+            let names = (try? FileManager.default
+                .contentsOfDirectory(atPath: root.path)) ?? []
+            if let partial = names.first(where: {
+                $0.hasPrefix(".swz-partial-")
+            }) {
+                let size = (try? FileManager.default.attributesOfItem(
+                    atPath: root.appendingPathComponent(partial).path))?[
+                    .size] as? NSNumber
+                if (size?.int64Value ?? 0) > 0 {
+                    sawPartialWithBytes = true
+                }
+            }
+            let destinationSize = (try? FileManager.default
+                .attributesOfItem(atPath: existing.path))?[.size]
+                as? NSNumber
+            if destinationSize?.intValue != oldContents.count {
+                destinationViolated = true
+            }
+            if !sawPartialWithBytes {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+        }
+        XCTAssertTrue(sawPartialWithBytes,
+                      "拷贝中途应能看到 .swz-partial- 半成品在写")
+        XCTAssertFalse(destinationViolated,
+                       "原子替换落位前旧文件不许消失或被截断")
+
+        // 中途取消：旧文件逐字完好，半成品清掉。
+        state.cancelCurrentOperation()
         await task.value
-        XCTAssertEqual(try Data(contentsOf: existing).count, 200)
-        // 不留半成品临时文件
-        let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        await waitUntil { state.writeInFlight == 0 }
+        XCTAssertEqual(state.writeInFlight, 0)
+        XCTAssertEqual(try Data(contentsOf: existing), oldContents,
+                       "中途取消后旧文件必须原样保留")
+        var names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        XCTAssertFalse(names.contains { $0.hasPrefix(".swz-partial-") },
+                       "取消后不留半成品：\(names)")
+        XCTAssertFalse(names.contains { $0.hasPrefix(".swz-backup-") })
+
+        // 正常替换完成：新内容落位，同样不留半成品。
+        let smallSourceDir = try makeTempDirectory()
+        let source = smallSourceDir.appendingPathComponent("fusee.bin")
+        try Data(repeating: 0x02, count: 200).write(to: source)
+        task = Task { await state.upload(urls: [source]) }
+        await waitUntil { state.conflictPrompt != nil }
+        state.resolveConflict(.replace)
+        await task.value
+        XCTAssertEqual(try Data(contentsOf: existing),
+                       Data(repeating: 0x02, count: 200))
+        names = try FileManager.default.contentsOfDirectory(atPath: root.path)
         XCTAssertFalse(names.contains { $0.hasPrefix(".swz-partial-") })
     }
 
@@ -928,24 +988,74 @@ final class HekateUSBTests: XCTestCase {
 
     /// 升级中途拷贝失败：自动回滚到升级前，新文件与
     /// 新金手指清掉，旧文件全恢复，备份保留。
+    /// 失败点放在排序最后的整合包文件，且运行中轮询
+    /// 实证破坏性写入真发生过（旧文件已删、新文件已
+    /// 装、新金手指已放入）——空回滚（失败在删除前）
+    /// 过不了：旧版失败点在 atmosphere/package3，
+    /// 无法证明删/写发生过，回滚逻辑坏了也能过。
     func testUpgradeFailureRollsBackAutomatically() async throws {
         let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
+        // 排序最后的整合包根文件：它拷贝失败时，前面
+        // 所有旧文件已删、新文件已全部装好。
         let unreadable = pack.appendingPathComponent(
-            "atmosphere/package3")
+            "zzzz-unreadable.bin")
+        try Data("late".utf8).write(to: unreadable)
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = backupRoot
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        XCTAssertNotNil(state.upgradePreview)
+        // 预览生成后再让最后文件不可读，模拟升级中途
+        // 读失败（不是准备阶段就失败）。
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
         addTeardownBlock {
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
         }
-        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
-        state.upgradeBackupRootOverride = backupRoot
-        state.adoptVolume(url: sd, name: "SWITCH SD")
-        await state.prepareUpgrade(packURL: pack)
-        XCTAssertNotNil(state.upgradePreview)
-        await state.confirmUpgrade()
+
+        let confirmTask = Task { await state.confirmUpgrade() }
+        // 运行中轮询快照：回滚开始前必须观测到破坏性
+        // 写入的中间状态（每文件拷贝轮询间隔 200ms，
+        // 中间状态窗口足够宽）。
+        var sawNewPackage3Installed = false
+        var sawOldBootDeletedNewBootInstalled = false
+        var sawNewCheatInstalled = false
+        for _ in 0..<3000 {
+            if (try? read(sd.appendingPathComponent(
+                "atmosphere/package3"))) == "new-package3" {
+                sawNewPackage3Installed = true
+            }
+            if !FileManager.default.fileExists(atPath:
+                sd.appendingPathComponent("bootloader/old.bin").path),
+               (try? read(sd.appendingPathComponent(
+                "bootloader/update.bin"))) == "new-boot" {
+                sawOldBootDeletedNewBootInstalled = true
+            }
+            if FileManager.default.fileExists(atPath:
+                sd.appendingPathComponent(
+                    "atmosphere/contents/0100/cheats/new.txt").path) {
+                sawNewCheatInstalled = true
+            }
+            if state.errorMessage?.contains("已自动回滚") == true {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        await confirmTask.value
+        XCTAssertTrue(sawNewPackage3Installed,
+                      "回滚前新 package3 应已装上（破坏性写入实证）")
+        XCTAssertTrue(sawOldBootDeletedNewBootInstalled,
+                      "回滚前旧 bootloader 应已删、新文件已装")
+        XCTAssertTrue(sawNewCheatInstalled,
+                      "回滚前新金手指应已放入")
         XCTAssertFalse(state.upgradeCompletedPrompt)
+        XCTAssertTrue(state.errorMessage?.contains(
+            "拷贝「zzzz-unreadable.bin」失败") ?? false,
+            "失败点必须是最后文件的拷贝：\(state.errorMessage ?? "nil")")
         XCTAssertTrue(state.errorMessage?.contains("已自动回滚") ?? false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent("zzzz-unreadable.bin").path))
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "atmosphere/package3")), "old-package3")
         XCTAssertEqual(try read(sd.appendingPathComponent(
@@ -966,6 +1076,14 @@ final class HekateUSBTests: XCTestCase {
         let backup = try XCTUnwrap(state.lastUpgradeBackup)
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: backup.directory.path))
+        // 备份里是升级前旧文件（回滚靠它恢复，不是空目录）。
+        let cardRoot = backup.directory.appendingPathComponent("card-root")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "atmosphere/package3")), "old-package3")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "bootloader/old.bin")), "old-boot")
+        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
+            "payload.bin")), "old-payload")
     }
 
     /// 备份失败：绝不删卡上文件，升级中止。
@@ -990,14 +1108,43 @@ final class HekateUSBTests: XCTestCase {
             "payload.bin")), "old-payload")
     }
 
-    /// 备份清理窗删除备份：移到废纸篓，状态清掉。
+    /// 备份清理窗删除备份：移到废纸篓（可恢复），状态
+    /// 清掉。废纸篓里按唯一标记文件实证找到备份，
+    /// 永久删除的退化实现必挂（旧版只看原路径消失，
+    /// 永久删除也能过）。
     func testDeleteUpgradeBackupTrashesFolder() async throws {
         let root = try makeTempDirectory()
+        let token = UUID().uuidString
         let backupDir = root.appendingPathComponent(
-            "Backup-20261221-213800", isDirectory: true)
+            "Backup-20261221-213800-\(token)", isDirectory: true)
         try FileManager.default.createDirectory(
             at: backupDir, withIntermediateDirectories: true)
-        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        try Data(token.utf8).write(
+            to: backupDir.appendingPathComponent("marker.txt"))
+        let trashURL = try FileManager.default.url(
+            for: .trashDirectory, in: .userDomainMask,
+            appropriateFor: backupDir, create: false)
+        func findInTrash() -> URL? {
+            let items = (try? FileManager.default
+                .contentsOfDirectory(at: trashURL,
+                                     includingPropertiesForKeys: nil)) ?? []
+            return items.first { item in
+                // 先按唯一 token 过滤名字，不翻用户废纸篓里
+                // 无关条目的内容。
+                guard item.lastPathComponent.contains(token) else {
+                    return false
+                }
+                let marker = item.appendingPathComponent("marker.txt")
+                return (try? String(contentsOf: marker, encoding: .utf8))
+                    == token
+            }
+        }
+        XCTAssertNil(findInTrash(), "删除前废纸篓不应有标记备份")
+
+        var logs: [String] = []
+        let state = HekateUSBState(
+            preferences: InMemoryPreferencesStore(),
+            logHandler: { message, _ in logs.append(message) })
         state.lastUpgradeBackup = UpgradeBackupInfo(
             directory: backupDir, fileCount: 1, bytes: 1)
         state.backupCleanupPrompt = true
@@ -1006,6 +1153,17 @@ final class HekateUSBTests: XCTestCase {
             atPath: backupDir.path))
         XCTAssertNil(state.lastUpgradeBackup)
         XCTAssertFalse(state.backupCleanupPrompt)
+        XCTAssertTrue(logs.contains { $0.contains("已移到废纸篓") },
+                      logs.joined(separator: "\n"))
+        // 实证：备份完整躺在废纸篓里可恢复，不是永久删除。
+        let trashed = try XCTUnwrap(
+            findInTrash(),
+            "备份应能在废纸篓（\(trashURL.path)）里找到，永久删除必挂")
+        XCTAssertEqual(
+            try String(contentsOf: trashed.appendingPathComponent(
+                "marker.txt"), encoding: .utf8), token)
+        // 清理测试在废纸篓留下的备份，不污染用户废纸篓。
+        try? FileManager.default.removeItem(at: trashed)
     }
 
     // MARK: - 取消无弹窗不误报 / 符号链接 mtime
@@ -1049,27 +1207,121 @@ final class HekateUSBTests: XCTestCase {
                        targetDate.timeIntervalSince1970, accuracy: 2)
     }
 
-    func testSwitchInterceptedWhileHekateTransferring() async {
+    /// 切模式拦截必须有真实在途写操作：旧版只手动赋值
+    /// TransferState，没有后台写线程，取消后界面状态
+    /// 一清就放行切换也能过。真实场景是界面状态已清、
+    /// 后台写还没收尾（writeInFlight > 0）时绝不许
+    /// 提前切模式与后续设备操作重叠。
+    func testSwitchInterceptedWhileHekateTransferring() async throws {
+        let root = try makeTempDirectory()
+        let sourceDir = try makeTempDirectory()
+        // 1GB 稀疏源文件制造真实在途上传。
+        let bigSource = sourceDir.appendingPathComponent("big.bin")
+        XCTAssertTrue(FileManager.default.createFile(
+            atPath: bigSource.path, contents: nil))
+        let handle = try FileHandle(forWritingTo: bigSource)
+        try handle.truncate(atOffset: 1024 * 1024 * 1024)
+        try handle.close()
+
         let store = InMemoryPreferencesStore()
         let state = AppState(preferences: store, fileDaemon: MockFileDaemon())
+        state.hekateUSB.adoptVolume(url: root, name: "SWITCH SD")
         state.setTransportMode(.hekateUSB)
         XCTAssertEqual(state.coordinator.transportMode, .hekateUSB)
 
-        // 传输中切走被拦截，确认后才切换
-        state.hekateUSB.transfer = HekateUSBState.TransferState(
-            title: "上传", sent: 1, total: 100, startedAt: Date())
+        // 真实上传在途：切走被拦截，取消拦截后留在原模式
+        let uploadTask = Task {
+            await state.hekateUSB.upload(urls: [bigSource])
+        }
+        await waitUntil {
+            state.hekateUSB.transfer != nil
+                && state.hekateUSB.writeInFlight > 0
+        }
+        XCTAssertNotNil(state.hekateUSB.transfer)
+        XCTAssertGreaterThan(state.hekateUSB.writeInFlight, 0)
         state.setTransportMode(.mtp)
         XCTAssertEqual(state.coordinator.transportMode, .hekateUSB)
         XCTAssertNotNil(state.pendingSwitch)
         state.cancelPendingSwitch()
         XCTAssertEqual(state.coordinator.transportMode, .hekateUSB)
+        state.hekateUSB.cancelCurrentOperation()
+        await uploadTask.value
+        await waitUntil { state.hekateUSB.writeInFlight == 0 }
+        XCTAssertEqual(state.hekateUSB.writeInFlight, 0)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("big.bin").path))
+
+        // 真实在途后台写（递归删除大目录树）：界面没有
+        // transfer，但 writeInFlight > 0。切模式必须被
+        // 拦截；确认后也要等删除真收尾才放行，绝不
+        // 在后台还在删 SD 卡时提前切走。
+        let victim = root.appendingPathComponent("victim", isDirectory: true)
+        for dirIndex in 0..<24 {
+            let dir = victim.appendingPathComponent("d\(dirIndex)")
+            try FileManager.default.createDirectory(
+                at: dir, withIntermediateDirectories: true)
+            for fileIndex in 0..<1000 {
+                _ = FileManager.default.createFile(
+                    atPath: dir.appendingPathComponent(
+                        "f\(fileIndex).txt").path, contents: nil)
+            }
+        }
+        state.hekateUSB.refresh()
+        await waitUntil {
+            state.hekateUSB.visibleItems.contains { $0.name == "victim" }
+        }
+        let victimItem = try XCTUnwrap(
+            state.hekateUSB.visibleItems.first { $0.name == "victim" })
+        state.hekateUSB.requestDelete(items: [victimItem])
+        for _ in 0..<1000 where state.hekateUSB.deletePrompt == nil {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertNotNil(state.hekateUSB.deletePrompt)
+        state.hekateUSB.confirmDelete()
+        XCTAssertNil(state.hekateUSB.transfer)
+        XCTAssertGreaterThan(state.hekateUSB.writeInFlight, 0,
+                             "删除 worker 应在后台真写")
 
         state.setTransportMode(.network)
-        XCTAssertNotNil(state.pendingSwitch)
+        XCTAssertEqual(state.coordinator.transportMode, .hekateUSB,
+                       "后台写未收尾时切模式必须被拦截")
+        XCTAssertNotNil(state.pendingSwitch,
+                        "后台写未收尾时应暂存待切换目标")
         state.confirmPendingSwitch()
-        // 确认切换是异步的：先取消传输、等收尾才真正切模式
-        await waitUntil { state.pendingSwitch == nil }
+        XCTAssertEqual(state.coordinator.transportMode, .hekateUSB,
+                       "确认后也不能立即切，要等收尾")
+
+        // 全程采样：只要 writeInFlight > 0，模式就必须
+        // 还停在 hekateUSB；提前放行必被抓到。
+        var sawWriteInFlightAfterConfirm = false
+        var switchedWhileWriting = false
+        for _ in 0..<2000 {
+            if state.hekateUSB.writeInFlight > 0 {
+                sawWriteInFlightAfterConfirm = true
+                if state.coordinator.transportMode != .hekateUSB {
+                    switchedWhileWriting = true
+                    break
+                }
+            }
+            if state.coordinator.transportMode == .network { break }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(sawWriteInFlightAfterConfirm,
+                      "确认后应观测到后台写仍在进行")
+        XCTAssertFalse(switchedWhileWriting,
+                       "后台写未收尾就切了模式，与后续操作重叠")
+
+        // 删除真收尾后才真正切模式。
+        for _ in 0..<2000
+        where state.pendingSwitch != nil
+            || state.coordinator.transportMode != .network {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
         XCTAssertNil(state.pendingSwitch)
         XCTAssertEqual(state.coordinator.transportMode, .network)
+        await waitUntil { state.hekateUSB.writeInFlight == 0 }
+        XCTAssertEqual(state.hekateUSB.writeInFlight, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: victim.path),
+                       "删除应真完成，不是被切模式打断")
     }
 }

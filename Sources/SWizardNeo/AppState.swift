@@ -15,6 +15,15 @@ protocol PreferencesStore {
     func setString(_ value: String, forKey defaultName: String)
     func data(forKey defaultName: String) -> Data?
     func setData(_ value: Data, forKey defaultName: String)
+    func removeObject(forKey defaultName: String)
+}
+
+extension PreferencesStore {
+    /// 默认实现只清字符串值；UserDefaults 有原生 removeObject，
+    /// 会优先用它真正删键。测试替身可覆写做真删除。
+    func removeObject(forKey defaultName: String) {
+        setString("", forKey: defaultName)
+    }
 }
 
 extension UserDefaults: PreferencesStore {
@@ -53,6 +62,17 @@ final class AppState {
     private static let lastFTPAddressKey = "swizard.ftp.lastAddress"
     private static let ftpProfilesKey = "swizard.ftp.profiles"
     private static let selectedFTPProfileKey = "swizard.ftp.selectedProfileID"
+    /// 旧单地址迁移只跑一次的标记：档案系统一旦初始化
+    /// （迁移完成/保存过/删空过）就置真，之后空档案列表
+    /// 是用户本意，绝不拿旧地址把已删档案复活。
+    private static let ftpProfilesMigrationDoneKey =
+        "swizard.ftp.profilesMigrationDone"
+    /// 档案数据解码失败时原始数据的备份键：原数据原样
+    /// 另存这里（只保留最新一份，新的损坏数据覆盖旧
+    /// 备份），档案键本身不覆盖，用户重新保存档案后
+    /// 最新原始数据仍可从这里找回。
+    private static let ftpProfilesCorruptBackupKey =
+        "swizard.ftp.profilesCorruptBackup"
 
     /// FTP 设备档案列表与当前选中项（持久化，下次打开自动选中）。
     private(set) var ftpProfiles: [FTPProfile] = []
@@ -163,17 +183,44 @@ final class AppState {
                             forKey: Self.titleModeBoxPermanentlyHiddenKey)
         }
 
-        // 恢复 FTP 设备档案；没有档案时把旧的单地址迁移成一个档案
-        if let data = preferences.data(forKey: Self.ftpProfilesKey),
-           let profiles = try? JSONDecoder().decode([FTPProfile].self, from: data) {
-            self.ftpProfiles = profiles
+        // 恢复 FTP 设备档案；档案系统从未初始化时把旧的
+        // 单地址迁移成一个档案（只迁移一次）。
+        // 解码失败绝不当首次迁移：原始数据另存备份键，
+        // 档案键原样保留不覆盖，列表暂空、地址仍按旧
+        // 地址预填，用户重新保存档案后原始数据还在备份键。
+        var ftpProfilesDecodeFailed = false
+        var ftpProfilesKeyExisted = false
+        if let data = preferences.data(forKey: Self.ftpProfilesKey) {
+            ftpProfilesKeyExisted = true
+            if let profiles = try? JSONDecoder().decode(
+                [FTPProfile].self, from: data) {
+                self.ftpProfiles = profiles
+            } else {
+                ftpProfilesDecodeFailed = true
+                // 备份只保留最新一份：已有旧备份也覆盖为本次
+                // 原始数据，免得找回的是早已过期的损坏数据。
+                preferences.setData(
+                    data, forKey: Self.ftpProfilesCorruptBackupKey)
+                resolvedCoordinator.log(
+                    tr("FTP 设备档案数据无法读取，已保留原始数据备份，未覆盖。当前档案列表为空，可重新保存档案。"),
+                    level: .warning)
+            }
         }
         if let selectedID = preferences.string(forKey: Self.selectedFTPProfileKey),
            let uuid = UUID(uuidString: selectedID),
            self.ftpProfiles.contains(where: { $0.id == uuid }) {
             self.selectedFTPProfileID = uuid
         }
-        if self.ftpProfiles.isEmpty,
+        if ftpProfilesKeyExisted, !ftpProfilesDecodeFailed {
+            // 档案键已存在（含空数组）说明档案系统早已
+            // 初始化，空列表是用户删空的结果，不许迁移复活。
+            preferences.set(true,
+                            forKey: Self.ftpProfilesMigrationDoneKey)
+        }
+        if !ftpProfilesDecodeFailed,
+           !ftpProfilesKeyExisted,
+           !preferences.bool(forKey: Self.ftpProfilesMigrationDoneKey),
+           self.ftpProfiles.isEmpty,
            let lastAddress = preferences.string(forKey: Self.lastFTPAddressKey),
            !lastAddress.trimmingCharacters(in: .whitespaces).isEmpty {
             let migrated = FTPProfile(name: "Switch", address: lastAddress)
@@ -229,8 +276,9 @@ final class AppState {
     }
 
     /// 传输拦截弹窗：确认切换（断开当前传输）或留在原页。
-    /// 取消后等任务短时收尾再真正切换，不挂起：超时也切换，
-    /// 后续 suspend 串行代次会兜底，不与旧任务打架。
+    /// 取消后等任务短时收尾再真正切换，不挂起。MTP 等待
+    /// 超时仍切换（suspend 串行代次兜底）；hekate 后台
+    /// 写入/弹出超时未收尾则不切换，弹窗保留可重试。
     func confirmPendingSwitch() {
         guard let pending = pendingSwitch, !isSwitchingMode else { return }
         isSwitchingMode = true
@@ -239,11 +287,24 @@ final class AppState {
         Task { [weak self] in
             guard let self else { return }
             await fileManager.waitForOperationToFinish(timeout: .seconds(10))
-            // hekate 传输取消后同样等它收尾（轮询，上限 10 秒）
+            // hekate 同样等它真收尾：不只看传输标志，后台
+            // 写操作（手动删除/取消后 worker）与弹出中都
+            // 要等 writeInFlight 归零、弹出结束（上限 10 秒）。
             var waited = 0
-            while hekateUSB.isTransferring, waited < 200 {
+            while isHekateBusyBlockingSwitch, waited < 200 {
                 try? await Task.sleep(for: .milliseconds(50))
                 waited += 1
+            }
+            if isHekateBusyBlockingSwitch {
+                // 超时仍有后台写入/弹出：安全处理是不切换，
+                // 留在原模式、弹窗保留可重试或取消，绝不
+                // 在旧写入没收尾时切走（stopMonitoring 后
+                // 用户会在别的模式里以为已断开）。
+                isSwitchingMode = false
+                coordinator.log(
+                    tr("后台写操作还没收尾，已取消切换模式。等它结束后再切换，不要拔卡。"),
+                    level: .warning)
+                return
             }
             // 等待期间用户可能改了目标，以最新 pendingSwitch 为准
             let target = pendingSwitch ?? pending
@@ -331,7 +392,6 @@ final class AppState {
         monitorTask?.cancel()
         monitorTask = Task {
             // Poll for device based on current transport mode
-            var wasConnected = false
             while !Task.isCancelled {
                 let found: Bool
                 switch coordinator.transportMode {
@@ -353,9 +413,12 @@ final class AppState {
                     found = hekateUSB.isConnected
                 }
 
-                if found != wasConnected {
+                // 每轮都与公开状态对账：监控重启时旧的
+                // isDeviceConnected 可能残留 true（停止期间
+                // 设备已断开），只比局部 wasConnected 会
+                // 永远修不回来。
+                if isDeviceConnected != found {
                     isDeviceConnected = found
-                    wasConnected = found
                 }
 
                 try? await Task.sleep(for: .seconds(1))
@@ -596,6 +659,9 @@ final class AppState {
     // MARK: - FTP 设备档案
 
     private func persistFTPProfiles() {
+        // 档案一经落盘（含删空后的空数组），旧单地址
+        // 迁移就此结束，重启不许复活已删档案。
+        preferences.set(true, forKey: Self.ftpProfilesMigrationDoneKey)
         if let data = try? JSONEncoder().encode(ftpProfiles) {
             preferences.setData(data, forKey: Self.ftpProfilesKey)
         }
@@ -654,9 +720,15 @@ final class AppState {
         return nil
     }
 
-    /// 删除档案。删的是当前选中时自动切到剩余第一个，没有剩余则保留地址文本。
+    /// 删除档案。删的是当前选中时自动切到剩余第一个；
+    /// 没有剩余则保留地址文本，但清掉持久化的旧地址，
+    /// 否则重启时迁移会把已删档案复活。删不存在的档案
+    /// 直接无操作，不许顺手清地址/覆盖档案数据。
     func deleteFTPProfile(_ profile: FTPProfile) {
         if isFTPConnected { return }
+        guard ftpProfiles.contains(where: { $0.id == profile.id }) else {
+            return
+        }
         ftpProfiles.removeAll { $0.id == profile.id }
         if selectedFTPProfileID == profile.id {
             if let first = ftpProfiles.first {
@@ -664,6 +736,9 @@ final class AppState {
                 return
             }
             selectedFTPProfileID = nil
+        }
+        if ftpProfiles.isEmpty {
+            preferences.removeObject(forKey: Self.lastFTPAddressKey)
         }
         persistFTPProfiles()
     }
@@ -706,11 +781,27 @@ final class AppState {
             pendingSwitch = .transportMode(mode)
             return
         }
-        if mode != .hekateUSB, hekateUSB.isTransferring {
+        if mode != .hekateUSB, isHekateBusyBlockingSwitch {
             pendingSwitch = .transportMode(mode)
             return
         }
         applyTransportMode(mode)
+    }
+
+    /// hekate 是否有不许切走的在途操作：传输、后台写
+    /// （手动递归删除/新建/改名、取消或超时后仍存活的
+    /// worker）或弹出中，任一成立都拦截模式切换。
+    var isHekateBusyBlockingSwitch: Bool {
+        Self.hekateBlocksSwitch(
+            isTransferring: hekateUSB.isTransferring,
+            writeInFlight: hekateUSB.writeInFlight,
+            isEjecting: hekateUSB.isEjecting)
+    }
+
+    static func hekateBlocksSwitch(isTransferring: Bool,
+                                   writeInFlight: Int,
+                                   isEjecting: Bool) -> Bool {
+        isTransferring || writeInFlight > 0 || isEjecting
     }
 
     private func applyTransportMode(_ mode: InstallationCoordinator.TransportMode) {

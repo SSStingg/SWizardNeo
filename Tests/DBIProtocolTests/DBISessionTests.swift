@@ -69,6 +69,11 @@ final class DBISessionTests: XCTestCase {
         let exitResponse = try transport.writtenHeader(at: 5)
         XCTAssertEqual(exitResponse.commandType, .response)
         XCTAssertEqual(exitResponse.commandID, .exit)
+        // 读写交错全程合规：payload 在 ACK 后、ACK 在
+        // RESPONSE 头后发放，先读后写的回归会在 mock
+        // 门控处直接抛 protocolViolation（08-2）。
+        XCTAssertTrue(transport.protocolViolations.isEmpty,
+                      "\(transport.protocolViolations)")
     }
 
     func testSessionStopsOnExit() async throws {
@@ -300,6 +305,19 @@ final class DBISessionTests: XCTestCase {
         XCTAssertTrue(commandLogs.contains(where: {
             $0.message.contains("共 5 次")
         }))
+        // 重复读同一区间：累计发送 5×16=80 字节，但实际
+        // 覆盖只有 [0,16) 一段。按 delegate 事件算区间
+        // 并集必须为 16，不能把累计流量当覆盖率（08-3）。
+        XCTAssertEqual(delegate.fileChunkEvents.count, 5)
+        XCTAssertEqual(
+            delegate.fileChunkEvents.reduce(0) { $0 + Int($1.bytesInChunk) },
+            80)
+        var covered = Set<Int>()
+        for event in delegate.fileChunkEvents {
+            let start = Int(event.totalOffset) - Int(event.bytesInChunk)
+            covered.formUnion(start..<Int(event.totalOffset))
+        }
+        XCTAssertEqual(covered, Set(0..<16))
     }
 
     func testSessionThrowsOnUnknownCommand() async throws {

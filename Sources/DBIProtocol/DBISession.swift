@@ -84,9 +84,12 @@ public final class DBISession: @unchecked Sendable {
 
             if isAbortRequested, header.commandID != .exit {
                 flushRepeatedLog()
-                // 应答写失败说明 Switch 已断开，同样按取消收尾
-                try? await sendAbortResponse(
-                    for: header, transport: transport)
+                do {
+                    try await sendAbortResponse(
+                        for: header, transport: transport)
+                } catch {
+                    throw CancellationError()
+                }
                 delegate?.sessionDidLog(
                     tr("已按协议回零长度应答通知 Switch 中止安装。"),
                     level: .warning)

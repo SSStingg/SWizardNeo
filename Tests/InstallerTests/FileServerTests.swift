@@ -48,18 +48,49 @@ final class FileServerTests: XCTestCase {
     }
 
     func testDuplicateRegistrationUsesLastURL() throws {
-        let content1 = Data([0xAA])
-        let content2 = Data([0xBB])
-        let url1 = try createTempFile(name: "dup_v1.nsp", content: content1)
-        // Rename the second file to same name — simulates re-registering
-        let url2 = try createTempFile(name: "dup_v2.nsp", content: content2)
+        // 真同名（08-8）：两个目录下同为 update.nsp、内容
+        // 不同。FileServer 按文件名键控，后注册的 URL 覆盖
+        // 先注册的——文件数只剩 1，读到的必须是后者字节。
+        // （旧测试用 dup_v1/dup_v2 两个不同名，什么都验不到。）
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        let dirA = root.appendingPathComponent("a")
+        let dirB = root.appendingPathComponent("b")
+        try FileManager.default.createDirectory(
+            at: dirA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: dirB, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        let first = dirA.appendingPathComponent("update.nsp")
+        let second = dirB.appendingPathComponent("update.nsp")
+        let firstContent = Data(repeating: 0xAA, count: 64)
+        let secondContent = Data(repeating: 0xBB, count: 32)
+        try firstContent.write(to: first)
+        try secondContent.write(to: second)
+        XCTAssertEqual(first.lastPathComponent, second.lastPathComponent)
+        XCTAssertNotEqual(first, second)
 
         let server = FileServer()
-        server.register(files: [url1])
-        server.register(files: [url2])
+        server.register(files: [first])
+        XCTAssertEqual(
+            try server.readRange(fileName: "update.nsp", offset: 0, size: 64),
+            firstContent)
 
-        // Both files should be registered (different names)
-        XCTAssertEqual(server.fileCount, 2)
+        server.register(files: [second])
+        XCTAssertEqual(server.fileCount, 1, "同名只保留一份注册")
+        XCTAssertEqual(server.fileList(), "update.nsp\n")
+        XCTAssertEqual(
+            try server.readRange(fileName: "update.nsp", offset: 0, size: 64),
+            secondContent, "后注册的同名 URL 覆盖先注册的")
+        XCTAssertEqual(try server.totalSize(), 32)
+
+        // 一次批量注册同名两个：同样后者胜出。
+        let batch = FileServer()
+        batch.register(files: [first, second])
+        XCTAssertEqual(batch.fileCount, 1)
+        XCTAssertEqual(
+            try batch.readRange(fileName: "update.nsp", offset: 0, size: 64),
+            secondContent)
     }
 
     func testTotalSizeCalculation() throws {

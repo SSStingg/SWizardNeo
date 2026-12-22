@@ -54,6 +54,8 @@ final class MultiFileSessionTests: XCTestCase {
         XCTAssertEqual(delegate.fileChunkEvents[1].fileName, "game2.xci")
         XCTAssertEqual(delegate.fileChunkEvents[1].totalOffset, 256)
         XCTAssertTrue(delegate.exitReceived)
+        XCTAssertTrue(transport.protocolViolations.isEmpty,
+                      "\(transport.protocolViolations)")
     }
 
     func testFileRangeForMissingFilePropagatesToSession() async throws {
@@ -74,15 +76,29 @@ final class MultiFileSessionTests: XCTestCase {
         payload.append(name)
         transport.queueReadHeader(DBIHeader(commandType: .request, commandID: .fileRange, dataSize: UInt32(payload.count)))
         transport.queueRead(payload)
+        // payload 之后排一条 EXIT：若 fileNotFound 被吞掉
+        // 继续等命令，会话会读到 EXIT 正常结束（或先因
+        // 交错门控违规），绝不能靠脚本耗尽的 noMoreData
+        // 冒充文件错误假通过（08-7）。
+        transport.queueReadHeader(DBIHeader(commandType: .request, commandID: .exit, dataSize: 0))
 
         let session = DBISession()
 
         do {
             try await session.run(transport: transport, fileServer: fileServer)
             XCTFail("Should have thrown for missing file")
+        } catch let error as MockFileServerError {
+            XCTAssertEqual(error, .fileNotFound("missing.nsp"),
+                           "必须是文件不存在错误本身，不是脚本耗尽/协议违规")
         } catch {
-            // Error should propagate — the session doesn't swallow it
-            XCTAssertTrue(true)
+            XCTFail("Expected MockFileServerError.fileNotFound, got \(error)")
         }
+        // EXIT 没被消费：错误在读下一条命令前就已传播。
+        XCTAssertEqual(transport.remainingReadCount, 1)
+        XCTAssertTrue(transport.protocolViolations.isEmpty,
+                      "\(transport.protocolViolations)")
+        // 写出只有 LIST 应答头+空列表+FILE_RANGE ACK，
+        // 没有给不存在文件发 RESPONSE 头/数据。
+        XCTAssertEqual(transport.writtenData.count, 3)
     }
 }

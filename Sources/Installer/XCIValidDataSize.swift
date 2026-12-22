@@ -18,6 +18,13 @@ enum XCIValidDataSize {
     /// DBIbackend 下该文件实际会被请求的字节数。
     /// 非 XCI/XCZ 或结构校验不过时返回文件总大小。
     static func effectiveBytes(url: URL, fileSize: UInt64) -> UInt64 {
+        // 保留队列中的文件名和扩展名，分母按实际读取的链接目标计算。
+        let target = url.resolvingSymlinksInPath()
+        var fileSize = fileSize
+        if target.path != url.path {
+            fileSize = (try? FileManager.default
+                .attributesOfItem(atPath: target.path)[.size] as? UInt64) ?? 0
+        }
         let ext = url.pathExtension.lowercased()
         guard ext == "xci" || ext == "xcz" else { return fileSize }
         guard let handle = try? FileHandle(forReadingFrom: url) else {

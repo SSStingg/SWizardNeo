@@ -245,14 +245,108 @@ final class MTPDaemonProtocolTests: XCTestCase {
 
     func testDaemonSourceCancelAndWritePolicyGuards() {
         let source = MTPDaemonSource.source
-        // CANCEL dispatch 竞态：取消标志带目标命令 id，
-        // dispatch 初始化不覆盖已到达的取消
-        XCTAssertTrue(source.contains("g_cancel_target_id"))
-        XCTAssertTrue(source.contains("g_cancel_target_id == id"))
         // 未知存储编号 fail-closed 只读
         XCTAssertTrue(source.contains("该存储编号无法识别，已按只读处理"))
         // 4 号仅 Mods & Cheats 子树可写，守护进程沿 parent 链判定
         XCTAssertTrue(source.contains("in_mods_and_cheats_subtree"))
         XCTAssertTrue(source.contains("\"Mods & Cheats\""))
+    }
+
+    /// CANCEL 竞态（08-5）：不能只查字符串存在——初始化
+    /// 时序回归（先清标志再读）字符串照样都在。按函数
+    /// 作用域 + 语句顺序验：dispatch 初始化必须在同一把
+    /// 队列锁内先认领已到达的取消（precancel / target id
+    /// 匹配），再把认领结果写回 g_cancel_requested，绝不
+    /// 无条件清零覆盖；读线程 CANCEL 分支必须先记 target
+    /// id 再置取消标志，pending 命令走 precancel。
+    func testDaemonCancelRaceInitializationOrder() {
+        let source = MTPDaemonSource.source
+
+        guard let dispatch = Self.bracedBlock(
+            in: source, startingAt: "static int dispatch_line") else {
+            XCTFail("找不到 dispatch_line")
+            return
+        }
+        // 初始化段：函数头到 g_session_interrupted 清零
+        // （此后才按命令分发执行）。
+        guard let initEnd = dispatch.range(
+            of: "g_session_interrupted = 0;") else {
+            XCTFail("dispatch_line 缺初始化段终点")
+            return
+        }
+        let initSegment = String(dispatch[..<initEnd.lowerBound])
+        Self.assertOrder(in: initSegment, [
+            "pthread_mutex_lock(&g_queue_mutex);",
+            "if (g_precancel_id == id)",
+            "precancelled = 1;",
+            // 认领已到达取消：标志+target id 双条件，读在写前
+            "int arrived = (g_cancel_requested || g_client_gone) &&",
+            "g_cancel_target_id == id;",
+            "if (arrived) precancelled = 1;",
+            // 写回认领结果，不是无条件清零
+            "g_cancel_requested = precancelled;",
+            "g_cancel_target_id = id;",
+            "pthread_mutex_unlock(&g_queue_mutex);",
+        ])
+        XCTAssertFalse(initSegment.contains("g_cancel_requested = 0;"),
+                       "dispatch 初始化不得无条件清取消标志")
+        XCTAssertFalse(initSegment.contains("g_cancel_target_id = 0;"),
+                       "dispatch 初始化不得清 target id 抹掉已到达取消")
+
+        // 读线程 CANCEL：进行中命令先记 target 再置标志
+        // （dispatch 凭 target 认领）；pending 命令记
+        // precancel，轮到时直接取消；全程在队列锁内。
+        guard let reader = Self.bracedBlock(
+            in: source, startingAt: "static void reader_handle_line") else {
+            XCTFail("找不到 reader_handle_line")
+            return
+        }
+        Self.assertOrder(in: reader, [
+            "pthread_mutex_lock(&g_queue_mutex);",
+            "g_cancel_target_id = g_current_cmd;",
+            "g_cancel_requested = 1;",
+            "g_precancel_id = target;",
+            "pthread_mutex_unlock(&g_queue_mutex);",
+        ])
+    }
+
+    /// 取 marker 处第一个 `{` 起大括号配平的整块（含
+    /// marker）。守护进程源码相关函数字符串里无大括号，
+    /// 配平计数即真实函数作用域。
+    private static func bracedBlock(
+        in source: String, startingAt marker: String
+    ) -> String? {
+        guard let markerRange = source.range(of: marker),
+              let open = source[markerRange.upperBound...]
+                .firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var index = open
+        while index < source.endIndex {
+            if source[index] == "{" { depth += 1 }
+            if source[index] == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(source[markerRange.lowerBound...index])
+                }
+            }
+            index = source.index(after: index)
+        }
+        return nil
+    }
+
+    /// 断言各子串在文本中按给定顺序出现。
+    private static func assertOrder(
+        in text: String, _ parts: [String],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        var cursor = text.startIndex
+        for part in parts {
+            guard let range = text.range(
+                of: part, range: cursor..<text.endIndex) else {
+                XCTFail("缺少或顺序不对：\(part)", file: file, line: line)
+                return
+            }
+            cursor = range.upperBound
+        }
     }
 }

@@ -141,11 +141,21 @@ final class TransferProgressTests: XCTestCase {
         let progress = TransferProgress()
         progress.register(name: "game.nsp", totalBytes: 1000)
         progress.recordSentRange(fileName: "game.nsp", offset: 0, length: 100)
+        XCTAssertEqual(progress.files[0].transferredBytes, 100)
 
         progress.resetProgress()
-        progress.recordSentRange(fileName: "game.nsp", offset: 0, length: 100)
-
-        XCTAssertEqual(progress.files[0].transferredBytes, 100)
+        XCTAssertEqual(progress.files[0].transferredBytes, 0)
+        // 重置后记与旧区间不相交的新区间（08-11）：旧区间
+        // 若残留，并集会是 200；正确清除后只有新区间 100。
+        // （重置前后记同一区间时，清没清结果都是 100，
+        // 区分不出来。）
+        progress.recordSentRange(fileName: "game.nsp", offset: 500, length: 100)
+        XCTAssertEqual(progress.files[0].transferredBytes, 100,
+                       "旧区间 [0,100) 不得计入重置后的覆盖率")
+        // 再记旧区间的一部分：只新增 50，总 150；残留旧
+        // 区间时这里会是 200。
+        progress.recordSentRange(fileName: "game.nsp", offset: 0, length: 50)
+        XCTAssertEqual(progress.files[0].transferredBytes, 150)
     }
 
     func testUpdateProgressNeverRegressesOrExceedsTotal() {

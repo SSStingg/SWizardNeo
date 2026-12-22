@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Localization
 import DBIProtocol
 import USBTransport
@@ -81,8 +82,31 @@ public final class InstallationCoordinator {
     /// 本轮启动时的模式快照：cancel 按它判断怎么通知对端，
     /// 不读可能已被界面改掉的 transportMode。
     private var runningMode: TransportMode?
-    /// FTP 本轮已成功上传的文件名：失败重试时跳过，不重传。
-    private var ftpCompletedFileNames: Set<String> = []
+    /// FTP 失败重试时只复用同一目标地址、同一文件版本的成功记录。
+    private struct FTPUploadVersion: Equatable {
+        let address: String
+        let device: dev_t
+        let inode: ino_t
+        let size: UInt64
+        let modifiedSeconds: time_t
+        let modifiedNanos: Int
+        let changedSeconds: time_t
+        let changedNanos: Int
+
+        init?(url: URL, address: String) {
+            var info = stat()
+            guard stat(url.path, &info) == 0, info.st_size >= 0 else { return nil }
+            self.address = address
+            device = info.st_dev
+            inode = info.st_ino
+            size = UInt64(info.st_size)
+            modifiedSeconds = info.st_mtimespec.tv_sec
+            modifiedNanos = info.st_mtimespec.tv_nsec
+            changedSeconds = info.st_ctimespec.tv_sec
+            changedNanos = info.st_ctimespec.tv_nsec
+        }
+    }
+    private var ftpCompletedUploads: [String: FTPUploadVersion] = [:]
     /// 本轮 DBI 强制断开任务：看门狗与异常收尾共用一份，
     /// 只真断一次，后到者等同一结果，不重复 reset。
     private var forceDisconnectGeneration: Int?
@@ -124,6 +148,14 @@ public final class InstallationCoordinator {
         self.sessionDelegateAdapter = adapter
         self.session = DBISession()
         self.session.delegate = adapter
+    }
+
+    /// 解析符号链接后的目标文件大小：attributesOfItem 不跟随
+    /// 链接，拿链接自身大小（路径长度）当进度分母会让 FTP/MTP
+    /// 进度瞬间爆表。所有分母/发送大小统一走这里。
+    nonisolated static func resolvedFileSize(_ url: URL) -> UInt64 {
+        (try? FileManager.default.attributesOfItem(
+            atPath: url.resolvingSymlinksInPath().path)[.size] as? UInt64) ?? 0
     }
 
     private static let supportedExtensions: Set<String> = [
@@ -207,7 +239,7 @@ public final class InstallationCoordinator {
                 result.skippedNames.append(name)
                 continue
             }
-            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            let size = Self.resolvedFileSize(url)
             queuedURLs.append(url)
             fileServer.register(files: [url])
             progress.register(name: name, totalBytes: size)
@@ -294,8 +326,9 @@ public final class InstallationCoordinator {
         // （未修剪 XCI 尾部填充不传），其余模式整文件发送。
         // 重试换模式时在这里重新校准，不留上一轮口径。
         for url in queuedURLs {
-            let size = (try? FileManager.default
-                .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            // FTP/MTP 整文件发送、DBIbackend 有效数据：分母一律
+            // 用解析链接后的目标大小，不用链接自身大小。
+            let size = Self.resolvedFileSize(url)
             progress.updateTotalBytes(
                 fileName: url.lastPathComponent,
                 totalBytes: mode == .dbiBackend
@@ -387,7 +420,7 @@ public final class InstallationCoordinator {
 
     /// The queue lives in three places (URLs, progress rows, file server); change them together.
     private func removeAllQueued() {
-        ftpCompletedFileNames = []
+        ftpCompletedUploads.removeAll()
         queuedURLs.removeAll()
         progress.clear()
         fileServer.removeAll()
@@ -466,15 +499,33 @@ public final class InstallationCoordinator {
         setState(.connecting, generation: generation)
         log(tr("正在连接 Switch（DBIbackend）…"), level: .info)
 
+        // 固定本轮启动时的有效数据分母，EXIT 时不再查询源文件。
+        let initialSizes = Dictionary(uniqueKeysWithValues: progress.files.map {
+            ($0.name, $0.totalBytes)
+        })
         var didConnect = false
         do {
-            try await transport.connect()
+            // 首次 connect 失败纳入同一套三次重连预算：设备
+            // 枚举/DBI 刚启动时首次连接常 transient 失败，
+            // 不该一次就判死；安装失败本身仍不重试。
+            let connectAttempts = try await connectWithReconnect(
+                generation: generation)
             didConnect = true
             try Task.checkCancellation()
             setState(.connected, generation: generation)
             log(tr("已连接 Switch"), level: .info)
 
-            try await runSessionWithReconnect(generation: generation)
+            try await runSessionWithReconnect(
+                generation: generation,
+                initialReconnectAttempts: connectAttempts)
+            // 先断开再发布 complete/error（与取消路径同口径）：
+            // 状态先变非 busy 的话，用户立刻重试/新装会 connect，
+            // 本轮尾随 disconnect 迟到会打断新连接。断开期间
+            // 状态仍 busy，发布后无尾随断开竞态。断开期间点
+            // 取消仍由下面的 isCancelling 检查接住。
+            try? await transport.disconnect()
+            guard generation == installGeneration else { return }
+            if isCancelling { throw CancellationError() }
 
             // EXIT 只说明 Switch 结束了会话，不等于队列全装了：
             // 按每文件已发送区间覆盖率判定——零 chunk 报未
@@ -484,15 +535,8 @@ public final class InstallationCoordinator {
             var installed: Set<String> = []
             var notRequested: [String] = []
             var insufficient: [String] = []
-            for url in queuedURLs {
-                let name = url.lastPathComponent
-                let fileSize = (try? FileManager.default
-                    .attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-                // 分母用有效数据而非文件总大小：未修剪 XCI
-                // 尾部填充 DBI 永不请求，按总大小算覆盖率
-                // 装完也只有七成多，会误报未完成（真机实测）。
-                let size = XCIValidDataSize.effectiveBytes(
-                    url: url, fileSize: fileSize)
+            for name in queuedNames {
+                let size = initialSizes[name] ?? 0
                 let coverage = sessionDelegateAdapter.coverageBytes(fileName: name)
                 if coverage == 0 {
                     notRequested.append(name)
@@ -533,15 +577,21 @@ public final class InstallationCoordinator {
             if didConnect {
                 _ = await forceDisconnectOnce(generation: generation)
             }
+            try? await transport.disconnect()
+            guard generation == installGeneration else { return }
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，队列已自动清空。"), level: .warning)
+            return
         } catch DBIError.abortedByUser {
             // 协议中止已通知 DBI 报错退出；再强制断开 USB
             // 让 gadget 彻底拆除，不留半开会话。
             _ = await forceDisconnectOnce(generation: generation)
+            try? await transport.disconnect()
+            guard generation == installGeneration else { return }
             finishClearingQueue(.idle, generation: generation)
             log(tr("安装已取消，已通知 Switch 中止，队列已自动清空。"),
                 level: .warning)
+            return
         } catch {
             // 会话异常（断线重连耗尽/协议错误等）同样强制
             // 断开拆除 gadget，不留半开会话让 DBI 死等；
@@ -549,13 +599,16 @@ public final class InstallationCoordinator {
             if didConnect {
                 _ = await forceDisconnectOnce(generation: generation)
             }
+            // 同上：先断开再发布 error，尾随 disconnect 不许
+            // 打断用户立刻重试的新连接。从未连上也断一次清
+            // 半开连接（原尾随断开口径不变，次数不变）。
+            try? await transport.disconnect()
+            guard generation == installGeneration else { return }
             setState(.error(error.localizedDescription + "\n" + dbiTitleModeFailureHint),
                      generation: generation)
             log(trf("错误：{0}。队列保留，可点「重试安装」。", error.localizedDescription)
                 + dbiTitleModeFailureHint, level: .error)
         }
-
-        try? await transport.disconnect()
     }
 
     /// 收尾看门狗：DBI 传完数据不发 EXIT，要等用户在
@@ -598,8 +651,47 @@ public final class InstallationCoordinator {
         }
     }
 
-    private func runSessionWithReconnect(generation: Int) async throws {
+    /// 首次连接带重连：失败后按 reconnectPolicy 重试
+    /// （状态/日志与断线重连同一口径），返回已消耗的
+    /// 重连次数，供会话断线重连共享同一预算。取消立即停，
+    /// 不把取消当连接失败继续重试。
+    private func connectWithReconnect(generation: Int) async throws -> Int {
         var reconnectAttempts = 0
+        while true {
+            do {
+                try await transport.connect()
+                return reconnectAttempts
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Task.isCancelled || isCancelling {
+                    throw CancellationError()
+                }
+                guard reconnectAttempts < reconnectPolicy.maxAttempts else {
+                    throw error
+                }
+                reconnectAttempts += 1
+                setState(.reconnecting(attempt: reconnectAttempts),
+                         generation: generation)
+                log(trf("连接失败，正在重连（{0}/{1}）…", reconnectAttempts, reconnectPolicy.maxAttempts), level: .warning)
+                try? await transport.disconnect()
+                if reconnectPolicy.baseDelay > 0 {
+                    try await Task.sleep(
+                        for: .seconds(reconnectPolicy.baseDelay))
+                }
+                if Task.isCancelled || isCancelling {
+                    throw CancellationError()
+                }
+            }
+        }
+    }
+
+    private func runSessionWithReconnect(
+        generation: Int, initialReconnectAttempts: Int = 0) async throws {
+        var reconnectAttempts = initialReconnectAttempts
+        // 会话断线重连次数单独计：首次 connect 重试消耗的是
+        // 重连预算，但首次会话仍无限等用户选游戏，不套 180 秒。
+        var sessionReconnects = 0
 
         while true {
             do {
@@ -608,7 +700,7 @@ public final class InstallationCoordinator {
                 // 恢复请求，180 秒无任何命令判失败，不无限等待。
                 try await session.run(
                     transport: transport, fileServer: fileServer,
-                    inactivityLimit: reconnectAttempts > 0
+                    inactivityLimit: sessionReconnects > 0
                         ? .seconds(180) : nil)
                 return
             } catch let error as USBError where error == .disconnected {
@@ -623,6 +715,7 @@ public final class InstallationCoordinator {
                 }
 
                 reconnectAttempts += 1
+                sessionReconnects += 1
                 setState(.reconnecting(attempt: reconnectAttempts),
                          generation: generation)
                 log(trf("连接已断开，正在重连（{0}/{1}）…", reconnectAttempts, reconnectPolicy.maxAttempts), level: .warning)
@@ -651,7 +744,7 @@ public final class InstallationCoordinator {
         log(tr("MTP 需要管理员权限才能从 macOS 手中接管 USB。"), level: .warning)
 
         let files = queuedURLs.map { url -> PrivilegedMTPSession.FileToInstall in
-            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+            let size = Self.resolvedFileSize(url)
             return PrivilegedMTPSession.FileToInstall(path: url.path, name: url.lastPathComponent, size: size)
         }
 
@@ -718,14 +811,14 @@ public final class InstallationCoordinator {
             for url in queuedURLs {
                 try Task.checkCancellation()
                 let fileName = url.lastPathComponent
-                // 重试跳过本轮已成功的文件，不重传已装好的。
-                if ftpCompletedFileNames.contains(fileName) {
-                    let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
-                    progress.updateProgress(fileName: fileName, transferredBytes: size)
+                let version = FTPUploadVersion(url: url, address: ftpAddress)
+                if let version, ftpCompletedUploads[fileName] == version {
+                    progress.updateProgress(fileName: fileName, transferredBytes: version.size)
                     log(trf("{0} 本轮已上传成功，跳过。", fileName), level: .info)
                     continue
                 }
-                let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? 0
+                ftpCompletedUploads[fileName] = nil
+                let fileSize = version?.size ?? 0
 
                 try await ftpClient.upload(
                     file: url,
@@ -747,7 +840,10 @@ public final class InstallationCoordinator {
                     }
                 )
 
-                ftpCompletedFileNames.insert(fileName)
+                guard generation == installGeneration else { return }
+                if let version, FTPUploadVersion(url: url, address: ftpAddress) == version {
+                    ftpCompletedUploads[fileName] = version
+                }
                 progress.updateProgress(fileName: fileName,
                                         transferredBytes: fileSize)
                 log(trf("{0} 上传完成，以 Switch 显示为准。", fileName), level: .info)
@@ -759,6 +855,10 @@ public final class InstallationCoordinator {
                 onNetworkTransferEnded?(true)
             }
         } catch is CancellationError {
+            // reset 已作废本代次：旧任务迟到收尾不许把
+            // 日志/状态写回已清空的界面（cancel 路径代次
+            // 不变，照常记录）。
+            guard generation == installGeneration else { return }
             finishClearingQueue(.idle, generation: generation)
             log(tr("FTP 传输已取消，队列已自动清空。已强制断开连接通知 Switch 端 DBI ")
                 + tr("退出安装。若 DBI 仍停在安装界面，请在 Switch 上按 B 退出。"),
@@ -767,6 +867,7 @@ public final class InstallationCoordinator {
                 onNetworkTransferEnded?(false)
             }
         } catch {
+            guard generation == installGeneration else { return }
             setState(.error(error.localizedDescription + "\n" + dbiTitleModeFailureHint),
                      generation: generation)
             log(trf("FTP 错误：{0}。队列保留，可点「重试安装」；", error.localizedDescription)

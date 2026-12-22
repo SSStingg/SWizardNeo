@@ -143,14 +143,18 @@ final class MTPFileManagerStateTests: XCTestCase {
         await state.upload(urls: [upd, body])
         // 零建目录，两个游戏包直传安装入口根目录，无关文件忽略
         XCTAssertTrue(daemon.mkdirs.isEmpty)
-        XCTAssertEqual(Set(daemon.uploads.map(\.name)),
-                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        // 多重集比较（排序数组 + 计数）：同一包重复提交
+        // 两次时集合比较会把重复项吞掉，必须挂。
+        XCTAssertEqual(daemon.uploads.count, 2)
+        XCTAssertEqual(daemon.uploads.map(\.name).sorted(),
+                       ["[010061701DB38800][v0].xci", "[UPD][v1.0.2].nsz"])
         XCTAssertTrue(daemon.uploads.allSatisfy {
             $0.storageID == sdInstall.id
                 && $0.parentID == MTPDaemonCodec.rootParentID
         })
-        XCTAssertEqual(Set(state.uploadQueue.map(\.name)),
-                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        XCTAssertEqual(state.uploadQueue.count, 2)
+        XCTAssertEqual(state.uploadQueue.map(\.name).sorted(),
+                       ["[010061701DB38800][v0].xci", "[UPD][v1.0.2].nsz"])
         XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
         XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
         XCTAssertEqual(state.uploadSummaryPrompt?.failed, 0)
@@ -186,13 +190,19 @@ final class MTPFileManagerStateTests: XCTestCase {
             at: parent.deletingLastPathComponent()) }
         await state.upload(urls: [parent])
         XCTAssertEqual(state.uploadQueue.count, 2)
-        XCTAssertEqual(Set(state.uploadQueue.map(\.name)),
-                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        XCTAssertEqual(state.uploadQueue.map(\.name).sorted(),
+                       ["[010061701DB38800][v0].xci", "[UPD][v1.0.2].nsz"])
         XCTAssertFalse(state.uploadQueue.contains { $0.name == "岩仓亚里亚" })
         XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
         XCTAssertTrue(daemon.mkdirs.isEmpty)
-        XCTAssertEqual(Set(daemon.uploads.map(\.name)),
-                       ["[UPD][v1.0.2].nsz", "[010061701DB38800][v0].xci"])
+        // 多重集：重复提交同一包必须被计数抓到。
+        XCTAssertEqual(daemon.uploads.count, 2)
+        XCTAssertEqual(daemon.uploads.map(\.name).sorted(),
+                       ["[010061701DB38800][v0].xci", "[UPD][v1.0.2].nsz"])
+        XCTAssertTrue(daemon.uploads.allSatisfy {
+            $0.storageID == sdInstall.id
+                && $0.parentID == MTPDaemonCodec.rootParentID
+        })
         XCTAssertEqual(state.uploadSummaryPrompt?.succeeded, 2)
         XCTAssertEqual(state.uploadSummaryPrompt?.skipped, 0)
     }
@@ -248,7 +258,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertEqual(state.uploadQueue.map(\.status),
                        [.transferring, .waiting])
         state.cancelCurrentOperation()
-        await first.value
+        await awaitTaskCompletes(first)
         XCTAssertEqual(daemon.uploads.map(\.name), ["a.nsp"])
         XCTAssertEqual(state.uploadQueue.map(\.status),
                        [.cancelled, .cancelled])
@@ -266,8 +276,11 @@ final class MTPFileManagerStateTests: XCTestCase {
         try await waitUntil { state.conflictPrompt != nil }
         XCTAssertEqual(state.conflictPrompt?.fileName, "existing.txt")
         state.resolveConflict(.replace)
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
+        XCTAssertEqual(daemon.uploads.map(\.name), ["existing.txt"])
         XCTAssertEqual(daemon.uploads.first?.overwrite, .replace)
+        XCTAssertTrue(daemon.deletes.isEmpty,
+                      "覆盖走守护进程 replace，不许先删旧文件：\(daemon.deletes)")
     }
 
     func testUploadConflictSkipDoesNotUpload() async throws {
@@ -278,8 +291,11 @@ final class MTPFileManagerStateTests: XCTestCase {
         let uploadTask = Task { await state.upload(urls: [file]) }
         try await waitUntil { state.conflictPrompt != nil }
         state.resolveConflict(.skip)
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertTrue(daemon.uploads.isEmpty)
+        XCTAssertTrue(daemon.deletes.isEmpty,
+                      "跳过必须原样保留旧文件，不许删：\(daemon.deletes)")
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.skipped])
     }
 
     func testUploadConflictKeepBothRenames() async throws {
@@ -290,8 +306,11 @@ final class MTPFileManagerStateTests: XCTestCase {
         let uploadTask = Task { await state.upload(urls: [file]) }
         try await waitUntil { state.conflictPrompt != nil }
         state.resolveConflict(.keepBoth)
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertEqual(daemon.uploads.map(\.name), ["existing 2.txt"])
+        XCTAssertTrue(daemon.deletes.isEmpty,
+                      "保留两者不许删原文件：\(daemon.deletes)")
+        XCTAssertEqual(state.uploadQueue.map(\.status), [.done])
     }
 
     func testCreateFolderPromptValidationAndSuccess() async {
@@ -418,7 +437,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         state.requestCancelTransfer()
         state.confirmCancelTransfer()
         XCTAssertTrue(state.isCancellingTransfer)
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
 
         // 取消后状态闭环：徽标/底部进度随 transfer 清掉
         XCTAssertNil(state.transfer)
@@ -445,7 +464,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         try await waitUntil { state.transfer != nil }
         state.requestCancelTransfer()
         state.confirmCancelTransfer()
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertTrue(logs.contains {
             $0.contains("远端可能留有半成品文件")
         }, logs.joined(separator: "\n"))
@@ -457,6 +476,11 @@ final class MTPFileManagerStateTests: XCTestCase {
     func testCancelTransferSessionRecoveryFailureAutoReconnects() async throws {
         let (state, daemon, _) = makeState()
         await state.connect()
+        // 首次连接走 start + openDevice，尚未 resume。
+        XCTAssertEqual(daemon.openDeviceCount, 1)
+        XCTAssertEqual(daemon.resumeCount, 0)
+        let listStoragesBefore = daemon.listStoragesCount
+        let listBefore = daemon.listCount
         daemon.uploadHangsUntilCancel = true
         daemon.cancelErrorCode = "DEVICE_GONE"
         let file = try makeTempFile(name: "big.nsp", contents: "x")
@@ -466,15 +490,28 @@ final class MTPFileManagerStateTests: XCTestCase {
 
         state.requestCancelTransfer()
         state.confirmCancelTransfer()
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
 
         // 会话恢复失败（DEVICE_GONE）但守护进程还在：自动重连恢复
-        // 浏览，不重启守护进程、不再输管理员密码
+        // 浏览，不重启守护进程、不再输管理员密码。Mock 在
+        // DEVICE_GONE 时已把会话置失效，只有真 resume +
+        // 重新列存储/目录才能回到已连接——只保留旧状态
+        // 不重连必挂（resume/list 计数不涨、会话仍失效）。
         XCTAssertNil(state.transfer)
         XCTAssertFalse(state.isTransferring)
         XCTAssertEqual(state.phase, .connected)
         XCTAssertFalse(state.items.isEmpty)
         XCTAssertEqual(daemon.startCount, 1)
+        XCTAssertEqual(daemon.resumeCount, 1,
+                       "DEVICE_GONE 后必须真调用 resume 重连")
+        XCTAssertEqual(daemon.openDeviceCount, 1,
+                       "重连走 resume，不重启守护进程重新 openDevice")
+        XCTAssertGreaterThan(daemon.listStoragesCount, listStoragesBefore,
+                             "重连必须重新列存储，不是保留旧列表")
+        XCTAssertGreaterThan(daemon.listCount, listBefore,
+                             "重连必须重新列目录，不是保留旧列表")
+        XCTAssertTrue(daemon.sessionValid, "重连后会话必须恢复有效")
+        XCTAssertFalse(daemon.suspended)
     }
 
     func testDeviceGoneDuringTransferClearsTransferState() async throws {
@@ -494,7 +531,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertNil(state.deviceInfo)
 
         state.cancelCurrentOperation()
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertNil(state.transfer)
         XCTAssertFalse(state.isBusyOperation)
     }
@@ -511,7 +548,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         // 切换确认路径：先取消，再 suspend；suspend 不能排在上传后面卡死
         state.cancelCurrentOperation()
         await state.suspendForInstall()
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertNil(state.transfer)
         XCTAssertEqual(state.phase, .suspended)
         XCTAssertTrue(daemon.suspended)
@@ -620,7 +657,7 @@ final class MTPFileManagerStateTests: XCTestCase {
         let uploadTask = Task { await state.upload(urls: [folder]) }
         try await waitUntil { !daemon.mkdirs.isEmpty }
         state.cancelCurrentOperation()
-        await uploadTask.value
+        await awaitTaskCompletes(uploadTask)
         XCTAssertTrue(daemon.uploads.isEmpty, "取消后排队上传不执行")
         XCTAssertFalse(state.isBusyOperation)
         XCTAssertNil(state.transfer)
@@ -745,10 +782,32 @@ final class MTPFileManagerStateTests: XCTestCase {
         try await waitUntil { state.confirmPrompt != nil }
         state.resolveConfirm(true)
         await uploadTask.value
-        XCTAssertEqual(Set(daemon.mkdirs), ["存档包", "keep", "明确拖的空文件夹"],
+        XCTAssertEqual(daemon.mkdirs.sorted(),
+                       ["keep", "存档包", "明确拖的空文件夹"],
                        "无保留文件的子目录剪掉，明确拖的空文件夹保留")
         XCTAssertEqual(daemon.mkdirs.count, 3)
+        // 建目录与上传的分区/父目录逐个核：写错分区或
+        // 写到存档区根目录都必须挂，不能只看名字报成功。
+        let packDir = try XCTUnwrap(
+            daemon.mkdirRecords.first { $0.name == "存档包" })
+        let keepDir = try XCTUnwrap(
+            daemon.mkdirRecords.first { $0.name == "keep" })
+        let emptyDir = try XCTUnwrap(
+            daemon.mkdirRecords.first { $0.name == "明确拖的空文件夹" })
+        XCTAssertEqual(saves.id, 65543)
+        for record in daemon.mkdirRecords {
+            XCTAssertEqual(record.storageID, saves.id,
+                           "建目录 \(record.name) 分区错：\(record.storageID)")
+        }
+        XCTAssertEqual(packDir.parentID, MTPDaemonCodec.rootParentID)
+        XCTAssertEqual(keepDir.parentID, packDir.itemID,
+                       "keep 必须建在存档包里面")
+        XCTAssertEqual(emptyDir.parentID, MTPDaemonCodec.rootParentID)
         XCTAssertEqual(daemon.uploads.map(\.name), ["save.dat"])
+        XCTAssertEqual(daemon.uploads.first?.storageID, saves.id,
+                       "存档必须写进存档区 65543")
+        XCTAssertEqual(daemon.uploads.first?.parentID, keepDir.itemID,
+                       "save.dat 必须写进 存档包/keep，不是根目录")
         XCTAssertEqual(state.uploadQueue.map(\.status), [.done, .done])
     }
 
@@ -777,7 +836,7 @@ final class MTPFileManagerStateTests: XCTestCase {
                        [.transferring, .waiting])
 
         await state.suspendForInstall()
-        await first.value
+        await awaitTaskCompletes(first)
         XCTAssertEqual(state.phase, .suspended)
         daemon.uploadHangsUntilCancel = false
         await state.resumeIfSuspended()
@@ -789,6 +848,15 @@ final class MTPFileManagerStateTests: XCTestCase {
         }
         XCTAssertEqual(daemon.uploads.map(\.name), ["a.dat", "b.dat"],
                        "双空身份的 suspend 保留批恢复后继续传")
+        // 恢复后 b.dat 的分区/父目录也要对：存档区根目录。
+        XCTAssertEqual(saves.id, 65543)
+        XCTAssertEqual(daemon.uploads.count, 2)
+        for record in daemon.uploads {
+            XCTAssertEqual(record.storageID, saves.id,
+                           "\(record.name) 分区错：\(record.storageID)")
+            XCTAssertEqual(record.parentID, MTPDaemonCodec.rootParentID,
+                           "\(record.name) 父目录错：\(record.parentID)")
+        }
     }
 
     /// 非 suspend 的断开重连（会话 DEVICE_GONE 后自动重连）：
@@ -816,13 +884,26 @@ final class MTPFileManagerStateTests: XCTestCase {
         try await waitUntil { state.transfer != nil }
         await state.upload(urls: [b])
 
+        let resumeBefore = daemon.resumeCount
+        let listStoragesBefore = daemon.listStoragesCount
         daemon.cancelCurrent() // A 以 DEVICE_GONE 收尾并自动重连
-        await first.value
+        await awaitTaskCompletes(first)
         try await waitUntil {
             state.uploadQueue.map(\.status) == [.cancelled, .failed]
         }
         XCTAssertEqual(daemon.uploads.map(\.name), ["a.dat"],
                        "双空身份的断开保留批重连后作废，不传 b")
+        XCTAssertEqual(daemon.uploads.first?.storageID, saves.id)
+        XCTAssertEqual(daemon.uploads.first?.parentID,
+                       MTPDaemonCodec.rootParentID)
+        // 真重连证明：会话失效后 resume + 重新列存储，
+        // 不是只把保留批标失败、保留旧连接状态。
+        XCTAssertGreaterThan(daemon.resumeCount, resumeBefore,
+                             "DEVICE_GONE 后必须真 resume 重连")
+        XCTAssertGreaterThan(daemon.listStoragesCount, listStoragesBefore,
+                             "重连必须重新列存储")
+        XCTAssertTrue(daemon.sessionValid)
+        XCTAssertEqual(state.phase, .connected)
     }
 
     // MARK: - Helpers
@@ -835,6 +916,23 @@ final class MTPFileManagerStateTests: XCTestCase {
         let url = directory.appendingPathComponent(name)
         try contents.write(to: url, atomically: true, encoding: .utf8)
         return url
+    }
+
+    /// 等任务完成但带超时：取消丢失唤醒时 XCTFail 报明，
+    /// 不让测试永久挂在 await 上拖死 CI。
+    private func awaitTaskCompletes(
+        _ task: Task<Void, Never>, timeout: Duration = .seconds(5),
+        file: StaticString = #filePath, line: UInt = #line) async {
+        let box = TaskTimeoutBox()
+        Task { await task.value; box.resume(true) }
+        Task {
+            try? await Task.sleep(for: timeout)
+            box.resume(false)
+        }
+        let finished = await box.wait()
+        XCTAssertTrue(finished,
+                      "任务 \(timeout) 内未完成，疑似取消丢失唤醒或收尾卡死",
+                      file: file, line: line)
     }
 
     private func waitUntil(timeout: Duration = .seconds(3),
@@ -851,6 +949,36 @@ final class MTPFileManagerStateTests: XCTestCase {
     }
 }
 
+/// 只 resume 一次的盒：awaitTaskCompletes 竞速用，
+/// 任务完成与超时谁先到谁赢，后到者丢弃。
+private final class TaskTimeoutBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+    private var result: Bool?
+
+    func resume(_ value: Bool) {
+        let pending: CheckedContinuation<Bool, Never>? = lock.withLock {
+            if result != nil { return nil }
+            result = value
+            let pending = continuation
+            continuation = nil
+            return pending
+        }
+        pending?.resume(returning: value)
+    }
+
+    func wait() async -> Bool {
+        await withCheckedContinuation { continuation in
+            let ready: Bool? = lock.withLock {
+                if let result { return result }
+                self.continuation = continuation
+                return nil
+            }
+            if let ready { continuation.resume(returning: ready) }
+        }
+    }
+}
+
 /// 内存版守护进程：SD 卡根有 atmosphere/contents/cheat.txt 与 existing.txt。
 final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     struct UploadRecord: Equatable {
@@ -860,11 +988,35 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         let parentID: UInt32
     }
 
+    struct MkdirRecord: Equatable {
+        let name: String
+        let storageID: UInt32
+        let parentID: UInt32
+        let itemID: UInt32
+    }
+
     private(set) var uploads: [UploadRecord] = []
     private(set) var mkdirs: [String] = []
+    private(set) var mkdirRecords: [MkdirRecord] = []
     private(set) var deletes: [UInt32] = []
     private(set) var suspended = false
     private(set) var startCount = 0
+    private(set) var openDeviceCount = 0
+    private(set) var resumeCount = 0
+    private(set) var listStoragesCount = 0
+    private(set) var listCount = 0
+    /// 会话是否有效：DEVICE_GONE 取消后置失效，
+    /// 只有 openDevice/resume 能恢复；失效期间一切
+    /// 设备操作抛 DEVICE_GONE。重连测试靠它区分
+    /// 「真重连」与「只保留旧连接状态」。
+    private(set) var sessionValid = false
+    /// 取消先于 continuation 注册到达时记账：
+    /// Mock 的 async 函数跑在全局执行器上，测试在
+    /// 主线程看到 transfer/mkdirs 后立刻取消，取消
+    /// 可能赶在 upload/mkdir 把 continuation 存好
+    /// 之前到达。旧版直接丢弃，Mock 永久挂起。
+    /// 现在记 pendingCancel，挂起注册时立即兑现。
+    private var pendingCancel = false
     var resumeError: MTPDaemonError?
     /// 上传挂起直到 cancelCurrent（模拟大文件传输中取消）。
     var uploadHangsUntilCancel = false
@@ -1009,24 +1161,53 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         listGateContinuation = nil
     }
 
-    func openDevice() async throws { suspended = false }
-    func suspend() async throws { suspended = true }
-    func resume() async throws {
-        if let resumeError { throw resumeError }
+    func openDevice() async throws {
+        openDeviceCount += 1
         suspended = false
+        sessionValid = true
+        pendingCancel = false
     }
 
-    func listStorages() async throws -> [MTPDaemonStorage] { storages }
+    func suspend() async throws {
+        suspended = true
+        sessionValid = false
+    }
+
+    func resume() async throws {
+        resumeCount += 1
+        if let resumeError { throw resumeError }
+        suspended = false
+        sessionValid = true
+        pendingCancel = false
+    }
+
+    private func requireSession() throws {
+        guard sessionValid else {
+            throw MTPDaemonError(code: "DEVICE_GONE",
+                                 message: "会话已失效，未重连")
+        }
+    }
+
+    func listStorages() async throws -> [MTPDaemonStorage] {
+        try requireSession()
+        listStoragesCount += 1
+        return storages
+    }
 
     var mockDeviceInfo = MTPDeviceInfo(
         manufacturer: "Nintendo", model: "Nintendo Switch Lite",
         deviceVersion: "23.6.0", serialNumber: "TESTSERIAL0001",
         friendlyName: "")
 
-    func deviceInfo() async throws -> MTPDeviceInfo { mockDeviceInfo }
+    func deviceInfo() async throws -> MTPDeviceInfo {
+        try requireSession()
+        return mockDeviceInfo
+    }
 
     func list(storageID: UInt32, parentID: UInt32,
               onItem: @escaping @Sendable (MTPDaemonItem) -> Void) async throws -> (count: Int, skipped: Int) {
+        try requireSession()
+        listCount += 1
         if listHangsForParentID == parentID {
             listHangsForParentID = nil
             await withCheckedContinuation { continuation in
@@ -1045,6 +1226,7 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     }
 
     func stat(itemID: UInt32) async throws -> MTPDaemonItem {
+        try requireSession()
         for items in children.values {
             if let found = items.first(where: { $0.id == itemID }) { return found }
         }
@@ -1052,6 +1234,7 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     }
 
     func resolve(storageID: UInt32, path: String) async throws -> (itemID: UInt32, isDirectory: Bool) {
+        try requireSession()
         var parent = MTPDaemonCodec.rootParentID
         var isDirectory = true
         for component in path.split(separator: "/") {
@@ -1066,14 +1249,43 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
     }
 
     func mkdir(storageID: UInt32, parentID: UInt32, name: String) async throws -> (itemID: UInt32, existed: Bool) {
+        try requireSession()
         mkdirs.append(name)
         if mkdirHangsUntilCancel {
             mkdirHangsUntilCancel = false
-            return try await withCheckedThrowingContinuation { continuation in
-                mkdirContinuation = continuation
+            // 取消已先到（pendingCancel）：目录照建成功
+            // 返回，模拟「取消发生在建目录 await 期间、
+            // 目录随后建完」，不挂起等第二次取消。
+            if pendingCancel {
+                pendingCancel = false
+                nextID += 1
+                mkdirRecords.append(MkdirRecord(
+                    name: name, storageID: storageID,
+                    parentID: parentID, itemID: nextID))
+                return (nextID, false)
             }
+            let result = try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<(UInt32, Bool), Error>) in
+                mkdirContinuation = continuation
+                // 注册与记账同临界区复查：取消若在注册前
+                // 一瞬到达并记了账，这里立即兑现，不丢唤醒。
+                if pendingCancel {
+                    pendingCancel = false
+                    mkdirContinuation = nil
+                    continuation.resume(returning: (999, false))
+                }
+            }
+            mkdirRecords.append(MkdirRecord(
+                name: name, storageID: storageID,
+                parentID: parentID, itemID: result.0))
+            return result
         }
+        // 非挂起 mkdir 不消费陈旧 pendingCancel，清掉防误伤下一挂起。
+        pendingCancel = false
         if let existing = (children[parentID] ?? []).first(where: { $0.name == name }) {
+            mkdirRecords.append(MkdirRecord(
+                name: name, storageID: storageID,
+                parentID: parentID, itemID: existing.id))
             return (existing.id, true)
         }
         nextID += 1
@@ -1081,12 +1293,16 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
             MTPDaemonItem(id: nextID, parentID: parentID, storageID: storageID,
                           isDirectory: true, size: 0, modificationDate: 0,
                           fileType: 0, name: name))
+        mkdirRecords.append(MkdirRecord(
+            name: name, storageID: storageID,
+            parentID: parentID, itemID: nextID))
         return (nextID, false)
     }
 
     func upload(storageID: UInt32, parentID: UInt32, name: String, stagingName: String,
                 size: UInt64, overwrite: MTPOverwriteMode,
                 onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> (itemID: UInt32, replaced: Bool, skipped: Bool) {
+        try requireSession()
         uploads.append(UploadRecord(name: name, overwrite: overwrite,
                                     storageID: storageID, parentID: parentID))
         if failUploadNames.contains(name) {
@@ -1094,9 +1310,24 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
         }
         if uploadHangsUntilCancel {
             onProgress(size / 2, size)
-            try await withCheckedThrowingContinuation { continuation in
-                uploadContinuation = continuation
+            // 取消先于注册到达：立即以取消错误收尾，
+            // 不挂起等第二次取消（丢失唤醒回归）。
+            if pendingCancel {
+                pendingCancel = false
+                throw cancelError()
             }
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
+                uploadContinuation = continuation
+                if pendingCancel {
+                    pendingCancel = false
+                    uploadContinuation = nil
+                    continuation.resume(throwing: cancelError())
+                }
+            }
+        } else {
+            // 非挂起上传不消费陈旧 pendingCancel。
+            pendingCancel = false
         }
         onProgress(size, size)
         nextID += 1
@@ -1105,6 +1336,7 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
 
     func download(itemID: UInt32, stagingName: String,
                   onProgress: @escaping @Sendable (UInt64, UInt64) -> Void) async throws -> UInt64 {
+        try requireSession()
         let url = staging.appendingPathComponent(stagingName)
         try Data("mock".utf8).write(to: url)
         onProgress(4, 4)
@@ -1113,21 +1345,54 @@ final class MockFileDaemon: MTPFileDaemonProtocol, @unchecked Sendable {
 
     func delete(itemID: UInt32, recursive: Bool,
                 onProgressCount: @escaping @Sendable (Int) -> Void) async throws -> Int {
+        try requireSession()
         deletes.append(itemID)
         onProgressCount(1)
         return 1
     }
 
-    func rename(itemID: UInt32, newName: String) async throws {}
-
-    func cancelCurrent() {
-        uploadContinuation?.resume(throwing: MTPDaemonError(
-            code: cancelErrorCode, message: cancelMessage))
-        uploadContinuation = nil
-        // 建目录在取消后仍成功返回，验证状态层 await 边界校验
-        mkdirContinuation?.resume(returning: (999, false))
-        mkdirContinuation = nil
+    func rename(itemID: UInt32, newName: String) async throws {
+        try requireSession()
     }
 
-    func quit() async { running = false }
+    private func cancelError() -> MTPDaemonError {
+        if cancelErrorCode == "DEVICE_GONE" {
+            // 会话真失效：重连前一切设备操作都抛
+            // DEVICE_GONE，只保留旧状态过不了关。
+            sessionValid = false
+        }
+        return MTPDaemonError(code: cancelErrorCode,
+                              message: cancelMessage)
+    }
+
+    func cancelCurrent() {
+        var delivered = false
+        if let continuation = uploadContinuation {
+            uploadContinuation = nil
+            continuation.resume(throwing: cancelError())
+            delivered = true
+        }
+        // 建目录在取消后仍成功返回，验证状态层 await 边界校验
+        if let continuation = mkdirContinuation {
+            mkdirContinuation = nil
+            continuation.resume(returning: (999, false))
+            delivered = true
+        }
+        if !delivered,
+           uploadHangsUntilCancel || mkdirHangsUntilCancel {
+            // 挂起操作还没把 continuation 注册好取消就到：
+            // 记账，注册时立即兑现，绝不丢唤醒永久挂起。
+            // 没挂起武装时不记账，免得陈旧取消误伤下一次传输。
+            pendingCancel = true
+            if cancelErrorCode == "DEVICE_GONE" {
+                sessionValid = false
+            }
+        }
+    }
+
+    func quit() async {
+        running = false
+        sessionValid = false
+        pendingCancel = false
+    }
 }

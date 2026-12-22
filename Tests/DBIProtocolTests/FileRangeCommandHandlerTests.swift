@@ -19,6 +19,7 @@ final class FileRangeCommandHandlerTests: XCTestCase {
         payload.append(fileNameData)
 
         let requestHeader = DBIHeader(commandType: .request, commandID: .fileRange, dataSize: UInt32(payload.count))
+        transport.primeForDirectHandler(requestHeader)
         transport.queueRead(payload)
         transport.queueRead(DBIHeader(commandType: .ack, commandID: .fileRange, dataSize: 0).encoded())
 
@@ -68,6 +69,7 @@ final class FileRangeCommandHandlerTests: XCTestCase {
         payload.append(fileNameData)
 
         let requestHeader = DBIHeader(commandType: .request, commandID: .fileRange, dataSize: UInt32(payload.count))
+        transport.primeForDirectHandler(requestHeader)
         transport.queueRead(payload)
         transport.queueRead(DBIHeader(commandType: .ack, commandID: .fileRange, dataSize: 0).encoded())
 
@@ -98,6 +100,7 @@ final class FileRangeCommandHandlerTests: XCTestCase {
         payload.append(fileNameData)
 
         let requestHeader = DBIHeader(commandType: .request, commandID: .fileRange, dataSize: UInt32(payload.count))
+        transport.primeForDirectHandler(requestHeader)
         transport.queueRead(payload)
         transport.queueRead(DBIHeader(commandType: .ack, commandID: .fileRange, dataSize: 0).encoded())
 

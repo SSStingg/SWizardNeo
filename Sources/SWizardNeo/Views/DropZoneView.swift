@@ -4,7 +4,8 @@ import AppKit
 import UniformTypeIdentifiers
 
 struct DropZoneView: View {
-    let onDrop: ([URL]) -> Void
+    let onDiagnostic: @MainActor @Sendable (String) -> Void
+    let onDrop: @MainActor @Sendable ([URL]) -> Void
     @State private var isTargeted = false
 
     var body: some View {
@@ -12,7 +13,17 @@ struct DropZoneView: View {
             .contentShape(Rectangle())
             .onTapGesture { openFilePicker() }
             .onDrop(of: [.fileURL],
-                    delegate: FileURLDropDelegate(isTargeted: $isTargeted) { urls in
+                    delegate: FileURLDropDelegate(
+                        isTargeted: $isTargeted,
+                        // 松手当刻绑定本区处理回调：异步读 URL
+                        // 期间界面重绘/切模式不改落点目标。
+                        makeDropHandler: { _ in
+                            let handler = onDrop
+                            return { urls in
+                                if !urls.isEmpty { handler(urls) }
+                            }
+                        },
+                        onDiagnostic: onDiagnostic) { urls in
                         handleDrop(urls: urls)
                     })
     }
@@ -106,11 +117,12 @@ struct FileURLDropDelegate: DropDelegate {
     /// 拖拽位置变化（进入/移动传坐标，离开传 nil），
     /// 列表用它判断悬停在哪个文件夹行上。
     var onLocationChanged: @MainActor @Sendable (CGPoint?) -> Void = { _ in }
-    /// 带落点坐标的放下回调；设置后优先于 onDropURLs。
-    var onDropURLsAtLocation: (@MainActor @Sendable ([URL], CGPoint) -> Void)? = nil
+    typealias DropHandler = @MainActor @Sendable ([URL]) -> Void
+    /// 松手时同步解析落点，返回已绑定目标文件夹的回调。
+    var makeDropHandler: (@MainActor @Sendable (CGPoint) -> DropHandler)? = nil
     /// 拖放诊断（读不到 URL 等），接活动日志，绝不无声失败。
     var onDiagnostic: @MainActor @Sendable (String) -> Void = { _ in }
-    let onDropURLs: @MainActor @Sendable ([URL]) -> Void
+    let onDropURLs: DropHandler
 
     /// 落点命中的行键（行框字典由列表上报），纯逻辑可测。
     static func rowKey(at location: CGPoint,
@@ -154,57 +166,55 @@ struct FileURLDropDelegate: DropDelegate {
             onDiagnostic(tr("拖放失败：没有读到文件（providers 为空）。"))
             return false
         }
-        let handler = onDropURLs
+        let handler = makeDropHandler?(info.location) ?? onDropURLs
         let diagnostic = onDiagnostic
-        let locationHandler = onDropURLsAtLocation
-        let location = info.location
         onLocationChanged(nil)
         // 松手当场从拖拽剪贴板同步读 file URL，不走
         // loadObject/loadDataRepresentation 异步承诺：访达拖放的
         // NSItemProvider 加载回调在真机上会一直不回来，拖拽影像
         // 飘在原地、程序转圈卡死。剪贴板里就是现成的 URL。
-        let pasteboardURLs = Self.fileURLsFromDragPasteboard()
-        if !pasteboardURLs.isEmpty {
+        let pasteboardURLs = Self.fileURLsFromDragPasteboard(expectedCount: providers.count)
+        if pasteboardURLs.count == providers.count {
             // 下一轮 runloop 再回调，让拖拽会话先结束、影像先消失，
             // 上传拷贝随后在后台跑，界面不卡。
             Task { @MainActor in
-                if let locationHandler {
-                    locationHandler(pasteboardURLs, location)
-                } else {
-                    handler(pasteboardURLs)
-                }
+                handler(pasteboardURLs)
             }
             return true
         }
-        // 剪贴板读不到才退回 provider 加载，带超时兜底：
-        // 回调不回来也绝不挂死，超时按失败复位。
+        // 剪贴板不完整时整批改读 provider，并发启动、按原顺序收集。
         Task { @MainActor in
+            let loads = providers.map { provider in
+                Task { @MainActor in await Self.loadURL(from: provider) }
+            }
             var urls: [URL] = []
-            for provider in providers {
-                if let url = await Self.loadURL(from: provider) {
+            for load in loads {
+                if let url = await load.value {
                     urls.append(url)
                 }
             }
-            guard !urls.isEmpty else {
-                diagnostic(tr("拖放失败：剪贴板和 provider 都没读到文件路径，请改用「上传」按钮选择。"))
+            guard urls.count == providers.count else {
+                if urls.isEmpty && pasteboardURLs.isEmpty {
+                    diagnostic(tr("拖放失败：剪贴板和 provider 都没读到文件路径，请改用「上传」按钮选择。"))
+                } else {
+                    let failed = providers.count - urls.count
+                    diagnostic(tr("失败") + " \(failed)/\(providers.count) · "
+                               + trf("已取消 {0} 个。", providers.count))
+                }
                 return
             }
-            if let locationHandler {
-                locationHandler(urls, location)
-            } else {
-                handler(urls)
-            }
+            handler(urls)
         }
         return true
     }
 
     /// 从拖拽剪贴板同步读文件 URL（performDrop 当场可用）。
-    static func fileURLsFromDragPasteboard() -> [URL] {
+    static func fileURLsFromDragPasteboard(expectedCount: Int) -> [URL] {
         let pasteboard = NSPasteboard(name: .drag)
         if let urls = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
+           urls.count == expectedCount {
             return urls
         }
         // 退回逐项解析 public.file-url 数据
@@ -213,7 +223,7 @@ struct FileURLDropDelegate: DropDelegate {
             guard let data = item.data(
                 forType: NSPasteboard.PasteboardType(UTType.fileURL.identifier)),
                   let url = parseFileURLData(data)
-            else { continue }
+            else { return [] }
             urls.append(url)
         }
         return urls

@@ -9,6 +9,12 @@ public protocol MTPFileDaemonProtocol: AnyObject, Sendable {
     var isRunning: Bool { get }
     /// 守护进程探活发现 Switch 断开（按 B 退出 MTP 等）时回调。
     var onDeviceGone: (@Sendable (String) -> Void)? { get set }
+    /// 守护进程在同一 socket 内重开 MTP 会话（取消恢复）时回调：
+    /// 旧会话的对象 ID（parentID/item_id）全部失效，状态层必须
+    /// 作废排队批、停当前批、清列表并按路径重新解析，绝不拿
+    /// 旧 ID 顺序续传。回调在守护请求串行队列上触发，处理方
+    /// 自行切回主线程。
+    var onSessionReopened: (@Sendable () -> Void)? { get set }
     /// 上传暂存/下载落点目录（守护进程只认这里的单层文件名）。
     var stagingDirectory: URL? { get }
 
@@ -39,6 +45,16 @@ public protocol MTPFileDaemonProtocol: AnyObject, Sendable {
     func quit() async
 }
 
+extension MTPFileDaemonProtocol {
+    /// 默认无存储实现：旧 mock/替身不实现回调也能编译；
+    /// 真实客户端与需要模拟重开的测试替身各自提供存储属性，
+    /// 经协议见证表分发，状态层赋值会落到真实实现上。
+    public var onSessionReopened: (@Sendable () -> Void)? {
+        get { nil }
+        set { _ = newValue }
+    }
+}
+
 /// 真实客户端：运行时编译 C 助手，osascript 一次提权启动长驻守护进程，
 /// 之后全部走 Unix socket 行协议。参数不拼进源码，只走 socket。
 public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked Sendable {
@@ -57,9 +73,11 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     private var readLeftover = Data()
     private var logHandler: (@Sendable (String) -> Void)?
     private var deviceGoneHandler: (@Sendable (String) -> Void)?
+    private var sessionReopenedHandler: (@Sendable () -> Void)?
     private var heartbeatTask: Task<Void, Never>?
     /// start 并发守卫：同一时刻只允许一个启动流程（防重复弹密码/双守护进程）。
     private var isStarting = false
+    private var isQuitting = false
     /// 守护进程代次：quit/start 后递增，排队中的旧请求凭它作废，
     /// 绝不把旧命令写进新守护进程的 socket。
     private var daemonGeneration = 0
@@ -72,6 +90,11 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     public var onDeviceGone: (@Sendable (String) -> Void)? {
         get { lock.withLock { deviceGoneHandler } }
         set { lock.withLock { deviceGoneHandler = newValue } }
+    }
+
+    public var onSessionReopened: (@Sendable () -> Void)? {
+        get { lock.withLock { sessionReopenedHandler } }
+        set { lock.withLock { sessionReopenedHandler = newValue } }
     }
 
     public init() {
@@ -101,19 +124,19 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     public func start(onLog: @escaping @Sendable (String) -> Void) async throws {
         // 并发 start 合并：已有人在启动就等它结束，成功直接返回，
         // 失败再由等待者接力尝试（同一时刻只有一个启动流程）。
+        let generation: Int
         while true {
-            if isRunning { return }
-            let claimed = lock.withLock { () -> Bool in
-                if isStarting { return false }
+            if lock.withLock({ !isQuitting && fd >= 0 }) { return }
+            let claimed = lock.withLock { () -> Int? in
+                if isStarting || isQuitting { return nil }
                 isStarting = true
-                return true
+                return daemonGeneration
             }
-            if claimed { break }
+            if let claimed { generation = claimed; break }
             try await Task.sleep(for: .milliseconds(50))
         }
         defer { lock.withLock { isStarting = false } }
         if isRunning { return }
-        let generation = lock.withLock { daemonGeneration }
         lock.withLock { logHandler = onLog }
 
         // socket 断开后守护进程保留 30 秒同 token 重连宽限：
@@ -956,6 +979,25 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
                     return PerformResult(fields: fields, itemFields: itemFields)
                 }
             case .error(let id, let code, let message):
+                if id == 0 && code == "SESSION_REOPENED" {
+                    // socket 未变，但旧会话的对象 ID 已失效。
+                    // 在串行队列放行下一条请求前作废所有已登记的排队请求，
+                    // 并通知状态层：它手里的排队批/当前批后续 job 还没
+                    // 提交到这里，光作废已登记请求挡不住它拿旧 parentID
+                    // 顺序续传，必须由状态层整批停下并重新解析目录。
+                    let reopenedHandler = lock.withLock {
+                        () -> (@Sendable () -> Void)? in
+                        guard daemonGeneration == generation, fd == currentFD else { return nil }
+                        let queued = Array(pendingCancellations.values)
+                        pendingCancellations.removeAll()
+                        queued.forEach { $0.cancel() }
+                        return sessionReopenedHandler
+                    }
+                    // 锁外回调：处理方可能立刻发新请求（按路径重解析），
+                    // 新请求排在本条之后、在新会话里执行，合法。
+                    reopenedHandler?()
+                    continue
+                }
                 if id == requestID {
                     throw MTPDaemonError(code: code, message: message)
                 }
@@ -1092,6 +1134,12 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     }
 
     public func quit() async {
+        guard lock.withLock({ () -> Bool in
+            if isQuitting { return false }
+            isQuitting = true
+            return true
+        }) else { return }
+        defer { lock.withLock { isQuitting = false } }
         heartbeatTask?.cancel()
         heartbeatTask = nil
         cancelCurrent()

@@ -7,6 +7,7 @@ final class ExitCommandHandlerTests: XCTestCase {
         let transport = MockTransport()
         let fileServer = MockFileServer()
         let header = DBIHeader(commandType: .request, commandID: .exit, dataSize: 0)
+        transport.primeForDirectHandler(header)
 
         let handler = ExitCommandHandler()
         let result = try await handler.handle(

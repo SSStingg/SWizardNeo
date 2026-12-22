@@ -32,15 +32,25 @@ public enum AppLanguage: String, CaseIterable, Sendable {
     /// 按系统偏好语言列表匹配，匹配不到回英文。
     public static func systemDefault(preferred: [String] = Locale.preferredLanguages) -> AppLanguage {
         for tag in preferred {
-            let lower = tag.lowercased()
-            if lower.hasPrefix("zh") {
-                if lower.contains("hant") || lower.contains("-tw") || lower.contains("-hk") || lower.contains("-mo") {
+            // 按完整语言子标签匹配，绝不截前两个字符：
+            // kok（Konkani）截断成 ko 会误判韩语；显式
+            // 脚本标记 Hans/Hant 优先于地区标记，zh-Hans-HK
+            // 是简体、zh-Hant-CN 是繁体。
+            let subtags = tag.lowercased()
+                .split(whereSeparator: { $0 == "-" || $0 == "_" })
+                .map(String.init)
+            guard let primary = subtags.first else { continue }
+            if primary == "zh" {
+                if subtags.contains("hans") { return .zhHans }
+                if subtags.contains("hant")
+                    || subtags.contains("tw")
+                    || subtags.contains("hk")
+                    || subtags.contains("mo") {
                     return .zhHant
                 }
                 return .zhHans
             }
-            let code = String(lower.prefix(2))
-            if let match = AppLanguage(rawValue: code) { return match }
+            if let match = AppLanguage(rawValue: primary) { return match }
         }
         return .en
     }

@@ -117,6 +117,16 @@ extension FTPUploadClientTests {
         XCTAssertTrue(reset, "数据连接未终止")
         XCTAssertEqual(server.dataResult, "reset",
                        "数据连接必须是强制重置（RST），正常 EOF 会让 DBI 卡安装界面")
+        // 共同事件序列核顺序：ABOR 必须先于数据 RST 到达，
+        // 先 RST 再 ABOR 的退化实现必挂（旧版两项分开断言，
+        // 反序也能过）。
+        let events = server.events
+        let abortIndex = try XCTUnwrap(events.firstIndex(of: "cmd-ABOR"),
+                                       "事件序列里没有 ABOR：\(events)")
+        let resetIndex = try XCTUnwrap(events.firstIndex(of: "data-reset"),
+                                       "事件序列里没有 data-reset：\(events)")
+        XCTAssertLessThan(abortIndex, resetIndex,
+                          "ABOR 必须先于数据连接 RST，实际事件：\(events)")
 
         XCTAssertTrue(logs.values.contains(where: { $0.contains("ABOR") }))
         XCTAssertTrue(logs.values.contains(where: { $0.contains("已通知 Switch") }))
@@ -128,13 +138,13 @@ extension FTPUploadClientTests {
     func testAbnormalFinalReplyResetsDataConnection() async throws {
         let server = FakeFTPServer()
         server.storFinalReply = "550 Rejected"
-        server.dataReadDelay = 1.5
+        // 收齐文件后不读 EOF、保持数据连接打开：等客户端
+        // 收到 550 后 RST，服务器才能观测到 reset 而非 eof。
+        server.holdDataOpenAfterExpectedBytes = true
+        let (file, contents) = try makePatternFile(prefix: "abnormal")
+        server.expectedDataBytes = contents.count
         let port = try server.start()
         defer { server.stop() }
-
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ftp_abnormal_\(UUID().uuidString).nsp")
-        try Data(count: 64 * 1024).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
 
         let client = FTPUploadClient()
@@ -144,9 +154,29 @@ extension FTPUploadClientTests {
                 to: FTPConnectionInfo(host: "127.0.0.1", port: port),
                 onProgress: { _ in }, onLog: { _ in })
             XCTFail("550 应答不应报上传成功")
+        } catch let error as FTPUploadError {
+            // 精确错误：必须是处理 550 最终应答的
+            // transferFailed 且带 550 代码，无关错误
+            // （连接失败/取消等）冒充必挂。
+            guard case .transferFailed(let message) = error else {
+                XCTFail("550 应答应抛 transferFailed，实际：\(error)")
+                return
+            }
+            XCTAssertTrue(message.contains("550"),
+                          "错误必须带 FTP 代码 550，实际：\(message)")
         } catch {
-            // 预期：transferFailed
+            XCTFail("550 应答应抛 FTPUploadError.transferFailed，实际：\(error)")
         }
+
+        // 服务器确实在收齐全部字节后发了 550，
+        // 不是客户端在应答前就因别的原因中止。
+        XCTAssertTrue(server.storFinalReplySent,
+                      "服务器从未发送 550 最终应答")
+        XCTAssertEqual(server.finalReplySentReceivedCount, contents.count,
+                       "550 必须在服务器收齐全部字节后才发")
+        XCTAssertEqual(server.receivedData, contents,
+                       "服务器实收内容与文件逐字不一致")
+        XCTAssertTrue(server.commands.contains("STOR"))
 
         let terminated = await waitUntil(timeout: 5) {
             server.dataResult != nil
@@ -217,9 +247,8 @@ extension FTPUploadClientTests {
         let port = try server.start()
         defer { server.stop() }
 
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ftp_epsv_\(UUID().uuidString).nsp")
-        try Data(count: 64 * 1024).write(to: file)
+        let (file, contents) = try makePatternFile(prefix: "epsv")
+        server.expectedDataBytes = contents.count
         defer { try? FileManager.default.removeItem(at: file) }
 
         try await FTPUploadClient().upload(
@@ -227,6 +256,7 @@ extension FTPUploadClientTests {
             to: FTPConnectionInfo(host: "::1", port: port),
             onProgress: { _ in }, onLog: { _ in })
 
+        await assertServerReceivedFullFile(server, contents: contents)
         XCTAssertTrue(server.commands.contains("EPSV"),
                       "IPv6 必须发 EPSV，实际命令：\(server.commands)")
         XCTAssertFalse(server.commands.contains("PASV"),
@@ -242,9 +272,8 @@ extension FTPUploadClientTests {
         let port = try server.start()
         defer { server.stop() }
 
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ftp_epsv_fallback_\(UUID().uuidString).nsp")
-        try Data(count: 64 * 1024).write(to: file)
+        let (file, contents) = try makePatternFile(prefix: "epsv_fallback")
+        server.expectedDataBytes = contents.count
         defer { try? FileManager.default.removeItem(at: file) }
 
         try await FTPUploadClient().upload(
@@ -252,6 +281,7 @@ extension FTPUploadClientTests {
             to: FTPConnectionInfo(host: "::1", port: port),
             onProgress: { _ in }, onLog: { _ in })
 
+        await assertServerReceivedFullFile(server, contents: contents)
         XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
                        ["EPSV", "PASV"])
     }
@@ -269,9 +299,9 @@ extension FTPUploadClientTests {
         let port = try server.start()
         defer { server.stop() }
 
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ftp_epsv_data_fallback_\(UUID().uuidString).nsp")
-        try Data(count: 64 * 1024).write(to: file)
+        let (file, contents) = try makePatternFile(
+            prefix: "epsv_data_fallback")
+        server.expectedDataBytes = contents.count
         defer { try? FileManager.default.removeItem(at: file) }
 
         try await FTPUploadClient().upload(
@@ -279,6 +309,7 @@ extension FTPUploadClientTests {
             to: FTPConnectionInfo(host: "::1", port: port),
             onProgress: { _ in }, onLog: { _ in })
 
+        await assertServerReceivedFullFile(server, contents: contents)
         XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
                        ["EPSV", "PASV"],
                        "229 数据连不上应回落 PASV 一次，实际命令：\(server.commands)")
@@ -326,9 +357,8 @@ extension FTPUploadClientTests {
         let port = try server.start()
         defer { server.stop() }
 
-        let file = FileManager.default.temporaryDirectory
-            .appendingPathComponent("ftp_pasv_ipv4_\(UUID().uuidString).nsp")
-        try Data(count: 64 * 1024).write(to: file)
+        let (file, contents) = try makePatternFile(prefix: "pasv_ipv4")
+        server.expectedDataBytes = contents.count
         defer { try? FileManager.default.removeItem(at: file) }
 
         try await FTPUploadClient().upload(
@@ -336,9 +366,44 @@ extension FTPUploadClientTests {
             to: FTPConnectionInfo(host: "127.0.0.1", port: port),
             onProgress: { _ in }, onLog: { _ in })
 
+        await assertServerReceivedFullFile(server, contents: contents)
         XCTAssertEqual(server.commands.filter { $0 == "EPSV" || $0 == "PASV" },
                        ["PASV"],
                        "IPv4 只应发 PASV，实际命令：\(server.commands)")
+    }
+
+    /// 确定性图案文件：假服务器核对收到字节逐字一致，
+    /// 零字节/截断/内容错位都挂（旧版只写零字节且不核对）。
+    private func makePatternFile(prefix: String, count: Int = 64 * 1024)
+        throws -> (url: URL, contents: Data) {
+        let contents = Data((0..<count).map { UInt8($0 % 251) })
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ftp_\(prefix)_\(UUID().uuidString).nsp")
+        try contents.write(to: file)
+        return (file, contents)
+    }
+
+    /// 成功上传后核对假服务器实收：字节数、内容逐字、
+    /// 数据通道正常 EOF、226 是在收齐后才发的。
+    private func assertServerReceivedFullFile(
+        _ server: FakeFTPServer, contents: Data,
+        file: StaticString = #filePath, line: UInt = #line) async {
+        let terminated = await waitUntil(timeout: 5) {
+            server.dataResult != nil
+        }
+        XCTAssertTrue(terminated, "数据连接未终止", file: file, line: line)
+        XCTAssertEqual(server.receivedDataCount, contents.count,
+                       "服务器实收字节数与文件不一致（截断/漏传）",
+                       file: file, line: line)
+        XCTAssertEqual(server.receivedData, contents,
+                       "服务器实收内容与文件逐字不一致",
+                       file: file, line: line)
+        XCTAssertEqual(server.dataResult, "eof",
+                       "成功上传数据通道应正常 EOF",
+                       file: file, line: line)
+        XCTAssertEqual(server.finalReplySentReceivedCount, contents.count,
+                       "226 必须在服务器收齐全部字节后才发",
+                       file: file, line: line)
     }
 
     private func waitUntil(timeout: TimeInterval,
@@ -360,21 +425,34 @@ private final class LockedCollector<T>: @unchecked Sendable {
 }
 
 /// 本地假 FTP 服务器：控制连接应答登录/PASV/STOR 并记录命令，
-/// 数据连接慢读并记录终止方式（reset / eof）。
+/// 数据连接慢读、累计并保存实收字节、记录终止方式
+/// （reset / eof）。最终应答（226/550）只在实收字节
+/// 达到 expectedDataBytes（成功路径还要等数据 EOF）
+/// 后才发：客户端漏传/截断时服务器绝不提前回成功，
+/// 测试再逐字核对实收内容，假成功无处藏。
 private final class FakeFTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var recordedCommands: [String] = []
     private var recordedDataResult: String?
+    private var recordedEvents: [String] = []
+    private var recordedReceivedData = Data()
+    private var recordedReceivedCount = 0
+    private var recordedFinalReplySent = false
+    private var recordedFinalReplySentReceivedCount: Int?
     private var stopped = false
     private var controlListener: Int32 = -1
     private var dataListener: Int32 = -1
     private var dataPort: UInt16 = 0
-    /// STOR 后延迟回的最终应答（如 "550 Nope"）：测传输后
+    /// STOR 后回的最终应答（如 "550 Nope"）：测传输后
     /// 异常收尾走 RST。nil 表示不回（取消测试用）。
     var storFinalReply: String?
-    /// 数据连接开始 recv 前的延迟：让客户端先收到异常
-    /// 应答并 RST，再看数据连接终止方式。
-    var dataReadDelay: TimeInterval = 0
+    /// 期望实收字节数：达到后才发最终应答；实收内容
+    /// 只保存到这个上限（取消测试不设，只计数不存）。
+    var expectedDataBytes: Int?
+    /// 收齐后保持数据连接打开不读 EOF（550 测试）：
+    /// 客户端收到拒绝后 RST，服务器靠 MSG_PEEK 观测
+    /// reset；若先读到 EOF 关连接，RST 就无从观测。
+    var holdDataOpenAfterExpectedBytes = false
     /// 控制/数据监听改走 IPv6 ::1（EPSV 测试用）。
     var useIPv6Control = false
     var useIPv6Data = false
@@ -385,7 +463,26 @@ private final class FakeFTPServer: @unchecked Sendable {
 
     var commands: [String] { lock.withLock { recordedCommands } }
     var dataResult: String? { lock.withLock { recordedDataResult } }
+    /// 控制命令与数据终止的共同事件序列（cmd-ABOR /
+    /// data-reset / data-eof），核先后顺序用。
+    var events: [String] { lock.withLock { recordedEvents } }
+    var receivedData: Data { lock.withLock { recordedReceivedData } }
+    var receivedDataCount: Int { lock.withLock { recordedReceivedCount } }
+    var storFinalReplySent: Bool {
+        lock.withLock { recordedFinalReplySent }
+    }
+    /// 发最终应答那一刻的实收字节数。
+    var finalReplySentReceivedCount: Int? {
+        lock.withLock { recordedFinalReplySentReceivedCount }
+    }
     private var isStopped: Bool { lock.withLock { stopped } }
+
+    private func recordDataResult(_ result: String) {
+        lock.withLock {
+            recordedDataResult = result
+            recordedEvents.append("data-\(result)")
+        }
+    }
 
     func start() throws -> UInt16 {
         let control = useIPv6Control
@@ -414,7 +511,10 @@ private final class FakeFTPServer: @unchecked Sendable {
         while !isStopped {
             guard let line = Self.readLine(conn, buffer: &buffer) else { return }
             let command = line.split(separator: " ").first.map(String.init) ?? line
-            lock.withLock { recordedCommands.append(command) }
+            lock.withLock {
+                recordedCommands.append(command)
+                recordedEvents.append("cmd-\(command)")
+            }
             switch command {
             case "USER": Self.sendLine(conn, "331 Password required")
             case "PASS": Self.sendLine(conn, "230 Logged in")
@@ -435,7 +535,25 @@ private final class FakeFTPServer: @unchecked Sendable {
             case "STOR":
                 Self.sendLine(conn, "150 Opening data connection")
                 if let storFinalReply {
-                    Thread.sleep(forTimeInterval: 0.3)
+                    // 收齐才回最终应答：成功路径等实收达标
+                    // 且数据 EOF；550 保持连接路径只等实收
+                    // 达标（EOF 不读，留给 RST 观测）。
+                    // 客户端漏传/截断时这里等满超时也不
+                    // 提前回 226，上传只能失败/超时。
+                    let deadline = Date().addingTimeInterval(10)
+                    while !isStopped, Date() < deadline {
+                        let received = receivedDataCount
+                        let expected = expectedDataBytes ?? 0
+                        let dataDone = holdDataOpenAfterExpectedBytes
+                            || dataResult != nil
+                        if received >= expected, dataDone { break }
+                        Thread.sleep(forTimeInterval: 0.01)
+                    }
+                    lock.withLock {
+                        recordedFinalReplySent = true
+                        recordedFinalReplySentReceivedCount =
+                            recordedReceivedCount
+                    }
                     Self.sendLine(conn, storFinalReply)
                 }
             case "QUIT": Self.sendLine(conn, "221 Bye"); return
@@ -447,28 +565,55 @@ private final class FakeFTPServer: @unchecked Sendable {
     private func runData() {
         guard let conn = acceptLoop(dataListener) else { return }
         defer { close(conn) }
-        if dataReadDelay > 0 {
-            Thread.sleep(forTimeInterval: dataReadDelay)
-        }
         var rcvBuffer: Int32 = 4096
         setsockopt(conn, SOL_SOCKET, SO_RCVBUF,
                    &rcvBuffer, socklen_t(MemoryLayout<Int32>.size))
         Self.setRecvTimeout(conn, seconds: 1)
         var chunk = [UInt8](repeating: 0, count: 64 * 1024)
         while !isStopped {
+            // 550 路径：收齐后停读保持连接打开，靠
+            // MSG_PEEK 等客户端 RST（peek 见 FIN 返回 0
+            // 不算终止，见 ECONNRESET 才记 reset）。
+            if holdDataOpenAfterExpectedBytes,
+               let expected = expectedDataBytes,
+               receivedDataCount >= expected {
+                var byte: UInt8 = 0
+                let peeked = recv(conn, &byte, 1, MSG_PEEK)
+                if peeked < 0, errno == ECONNRESET {
+                    recordDataResult("reset")
+                    return
+                }
+                if peeked < 0,
+                   errno != EAGAIN, errno != EWOULDBLOCK, errno != EINTR {
+                    recordDataResult("error \(errno)")
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.01)
+                continue
+            }
             let received = recv(conn, &chunk, chunk.count, 0)
             if received > 0 {
+                lock.withLock {
+                    recordedReceivedCount += received
+                    // 只存期望上限内的内容供逐字核对，
+                    // 取消测试的 30MB 不全存内存。
+                    let cap = expectedDataBytes ?? 0
+                    let room = cap - recordedReceivedData.count
+                    if room > 0 {
+                        recordedReceivedData.append(
+                            contentsOf: chunk[..<min(received, room)])
+                    }
+                }
                 // 慢读制造传输进行中状态。
                 Thread.sleep(forTimeInterval: 0.02)
             } else if received == 0 {
-                lock.withLock { recordedDataResult = "eof" }
+                recordDataResult("eof")
                 return
             } else if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
                 continue
             } else {
-                lock.withLock {
-                    recordedDataResult = errno == ECONNRESET ? "reset" : "error \(errno)"
-                }
+                recordDataResult(
+                    errno == ECONNRESET ? "reset" : "error \(errno)")
                 return
             }
         }

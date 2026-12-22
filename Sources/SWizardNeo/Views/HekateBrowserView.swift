@@ -513,11 +513,27 @@ struct HekateBrowserView: View {
             onLocationChanged: { location in
                 updateDropFolder(at: location)
             },
-            onDropURLsAtLocation: { urls, location in
-                handleDrop(urls: urls, at: location)
+            makeDropHandler: { location in
+                // 松手当刻快照完整目标目录：异步读 URL 期间
+                // 滚动、过滤、导航都不改落点。
+                let destination = state.dropDestinationSnapshot(
+                    toFolder: dropFolder(at: location))
+                return { urls in
+                    guard let destination else {
+                        state.logDiagnostic(tr("拖放失败：SD 卡未挂载。"),
+                                            level: .error)
+                        return
+                    }
+                    handleDrop(urls: urls, toDestination: destination)
+                }
             },
             onDiagnostic: { message in state.logDiagnostic(message, level: .error) }) { urls in
-            handleDrop(urls: urls, toFolder: nil)
+            guard let destination = state.dropDestinationSnapshot(toFolder: nil) else {
+                state.logDiagnostic(tr("拖放失败：SD 卡未挂载。"),
+                                    level: .error)
+                return
+            }
+            handleDrop(urls: urls, toDestination: destination)
         })
         .contextMenu {
             Button(tr("新建文件夹")) { state.beginCreateFolder() }
@@ -582,11 +598,14 @@ struct HekateBrowserView: View {
             .strokeBorder(SWTheme.modeCyan, lineWidth: 2)
             .background(SWTheme.modeCyan.opacity(0.08))
             .overlay {
+                let folder = dropFolderURL.flatMap { url in
+                    state.visibleItems.first { $0.url == url }
+                }
                 VStack(spacing: 8) {
                     Image(systemName: "arrow.up.doc.fill")
                         .font(.system(size: 30))
                         .foregroundStyle(SWTheme.modeCyan)
-                    Text(trf("上传到 {0}", state.currentPathDisplay))
+                    Text(trf("上传到 {0}", uploadPath(toFolder: folder)))
                         .font(.system(size: 17, weight: .semibold))
                 }
                 .padding(16)
@@ -736,10 +755,6 @@ struct HekateBrowserView: View {
         if folderURL != dropFolderURL { dropFolderURL = folderURL }
     }
 
-    private func handleDrop(urls: [URL], at location: CGPoint) {
-        handleDrop(urls: urls, toFolder: dropFolder(at: location))
-    }
-
     private func rowSymbol(_ item: HekateLocalItem) -> String {
         if item.isDirectory { return "folder.fill" }
         switch (item.name as NSString).pathExtension.lowercased() {
@@ -831,15 +846,23 @@ struct HekateBrowserView: View {
 
     // MARK: - 文件面板与拖放
 
+    private func uploadPath(toFolder folder: HekateLocalItem?) -> String {
+        let path = state.currentPathDisplay
+        guard let folder else { return path }
+        return path + (path.hasSuffix("/") ? "" : "/") + folder.name
+    }
+
     private func openUploadPanel(toFolder folder: HekateLocalItem? = nil) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.message = trf("选择要传到 {0} 的文件或文件夹", state.currentPathDisplay)
+        panel.message = trf("选择要传到 {0} 的文件或文件夹", uploadPath(toFolder: folder))
         panel.prompt = tr("上传")
+        let destination = state.dropDestinationSnapshot(toFolder: folder)
         presentPanel(panel) { urls in
-            Task { await state.upload(urls: urls, toFolder: folder) }
+            guard let destination else { return }
+            Task { await state.upload(urls: urls, toDestination: destination) }
         }
     }
 
@@ -901,8 +924,8 @@ struct HekateBrowserView: View {
         }
     }
 
-    private func handleDrop(urls: [URL], toFolder folder: HekateLocalItem?) {
-        Task { await state.upload(urls: urls, toFolder: folder) }
+    private func handleDrop(urls: [URL], toDestination destination: URL) {
+        Task { await state.upload(urls: urls, toDestination: destination) }
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
@@ -1025,8 +1048,12 @@ struct HekateBrowserView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text(tr("删除确认"))
                 .font(.system(size: 17, weight: .semibold))
-            Text(deleteSummary(prompt))
-                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(deleteSummary(prompt))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 160)
             ForEach(SDCardKeepHint.deleteWarnings(
                 names: prompt.items.map(\.name),
                 isRoot: state.pathComponents.isEmpty),
@@ -1043,6 +1070,7 @@ struct HekateBrowserView: View {
             HStack {
                 Spacer()
                 Button(tr("取消")) { state.cancelDeletePrompt() }
+                    .keyboardShortcut(.cancelAction)
                 Button(tr("删除"), role: .destructive) { state.confirmDelete() }
                     .buttonStyle(.borderedProminent)
                     .tint(.red)

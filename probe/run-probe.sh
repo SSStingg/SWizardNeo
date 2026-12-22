@@ -42,6 +42,6 @@ echo
 sudo "$PROBE_BIN"
 status=$?
 echo
-echo "探针退出码：${status}（0=全过，2=有 FAIL，1=没连上设备）"
+echo "探针退出码：${status}（0=全过，2=有 FAIL，3=有 SKIP/未全跑完，1=没连上设备或依赖/编译失败）"
 echo "把终端全部输出截图或复制回传。"
 exit "$status"

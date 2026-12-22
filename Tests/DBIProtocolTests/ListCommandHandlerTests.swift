@@ -10,6 +10,7 @@ final class ListCommandHandlerTests: XCTestCase {
         fileServer.register(name: "game2.xci", content: Data(repeating: 0xBB, count: 200))
 
         let requestHeader = DBIHeader(commandType: .request, commandID: .list, dataSize: 0)
+        transport.primeForDirectHandler(requestHeader)
         transport.queueRead(DBIHeader(commandType: .ack, commandID: .list, dataSize: 0).encoded())
 
         let handler = ListCommandHandler()
@@ -39,6 +40,7 @@ final class ListCommandHandlerTests: XCTestCase {
         let fileServer = MockFileServer()
 
         let requestHeader = DBIHeader(commandType: .request, commandID: .list, dataSize: 0)
+        transport.primeForDirectHandler(requestHeader)
         transport.queueRead(DBIHeader(commandType: .ack, commandID: .list, dataSize: 0).encoded())
 
         let handler = ListCommandHandler()

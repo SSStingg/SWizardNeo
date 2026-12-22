@@ -550,6 +550,7 @@ final class HangingFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
 /// FTP 探测 mock：不真连网络，记录被探测的地址。
 final class MockFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     private let result: FTPProbeResult
+    private let lock = NSLock()
     private(set) var probedAddresses: [String] = []
 
     init(result: FTPProbeResult) {
@@ -557,7 +558,7 @@ final class MockFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     }
 
     func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
-        probedAddresses.append(connection.displayString)
+        lock.withLock { probedAddresses.append(connection.displayString) }
         return result
     }
 }
@@ -565,6 +566,7 @@ final class MockFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
 /// FTP 探测 mock：按顺序返回预设结果，验证自动重试。
 final class SequencedFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     private var results: [FTPProbeResult]
+    private let lock = NSLock()
     private(set) var probedAddresses: [String] = []
 
     init(results: [FTPProbeResult]) {
@@ -572,14 +574,17 @@ final class SequencedFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     }
 
     func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
-        probedAddresses.append(connection.displayString)
-        return results.isEmpty ? .unreachable("连不上：无预设结果") : results.removeFirst()
+        lock.withLock {
+            probedAddresses.append(connection.displayString)
+            return results.isEmpty ? .unreachable("连不上：无预设结果") : results.removeFirst()
+        }
     }
 }
 
 /// FTP 探测 mock：慢失败，模拟探满超时才返回。
 final class SlowFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     private let delay: Duration
+    private let lock = NSLock()
     private(set) var probedAddresses: [String] = []
 
     init(delay: Duration) {
@@ -587,7 +592,7 @@ final class SlowFTPProbe: FTPReachabilityProbing, @unchecked Sendable {
     }
 
     func probe(_ connection: FTPConnectionInfo) async -> FTPProbeResult {
-        probedAddresses.append(connection.displayString)
+        lock.withLock { probedAddresses.append(connection.displayString) }
         try? await Task.sleep(for: delay)
         return .unreachable("连不上：超时")
     }

@@ -383,7 +383,9 @@ struct ContentView: View {
                 let spacing: CGFloat = 12
                 let halfHeight = max((geo.size.height - spacing) / 2, 0)
                 VStack(spacing: spacing) {
-                    DropZoneView { urls in
+                    DropZoneView(onDiagnostic: { message in
+                        appState.installDropNotice = message
+                    }) { urls in
                         appState.handleInstallDrop(urls)
                     }
                     .frame(height: halfHeight)

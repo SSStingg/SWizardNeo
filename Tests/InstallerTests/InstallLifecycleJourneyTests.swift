@@ -24,9 +24,14 @@ final class InstallLifecycleJourneyTests: XCTestCase {
 
     func testRetryAfterAFailureRestartsFromZeroAndKeepsTheLog() async throws {
         let game = try makeGame("retry.nsp", size: 64)
+        // 第二轮先请求与第一轮 [0,32) 不相交的 [32,64) 并
+        // 在 idle 处停住（08-11）：旧区间若残留，此时进度
+        // 会直接跳满 64；正确清除时只有本轮的 32。
         let transport = ScriptedSwitchTransport(steps:
             Step.listExchange + Step.fileRange("retry.nsp", offset: 0, size: 32) + [.fail(.disconnected)]
-            + Step.listExchange + Step.fileRange("retry.nsp", offset: 0, size: 64) + [.exit]
+            + Step.listExchange + Step.fileRange("retry.nsp", offset: 32, size: 32)
+            + [.idleUntilReleased]
+            + Step.fileRange("retry.nsp", offset: 0, size: 32) + [.exit]
         )
         let coordinator = makeCoordinator(transport)
         coordinator.queueFiles([game])
@@ -39,6 +44,15 @@ final class InstallLifecycleJourneyTests: XCTestCase {
 
         coordinator.startInstallation()
         XCTAssertEqual(coordinator.progress.files.first?.transferredBytes, 0, "Retry restarts progress from 0%")
+
+        try await waitUntil {
+            (coordinator.progress.files.first?.transferredBytes ?? 0) >= 32
+        }
+        // idle 停住期间没有新请求，进度必须恰好是本轮
+        // [32,64) 的 32 字节，旧 [0,32) 不得残留计数。
+        XCTAssertEqual(coordinator.progress.files.first?.transferredBytes, 32,
+                       "重试不得把上一轮已发送区间计入本轮覆盖率")
+        transport.releaseIdle()
 
         try await waitUntil { coordinator.state == .complete }
         XCTAssertTrue(coordinator.progress.files.isEmpty, "完成自动清空队列")

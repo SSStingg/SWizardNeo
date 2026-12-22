@@ -98,14 +98,69 @@ final class RetryableTransportTests: XCTestCase {
         let transport = RetryableTransport(inner: inner)
 
         try await transport.connect()
-        // No error means pass-through worked
+        // 包装层必须真的调用底层：空实现不抛错也会「通过」，
+        // 计数与连接状态才是透传证据（08-12）。
+        XCTAssertEqual(inner.connectCalls, 1)
+        XCTAssertTrue(inner.isConnected)
+        XCTAssertEqual(inner.disconnectCalls, 0)
+    }
+
+    func testConnectErrorPassesThrough() async {
+        let inner = FailableMockTransport(
+            failureCount: 0, failureError: USBError.timeout,
+            connectError: USBError.deviceNotFound)
+        let transport = RetryableTransport(inner: inner)
+
+        do {
+            try await transport.connect()
+            XCTFail("底层 connect 失败必须透传，不能被包装层吞掉报成功")
+        } catch let error as USBError {
+            XCTAssertEqual(error, .deviceNotFound)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+        XCTAssertEqual(inner.connectCalls, 1)
+        XCTAssertFalse(inner.isConnected)
     }
 
     func testDisconnectPassesThrough() async throws {
         let inner = FailableMockTransport(failureCount: 0, failureError: USBError.timeout)
         let transport = RetryableTransport(inner: inner)
 
+        try await transport.connect()
         try await transport.disconnect()
+        XCTAssertEqual(inner.connectCalls, 1)
+        XCTAssertEqual(inner.disconnectCalls, 1,
+                       "disconnect 必须真的落到底层释放连接")
+        XCTAssertFalse(inner.isConnected)
+    }
+
+    func testDisconnectErrorPassesThrough() async {
+        let inner = FailableMockTransport(
+            failureCount: 0, failureError: USBError.timeout,
+            disconnectError: USBError.disconnected)
+        let transport = RetryableTransport(inner: inner)
+
+        do {
+            try await transport.disconnect()
+            XCTFail("底层 disconnect 失败必须透传")
+        } catch let error as USBError {
+            XCTAssertEqual(error, .disconnected)
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+        XCTAssertEqual(inner.disconnectCalls, 1)
+    }
+
+    func testForceDisconnectPassesThrough() async {
+        let inner = FailableMockTransport(failureCount: 0, failureError: USBError.timeout)
+        let transport = RetryableTransport(inner: inner)
+
+        let notified = await transport.forceDisconnect()
+        XCTAssertTrue(notified, "底层确认已通知对端的结果必须透传")
+        XCTAssertEqual(inner.forceDisconnectCalls, 1)
+        XCTAssertEqual(inner.disconnectCalls, 0,
+                       "强制断开不能退化成普通 disconnect")
     }
 
     // MARK: - 半截失败不重试、只做 stall 恢复

@@ -230,12 +230,94 @@ final class PrivilegedMTPSessionTests: XCTestCase {
         let script = PrivilegedMTPSession.buildScript(
             vendorID: 0x057E, productID: 0x201D, files: [],
             targetStorageID: 65541)
+        XCTAssertTrue(script.contains("has_override = 1"))
         XCTAssertTrue(script.contains("指定存储 %u 不存在"))
-        // 指定存储找不到的报错必须出现在自动判定 5: 之前，
-        // 且报错后 return，不回退自动存储。
-        let errorPos = script.range(of: "指定存储 %u 不存在")!.lowerBound
+
+        // 不能只比字符串先后（08-1）：删掉报错后的 return、
+        // 继续回退自动选盘，位置关系照样成立。必须按大括
+        // 号作用域验控制流：override 块内「找不到」子块里
+        // 报错后紧跟释放设备 + return 1，自动判定 5:/6:
+        // 只能在 override 块之外、且被 !install_storage
+        // 守卫——指定了却没找到时根本走不到自动选盘。
+        guard let overrideBlock = Self.bracedBlock(
+            in: script, startingAt: "if (has_override)") else {
+            XCTFail("找不到 has_override 块")
+            return
+        }
+        guard let missingBlock = Self.bracedBlock(
+            in: overrideBlock, startingAt: "if (!install_storage)") else {
+            XCTFail("override 块内找不到 if (!install_storage) 子块")
+            return
+        }
+        // 子块内顺序：报错 → 释放设备 → return 1。
+        Self.assertOrder(
+            in: missingBlock,
+            ["指定存储 %u 不存在",
+             "LIBMTP_Release_Device(device);",
+             "return 1;"])
+        // override 块内不许出现自动判定/回退赋值。
+        XCTAssertFalse(overrideBlock.contains("strncmp(desc,"),
+                       "override 块内不得做 5:/6: 自动判定")
+        XCTAssertFalse(overrideBlock.contains("fallback_storage"),
+                       "override 块内不得回退到 fallback 存储")
+        XCTAssertFalse(overrideBlock.contains("install_storage = fallback"),
+                       "指定存储找不到不得赋 fallback 继续装")
+
+        // 自动选盘在 override 块之后，且整段被
+        // if (!install_storage) 守卫：override 找到时跳过，
+        // 没找到时已在上面 return，两种情况都不会误装。
+        let overrideEnd = script.range(of: overrideBlock)!.upperBound
         let autoPos = script.range(of: "strncmp(desc, \"5:\"")!.lowerBound
-        XCTAssertTrue(errorPos < autoPos)
+        XCTAssertTrue(overrideEnd <= autoPos,
+                      "自动判定必须在 override 块之外")
+        let afterOverride = String(script[overrideEnd...])
+        guard let autoBlock = Self.bracedBlock(
+            in: afterOverride, startingAt: "if (!install_storage)") else {
+            XCTFail("找不到自动选盘的 if (!install_storage) 守卫块")
+            return
+        }
+        XCTAssertTrue(autoBlock.contains("strncmp(desc, \"5:\""))
+        XCTAssertTrue(autoBlock.contains("strncmp(desc, \"6:\""))
+    }
+
+    /// 取 marker 处第一个 `{` 起大括号配平的整块（含
+    /// marker）。生成脚本该段字符串/注释里无大括号，
+    /// 配平计数即真实作用域。
+    private static func bracedBlock(
+        in source: String, startingAt marker: String
+    ) -> String? {
+        guard let markerRange = source.range(of: marker),
+              let open = source[markerRange.upperBound...]
+                .firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var index = open
+        while index < source.endIndex {
+            if source[index] == "{" { depth += 1 }
+            if source[index] == "}" {
+                depth -= 1
+                if depth == 0 {
+                    return String(source[markerRange.lowerBound...index])
+                }
+            }
+            index = source.index(after: index)
+        }
+        return nil
+    }
+
+    /// 断言各子串在文本中按给定顺序出现。
+    private static func assertOrder(
+        in text: String, _ parts: [String],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        var cursor = text.startIndex
+        for part in parts {
+            guard let range = text.range(
+                of: part, range: cursor..<text.endIndex) else {
+                XCTFail("缺少或顺序不对：\(part)", file: file, line: line)
+                return
+            }
+            cursor = range.upperBound
+        }
     }
 
     func testScriptProgressCallbackAbortsOnCancel() {

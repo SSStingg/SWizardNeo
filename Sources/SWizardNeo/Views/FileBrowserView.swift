@@ -661,11 +661,28 @@ struct FileBrowserView: View {
             onLocationChanged: { location in
                 updateDropFolder(at: location)
             },
-            onDropURLsAtLocation: { urls, location in
-                handleDrop(urls: urls, at: location)
+            makeDropHandler: { location in
+                // 松手当刻快照完整目标（存储/路径/parentID/代次）：
+                // 异步读 URL 期间滚动、过滤、导航都不改落点。
+                let target = state.uploadTargetSnapshot(
+                    toFolder: dropFolder(at: location))
+                return { urls in
+                    guard let target else {
+                        state.logDiagnostic(tr("拖放失败：未连接 Switch。"),
+                                            level: .error)
+                        return
+                    }
+                    handleDrop(urls: urls, target: target)
+                }
             },
             onDiagnostic: { message in state.logDiagnostic(message, level: .error) }) { urls in
-            handleDrop(urls: urls, toFolder: nil)
+            // 无落点信息的兜底路径同样在当刻快照当前目录目标。
+            guard let target = state.uploadTargetSnapshot(toFolder: nil) else {
+                state.logDiagnostic(tr("拖放失败：未连接 Switch。"),
+                                    level: .error)
+                return
+            }
+            handleDrop(urls: urls, target: target)
         })
         .contextMenu {
             Button(tr("新建文件夹")) { state.beginCreateFolder() }
@@ -738,11 +755,14 @@ struct FileBrowserView: View {
             .strokeBorder(SWTheme.accent, lineWidth: 2)
             .background(SWTheme.accent.opacity(0.08))
             .overlay {
+                let folder = dropFolderID.flatMap { id in
+                    state.visibleItems.first { $0.id == id }
+                }
                 VStack(spacing: 8) {
                     Image(systemName: "arrow.up.doc.fill")
                         .font(.system(size: 30))
                         .foregroundStyle(SWTheme.accent)
-                    Text(trf("上传到 {0}", state.currentPathDisplay))
+                    Text(trf("上传到 {0}", uploadPath(toFolder: folder)))
                         .font(.system(size: 17, weight: .semibold))
                 }
                 .padding(16)
@@ -927,10 +947,6 @@ struct FileBrowserView: View {
         if folderID != dropFolderID { dropFolderID = folderID }
     }
 
-    private func handleDrop(urls: [URL], at location: CGPoint) {
-        handleDrop(urls: urls, toFolder: dropFolder(at: location))
-    }
-
     private func rowSymbol(_ item: MTPDaemonItem) -> String {
         if item.isDirectory { return "folder.fill" }
         let ext = (item.name as NSString).pathExtension.lowercased()
@@ -1107,15 +1123,23 @@ struct FileBrowserView: View {
 
     // MARK: - 文件面板与拖放
 
+    private func uploadPath(toFolder folder: MTPDaemonItem?) -> String {
+        let path = state.currentPathDisplay
+        guard let folder else { return path }
+        return path + (path.hasSuffix("/") ? "" : "/") + folder.name
+    }
+
     private func openUploadPanel(toFolder folder: MTPDaemonItem? = nil) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.message = trf("选择要上传到 {0} 的文件或文件夹", state.currentPathDisplay)
+        panel.message = trf("选择要上传到 {0} 的文件或文件夹", uploadPath(toFolder: folder))
         panel.prompt = tr("上传")
+        let target = state.uploadTargetSnapshot(toFolder: folder)
         presentPanel(panel) { urls in
-            Task { await state.upload(urls: urls, toFolder: folder) }
+            guard let target else { return }
+            Task { await state.upload(urls: urls, target: target) }
         }
     }
 
@@ -1163,8 +1187,9 @@ struct FileBrowserView: View {
         }
     }
 
-    private func handleDrop(urls: [URL], toFolder folder: MTPDaemonItem?) {
-        Task { await state.upload(urls: urls, toFolder: folder) }
+    private func handleDrop(urls: [URL],
+                            target: MTPFileManagerState.UploadTargetSnapshot) {
+        Task { await state.upload(urls: urls, target: target) }
     }
 
     private func formatBytes(_ bytes: UInt64) -> String {
@@ -1324,8 +1349,12 @@ struct FileBrowserView: View {
                 }
             case .confirm:
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(deleteSummary(prompt))
-                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        Text(deleteSummary(prompt))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 160)
                     ForEach(SDCardKeepHint.deleteWarnings(
                         names: prompt.items.map(\.name),
                         isRoot: state.path.isEmpty
@@ -1367,6 +1396,7 @@ struct FileBrowserView: View {
                 switch prompt.phase {
                 case .confirm:
                     Button(tr("取消")) { state.cancelDeletePrompt() }
+                        .keyboardShortcut(.cancelAction)
                     Button(tr("删除"), role: .destructive) {
                         Task { await state.confirmDelete() }
                     }

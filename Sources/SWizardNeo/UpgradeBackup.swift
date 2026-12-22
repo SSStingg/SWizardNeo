@@ -65,13 +65,15 @@ enum UpgradeBackupEngine {
     /// atmosphere 合并金手指时不含 contents、不含点开头子项；
     /// 其余条目整棵含隐藏文件（删除时整棵删，备份必须整棵）。
     static func scan(deleteURLs: [URL], mergeContents: Bool,
-                     cancelFlag: TransferCancelFlag) -> ScanResult {
+                     cancelFlag: TransferCancelFlag,
+                     onProgress: () -> Void = {}) -> ScanResult {
         var result = ScanResult()
         for url in deleteURLs {
             if cancelFlag.isCancelled { return result }
             scanItem(url, relativePath: url.lastPathComponent,
                      isTopLevel: true, mergeContents: mergeContents,
-                     cancelFlag: cancelFlag, into: &result)
+                     cancelFlag: cancelFlag, onProgress: onProgress,
+                     into: &result)
         }
         return result
     }
@@ -79,12 +81,14 @@ enum UpgradeBackupEngine {
     private static func scanItem(
         _ url: URL, relativePath: String, isTopLevel: Bool,
         mergeContents: Bool, cancelFlag: TransferCancelFlag,
+        onProgress: () -> Void,
         into result: inout ScanResult) {
         if cancelFlag.isCancelled { return }
         let attributes: [FileAttributeKey: Any]
         do {
             attributes = try FileManager.default.attributesOfItem(
                 atPath: url.path)
+            onProgress()
         } catch {
             result.errors.append(trf("「{0}」不存在或读不到",
                                      url.lastPathComponent))
@@ -112,6 +116,7 @@ enum UpgradeBackupEngine {
             do {
                 children = try FileManager.default.contentsOfDirectory(
                     at: resolved, includingPropertiesForKeys: nil)
+                onProgress()
             } catch {
                 result.errors.append(trf(
                     "文件夹「{0}」读不到：{1}", url.lastPathComponent,
@@ -136,7 +141,8 @@ enum UpgradeBackupEngine {
                          relativePath: relativePath + "/"
                              + child.lastPathComponent,
                          isTopLevel: false, mergeContents: mergeContents,
-                         cancelFlag: cancelFlag, into: &result)
+                         cancelFlag: cancelFlag, onProgress: onProgress,
+                         into: &result)
                 if cancelFlag.isCancelled { return }
             }
         } else if type == .typeRegular {
@@ -154,39 +160,45 @@ enum UpgradeBackupEngine {
     struct ContentsSnapshot: Sendable {
         var files: Set<String> = []
         var directories: Set<String> = []
+        var readError: String? = nil
     }
 
     static func contentsSnapshot(volumeURL: URL) -> ContentsSnapshot {
         var snapshot = ContentsSnapshot()
-        guard let atmosphere = childURL(of: volumeURL, named: "atmosphere"),
-              let contents = childURL(of: atmosphere, named: "contents")
-        else { return snapshot }
-        func walk(_ url: URL, _ relative: String) {
-            let children = (try? FileManager.default.contentsOfDirectory(
-                at: url, includingPropertiesForKeys: [.isDirectoryKey]))
-                ?? []
+        func walk(_ url: URL, _ relative: String) throws {
+            let children = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: [.isDirectoryKey])
             for child in children {
                 let path = relative.isEmpty
                     ? child.lastPathComponent
                     : relative + "/" + child.lastPathComponent
-                let isDirectory = (try? child.resourceValues(
-                    forKeys: [.isDirectoryKey]))?.isDirectory == true
+                guard let isDirectory = try child.resourceValues(
+                    forKeys: [.isDirectoryKey]).isDirectory else {
+                    throw CocoaError(.fileReadUnknown)
+                }
                 if isDirectory {
                     snapshot.directories.insert(path)
-                    walk(child, path)
+                    try walk(child, path)
                 } else {
                     snapshot.files.insert(path)
                 }
             }
         }
-        walk(contents, "")
+        do {
+            guard let atmosphere = try childURL(of: volumeURL, named: "atmosphere"),
+                  let contents = try childURL(of: atmosphere, named: "contents")
+            else { return snapshot }
+            try walk(contents, "")
+        } catch {
+            snapshot.readError = error.localizedDescription
+        }
         return snapshot
     }
 
     private static func childURL(of directory: URL,
-                                 named name: String) -> URL? {
-        let children = (try? FileManager.default.contentsOfDirectory(
-            at: directory, includingPropertiesForKeys: nil)) ?? []
+                                 named name: String) throws -> URL? {
+        let children = try FileManager.default.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: nil)
         return children.first {
             $0.lastPathComponent.lowercased() == name
         }
@@ -206,7 +218,8 @@ enum UpgradeBackupEngine {
     static func performBackup(
         scan: ScanResult, backupRoot: URL, volumeName: String,
         cancelFlag: TransferCancelFlag,
-        onChunk: @Sendable (UInt64) -> Void) throws -> UpgradeBackupInfo {
+        onChunk: @Sendable (UInt64) -> Void,
+        onHeartbeat: @Sendable () -> Void = {}) throws -> UpgradeBackupInfo {
         let directory = backupDirectory(root: backupRoot)
         let cardRoot = directory.appendingPathComponent(
             "card-root", isDirectory: true)
@@ -232,14 +245,19 @@ enum UpgradeBackupEngine {
                                  cancelFlag: cancelFlag, onChunk: onChunk)
                 }
             }
-            // 校验：备份树文件数/总字节必须与扫描一致
-            let verified = enumerateTree(cardRoot)
+            // 校验期同样查取消并报心跳：大目录校验慢时看门狗
+            // 不误判卡死；校验中取消就按取消收尾删半成品备份，
+            // 绝不让取消拖到删除阶段再走完整回滚（卡还没动）。
+            if cancelFlag.isCancelled { throw CancellationError() }
+            let verified = enumerateTree(cardRoot, onProgress: onHeartbeat)
+            if cancelFlag.isCancelled { throw CancellationError() }
             guard verified.count == scan.fileCount,
                   verified.values.reduce(0, +) == scan.bytes else {
                 throw BackupError.message(trf(
                     "备份校验不一致：{0}",
                     "\(verified.count)/\(scan.fileCount)"))
             }
+            if cancelFlag.isCancelled { throw CancellationError() }
             let note = """
             SWizardNeo 一键升级自动备份
             备份时间：\(directory.lastPathComponent)
@@ -291,25 +309,39 @@ enum UpgradeBackupEngine {
             "card-root", isDirectory: true)
         let neverCancel = TransferCancelFlag()
         var problems: [String] = []
+        let backupScan = try scanTree(cardRoot)
+        var expected: [String: UInt64] = [:]
+        for entry in backupScan where !entry.isDirectory {
+            expected[entry.relativePath] = entry.size
+        }
+        guard expected.count == backup.fileCount,
+              expected.values.reduce(0, +) == backup.bytes else {
+            throw BackupError.message(trf("备份校验不一致：{0}",
+                                          "\(expected.count)/\(backup.fileCount)"))
+        }
 
         // 1. 删新条目：放入的 + 原删除清单的顶层条目，
         //    保留三文件夹与系统条目绝不碰；
         //    atmosphere 只删 contents/点开头以外。
         let targets = Set((installNames + deleteNames)
             .map { $0.lowercased() })
-        let rootChildren = (try? FileManager.default.contentsOfDirectory(
-            at: volumeURL, includingPropertiesForKeys: nil)) ?? []
-        for child in rootChildren {
+        func cleanupChildren(_ url: URL,
+                             keys: [URLResourceKey]? = nil) -> [URL] {
+            do {
+                return try FileManager.default.contentsOfDirectory(
+                    at: url, includingPropertiesForKeys: keys)
+            } catch {
+                problems.append(error.localizedDescription)
+                return []
+            }
+        }
+        for child in cleanupChildren(volumeURL) {
             let name = child.lastPathComponent
             guard targets.contains(name.lowercased()),
                   !SDCardKeepHint.folderNames.contains(name.lowercased()),
                   !SDCardUpgradePlan.isSystemEntry(name) else { continue }
             if mergeContents, name.lowercased() == "atmosphere" {
-                let children = (try? FileManager.default
-                    .contentsOfDirectory(at: child,
-                                         includingPropertiesForKeys: nil))
-                    ?? []
-                for sub in children
+                for sub in cleanupChildren(child)
                 where sub.lastPathComponent.lowercased() != "contents"
                     && !SDCardUpgradePlan.isSystemEntry(
                         sub.lastPathComponent) {
@@ -328,42 +360,125 @@ enum UpgradeBackupEngine {
             }
         }
 
-        // 2. 删升级中新放入的金手指文件与新目录（旧金手指不动）
-        if mergeContents,
-           let atmosphere = childURL(of: volumeURL, named: "atmosphere"),
-           let contents = childURL(of: atmosphere, named: "contents") {
+        // 2. 删升级中新放入的金手指文件与新目录（旧金手指不动）。
+        // 入口枚举失败绝不静默跳过：记入 problems 使回滚判定
+        // 失败并警告，备份保留供手动恢复。快照里有金手指而
+        // contents 已不在，同样算回滚不完整。
+        if mergeContents {
+            let contents: URL?
+            do {
+                if let atmosphere = try childURL(
+                    of: volumeURL, named: "atmosphere") {
+                    contents = try childURL(
+                        of: atmosphere, named: "contents")
+                } else {
+                    contents = nil
+                }
+            } catch {
+                problems.append(trf(
+                    "atmosphere/contents 读不到：{0}",
+                    error.localizedDescription))
+                contents = nil
+            }
+            if contents == nil,
+               !contentsSnapshot.files.isEmpty
+                || !contentsSnapshot.directories.isEmpty {
+                problems.append("atmosphere/contents")
+            }
+            if let contents {
+            // 快照条目回滚后必须仍以原类型存在：目录变文件
+            // （或文件变目录）说明原金手指已被替换/丢失，
+            // 新条目保留未删并记入 problems，绝不静默报
+            // 回滚成功。seen 记录实际见到的类型，供剪枝后
+            // 核对快照条目是否缺失（只报最上层，防刷屏）。
+            var seenDirectories: Set<String> = []
+            var seenFiles: Set<String> = []
+            var reportedMismatch: Set<String> = []
             func prune(_ url: URL, _ relative: String) {
-                let children = (try? FileManager.default
-                    .contentsOfDirectory(
-                        at: url, includingPropertiesForKeys: [.isDirectoryKey]))
-                    ?? []
-                for child in children {
+                for child in cleanupChildren(url, keys: [.isDirectoryKey]) {
                     let path = relative.isEmpty
                         ? child.lastPathComponent
                         : relative + "/" + child.lastPathComponent
-                    let isDirectory = (try? child.resourceValues(
-                        forKeys: [.isDirectoryKey]))?.isDirectory == true
+                    guard let isDirectory = try? child.resourceValues(
+                        forKeys: [.isDirectoryKey]).isDirectory else {
+                        problems.append(path)
+                        continue
+                    }
                     if isDirectory {
-                        prune(child, path)
-                        if !contentsSnapshot.directories.contains(path),
-                           ((try? FileManager.default.contentsOfDirectory(
-                               atPath: child.path)) ?? []).isEmpty {
-                            try? FileManager.default.removeItem(at: child)
+                        seenDirectories.insert(path)
+                        if contentsSnapshot.files.contains(path) {
+                            reportedMismatch.insert(path)
+                            problems.append(trf(
+                                "atmosphere/contents/{0} 原为金手指文件、现为文件夹，该文件夹已保留未删，原金手指可能已丢失",
+                                path))
+                            continue
                         }
-                    } else if !contentsSnapshot.files.contains(path) {
-                        do {
-                            try FileManager.default.removeItem(at: child)
-                        } catch {
-                            problems.append(path)
+                        prune(child, path)
+                        if !contentsSnapshot.directories.contains(path) {
+                            do {
+                                if try FileManager.default.contentsOfDirectory(
+                                    atPath: child.path).isEmpty {
+                                    try FileManager.default.removeItem(at: child)
+                                }
+                            } catch {
+                                problems.append(path)
+                            }
+                        }
+                    } else {
+                        seenFiles.insert(path)
+                        if contentsSnapshot.directories.contains(path) {
+                            reportedMismatch.insert(path)
+                            problems.append(trf(
+                                "atmosphere/contents/{0} 原为金手指文件夹、现为文件，该新文件已保留未删，原金手指可能已丢失",
+                                path))
+                        } else if !contentsSnapshot.files.contains(path) {
+                            do {
+                                try FileManager.default.removeItem(at: child)
+                            } catch {
+                                problems.append(path)
+                            }
                         }
                     }
                 }
             }
-            prune(contents, "")
+                prune(contents, "")
+                // 快照里有、剪枝时没以原类型见到的条目：
+                // 已不在或类型已变（类型已变的上面已报）。
+                // 只报最上层缺失根，子条目不逐个刷屏。
+                var missingRoots: [String] = []
+                let missing = (
+                    contentsSnapshot.directories
+                        .subtracting(seenDirectories)
+                        .union(contentsSnapshot.files
+                            .subtracting(seenFiles)))
+                    .subtracting(reportedMismatch)
+                for path in missing.sorted(by: {
+                    $0.split(separator: "/").count
+                        < $1.split(separator: "/").count
+                        || ($0.split(separator: "/").count
+                            == $1.split(separator: "/").count
+                            && $0 < $1)
+                }) where !reportedMismatch.contains(where: {
+                    path.hasPrefix($0 + "/")
+                }) && !missingRoots.contains(where: {
+                    path.hasPrefix($0 + "/")
+                }) {
+                    missingRoots.append(path)
+                }
+                for path in missingRoots.prefix(5) {
+                    problems.append(trf(
+                        "atmosphere/contents/{0} 原金手指已不在",
+                        path))
+                }
+                if missingRoots.count > 5 {
+                    problems.append(trf(
+                        "atmosphere/contents 另有 {0} 处原金手指已不在",
+                        missingRoots.count - 5))
+                }
+            }
         }
 
         // 3. 备份旧文件拷回（同名残留直接覆盖替换）
-        let backupScan = scanTree(cardRoot)
         for entry in backupScan {
             let destination = volumeURL.appendingPathComponent(
                 entry.relativePath)
@@ -381,12 +496,22 @@ enum UpgradeBackupEngine {
 
         // 4. 校验：卡上恢复范围与备份逐文件一致
         //    （路径+大小），多一个少一个都算回滚不完整。
-        let expected = enumerateTree(cardRoot)
         var restored: [String: UInt64] = [:]
-        for name in Set(backupScan.map {
+        let backupNames = Set(backupScan.map {
             $0.relativePath.split(separator: "/").first.map(String.init)
                 ?? $0.relativePath
-        }) {
+        })
+        let originalNames = Set(backupNames.map { $0.lowercased() })
+        for child in cleanupChildren(volumeURL) {
+            let name = child.lastPathComponent
+            let key = name.lowercased()
+            guard targets.contains(key), !originalNames.contains(key),
+                  !SDCardKeepHint.folderNames.contains(key),
+                  !SDCardUpgradePlan.isSystemEntry(name),
+                  !(mergeContents && key == "atmosphere") else { continue }
+            problems.append(name)
+        }
+        for name in backupNames {
             let url = volumeURL.appendingPathComponent(name)
             if name.lowercased() == "atmosphere", mergeContents {
                 // atmosphere 只比 contents 以外
@@ -434,9 +559,13 @@ enum UpgradeBackupEngine {
     }
 
     /// 枚举一棵树全部文件：相对路径 -> 大小。
-    static func enumerateTree(_ root: URL) -> [String: UInt64] {
+    /// onProgress 每枚举一项回调一次，供大目录扫描/校验
+    /// 心跳，看门狗据此区分「慢」与「卡死」。
+    static func enumerateTree(
+        _ root: URL, onProgress: () -> Void = {}) -> [String: UInt64] {
         var files: [String: UInt64] = [:]
         func walk(_ url: URL, _ relative: String) {
+            onProgress()
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(
                 atPath: url.path, isDirectory: &isDirectory) else { return }
@@ -467,34 +596,37 @@ enum UpgradeBackupEngine {
         return files
     }
 
-    private static func scanTree(_ root: URL) -> [Entry] {
+    private static func scanTree(_ root: URL) throws -> [Entry] {
         var entries: [Entry] = []
-        func walk(_ url: URL, _ relative: String) {
-            let children = (try? FileManager.default.contentsOfDirectory(
-                at: url, includingPropertiesForKeys: [.isDirectoryKey]))
-                ?? []
+        func walk(_ url: URL, _ relative: String) throws {
+            let children = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: nil)
             for child in children.sorted(by: {
                 $0.lastPathComponent < $1.lastPathComponent
             }) {
                 let path = relative.isEmpty
                     ? child.lastPathComponent
                     : relative + "/" + child.lastPathComponent
-                let isDirectory = (try? child.resourceValues(
-                    forKeys: [.isDirectoryKey]))?.isDirectory == true
-                if isDirectory {
+                let attributes = try FileManager.default.attributesOfItem(
+                    atPath: child.path)
+                guard let type = attributes[.type] as? FileAttributeType else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                if type == .typeDirectory {
                     entries.append(Entry(source: child, relativePath: path,
                                          isDirectory: true, size: 0))
-                    walk(child, path)
-                } else {
-                    let size = (try? FileManager.default.attributesOfItem(
-                        atPath: child.path))?[.size] as? NSNumber
+                    try walk(child, path)
+                } else if type == .typeRegular,
+                          let size = attributes[.size] as? NSNumber {
                     entries.append(Entry(
                         source: child, relativePath: path,
-                        isDirectory: false, size: size?.uint64Value ?? 0))
+                        isDirectory: false, size: size.uint64Value))
+                } else {
+                    throw CocoaError(.fileReadUnknown)
                 }
             }
         }
-        walk(root, "")
+        try walk(root, "")
         return entries
     }
 

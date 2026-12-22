@@ -23,9 +23,16 @@ public enum FTPReplyParser {
 
     /// 从 227 应答解析被动模式数据地址：`(192,168,1,170,19,136)`。
     public static func parsePassiveAddress(_ text: String) -> (host: String, port: UInt16)? {
-        guard let open = text.firstIndex(of: "("),
-              let close = text.firstIndex(of: ")"), open < close else { return nil }
-        let inside = text[text.index(after: open)..<close]
+        let inside: Substring
+        if let open = text.firstIndex(of: "("),
+           let close = text.firstIndex(of: ")"), open < close {
+            inside = text[text.index(after: open)..<close]
+        } else {
+            guard !text.contains("("), !text.contains(")"),
+                  let range = text.range(of: #"(?<![0-9,+-])[0-9]+(?:[ \t]*,[ \t]*[0-9]+)+(?![0-9]|[ \t]*,)"#,
+                                         options: .regularExpression) else { return nil }
+            inside = text[range]
+        }
         let parts = inside.split(separator: ",").map {
             Int($0.trimmingCharacters(in: .whitespaces))
         }

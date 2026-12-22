@@ -299,8 +299,8 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         defer { try? writer.close() }
         while true {
             if cancelState.isCancelled { throw CancellationError() }
-            let chunk = reader.readData(ofLength: 8 * 1024 * 1024)
-            if chunk.isEmpty { break }
+            guard let chunk = try reader.read(upToCount: 8 * 1024 * 1024),
+                  !chunk.isEmpty else { break }
             try writer.write(contentsOf: chunk)
         }
     }

@@ -350,16 +350,18 @@ int main(void) {
     /* ---- b. 列 SD 根目录 ---- */
     t = now_sec();
     {
+        LIBMTP_Clear_Errorstack(g_dev);
         LIBMTP_file_t *list = list_dir(ROOT_PARENT);
+        int listed = list != NULL || !LIBMTP_Get_Errorstack(g_dev);
         int n = count_list(list);
         print_entries(list, 60);
         int mtime_nonzero = 0;
         for (LIBMTP_file_t *f = list; f; f = f->next)
             if (f->modificationdate != 0) mtime_nonzero++;
         free_list(list);
-        record("b. 列 SD 根目录", n > 0, t, "根目录 %d 条，mtime 非零 %d 条%s",
-               n, mtime_nonzero, n == 0 ? "（空或出错，看错误栈）" : "");
-        if (n == 0) dump_errorstack("list_root");
+        record("b. 列 SD 根目录", listed, t, "根目录 %d 条，mtime 非零 %d 条%s",
+               n, mtime_nonzero, !listed ? "（空或出错，看错误栈）" : "");
+        if (!listed) dump_errorstack("list_root");
     }
 
     /* ---- c. 列 atmosphere/contents ---- */
@@ -369,11 +371,14 @@ int main(void) {
         record("c. 列 atmosphere/contents", 0, t, "逐层解析失败（目录不存在或列举失败）");
         dump_errorstack("resolve_contents");
     } else {
+        LIBMTP_Clear_Errorstack(g_dev);
         LIBMTP_file_t *list = list_dir(contents_id);
+        int listed = list != NULL || !LIBMTP_Get_Errorstack(g_dev);
         int n = count_list(list);
         print_entries(list, 20);
         free_list(list);
-        record("c. 列 atmosphere/contents", 1, t, "contents id=0x%08x，共 %d 条", contents_id, n);
+        record("c. 列 atmosphere/contents", listed, t, "contents id=0x%08x，共 %d 条", contents_id, n);
+        if (!listed) dump_errorstack("list_contents");
     }
 
     /* ---- d. 上传 txt 到 SD 根目录并回查 ---- */
@@ -445,7 +450,6 @@ int main(void) {
         } else {
             if (dir_state > 0) {
                 probe_dir_id = existing_id;
-                printf("  swizard-probe-dir 已存在（上次残留？）id=0x%08x，本次不删目录本身\n", probe_dir_id);
             } else {
                 char name[] = "swizard-probe-dir";
                 probe_dir_id = LIBMTP_Create_Folder(g_dev, name, ROOT_PARENT, g_sd_storage);
@@ -465,6 +469,10 @@ int main(void) {
                 inside_not_ours = 1;
                 record("e. 新建文件夹并往里上传（命门）", -1, t,
                        "列 swizard-probe-dir 失败（见错误栈），无法预检 inside.txt，跳过");
+            } else if (!probe_dir_created) {
+                inside_not_ours = 1;
+                record("e. 新建文件夹并往里上传（命门）", -1, t,
+                       "swizard-probe-dir 已存在（上次残留？）id=0x%08x，本次不删目录本身", probe_dir_id);
             } else {
                 /* 第一次：建完立即上传，不做任何刷新 */
                 probe_dir_file_id = upload_file(src_fd, "inside.txt", probe_dir_id, (uint64_t)size_v1);
@@ -648,6 +656,7 @@ int main(void) {
 
     /* ---- g. 同名覆盖：先试直接覆盖（预期被拒），再先删再发 ---- */
     t = now_sec();
+    uint32_t pending_old_id = 0, pending_direct_id = 0;
     {
         const char *content_v2 = "SWizardNeo MTP probe v2, longer content for overwrite check\n";
         long size_v2 = write_local(src_fd, content_v2);
@@ -660,11 +669,29 @@ int main(void) {
                                           ROOT_PARENT, (uint64_t)size_v2);
             char direct_note[256];
             if (direct) {
+                LIBMTP_Clear_Errorstack(g_dev);
+                LIBMTP_file_t *list = list_dir(ROOT_PARENT);
+                int listed = list && !LIBMTP_Get_Errorstack(g_dev);
+                int old_present = 0, matches = 0, verified = 0;
+                for (LIBMTP_file_t *f = list; f; f = f->next) {
+                    if (f->item_id == root_file_id && direct != root_file_id) old_present = 1;
+                    if (!f->filename || strcasecmp(f->filename, "swizard-probe.txt") != 0) continue;
+                    matches++;
+                    if (f->item_id == direct && f->filetype != LIBMTP_FILETYPE_FOLDER &&
+                        f->filesize == (uint64_t)size_v2) verified = 1;
+                }
+                free_list(list);
+                if (!listed) dump_errorstack("overwrite_direct");
+                if (!listed || old_present || matches != 1 || !verified) {
+                    pending_direct_id = direct;
+                    if (direct != root_file_id && (!listed || old_present))
+                        pending_old_id = root_file_id;
+                    root_file_id = 0;
+                    record("g. 同名覆盖（先删再发）", 0, t,
+                           "直接同名覆盖回查不符（id=0x%08x）", direct);
+                    goto rename_probe;
+                }
                 snprintf(direct_note, sizeof(direct_note), "直接同名覆盖竟然成功（id=0x%08x）", direct);
-                /* 直接覆盖可能新建对象、旧对象还在：只删本次 d 步创建的旧 id，
-                 * 绝不按名扫删同名条目（可能是用户文件）。 */
-                if (direct != root_file_id)
-                    delete_id(root_file_id, "swizard-probe.txt（同名覆盖旧对象）");
                 root_file_id = direct;
             } else {
                 snprintf(direct_note, sizeof(direct_note), "直接同名覆盖被拒（预期）：%s",
@@ -702,6 +729,7 @@ int main(void) {
         }
     }
 
+rename_probe:
     /* ---- h. rename 试探 ---- */
     t = now_sec();
     int renamed = 0;
@@ -768,6 +796,14 @@ int main(void) {
             cleaned += delete_id(probe_dir_id, "swizard-probe-dir");
         }
         /* d/g/h 的根目录文件（改名没改回时按新名删） */
+        if (pending_old_id) {
+            attempted++;
+            cleaned += delete_id(pending_old_id, "swizard-probe.txt（同名覆盖旧对象）");
+        }
+        if (pending_direct_id) {
+            attempted++;
+            cleaned += delete_id(pending_direct_id, "swizard-probe.txt");
+        }
         if (root_file_id) {
             attempted++;
             cleaned += delete_id(root_file_id, renamed ? "swizard-probe-renamed.txt" : "swizard-probe.txt");
@@ -858,5 +894,5 @@ summary:
     if (src_fd >= 0) close(src_fd);
     if (local_src) unlink(local_src);
     LIBMTP_Release_Device(g_dev);
-    return fail > 0 ? 2 : 0;
+    return fail > 0 ? 2 : (pass == MAX_STEPS ? 0 : 3);
 }
