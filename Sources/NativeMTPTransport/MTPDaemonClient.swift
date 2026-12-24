@@ -18,7 +18,7 @@ public protocol MTPFileDaemonProtocol: AnyObject, Sendable {
     /// 上传暂存/下载落点目录（守护进程只认这里的单层文件名）。
     var stagingDirectory: URL? { get }
 
-    /// 编译并提权启动守护进程（弹一次管理员密码），随后 HELLO 鉴权。
+    /// 提权启动预编译守护进程（弹一次管理员密码），随后 HELLO 鉴权。
     func start(onLog: @escaping @Sendable (String) -> Void) async throws
     func openDevice() async throws
     /// 释放设备给安装让路，进程与 socket 保留，恢复时不用再输密码。
@@ -55,7 +55,7 @@ extension MTPFileDaemonProtocol {
     }
 }
 
-/// 真实客户端：运行时编译 C 助手，osascript 一次提权启动长驻守护进程，
+/// 真实客户端：预编译 C 助手随 App 打包，osascript 一次提权启动长驻守护进程，
 /// 之后全部走 Unix socket 行协议。参数不拼进源码，只走 socket。
 public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked Sendable {
     private let lock = NSLock()
@@ -189,14 +189,16 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
             throw MTPDaemonError(code: "IO_ERROR", message: tr("创建鉴权文件失败。"))
         }
 
-        let sourceFile = base.appendingPathComponent("mtpd.c")
-        let binaryFile = base.appendingPathComponent("mtpd")
+        // 守护进程预编译打包在 App 内（Contents/Helpers/mtpd），
+        // 提权前校验包内路径与签名；不再运行时现编译，
+        // 不依赖 Homebrew / Xcode 命令行工具。
+        let helperPath: String
         do {
-            try MTPDaemonSource.source.write(to: sourceFile, atomically: true, encoding: .utf8)
+            helperPath = try MTPHelperLocator.verifiedHelperPath(named: "mtpd")
         } catch {
             try? fileManager.removeItem(at: base)
-            throw MTPDaemonError(code: "IO_ERROR",
-                                 message: trf("写入守护进程源码失败：{0}", error.localizedDescription))
+            throw MTPDaemonError(code: "LAUNCH",
+                                 message: tr(String(describing: error)))
         }
 
         lock.withLock {
@@ -207,10 +209,10 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         onLog(tr("正在请求管理员权限以启动文件管理守护进程…"))
         // 守护进程自己 double-fork + setsid 脱离，父进程立即退出；
         // osascript 环境无控制终端，nohup 会报 can't detach from console。
-        let shellCommand = "cc -O2 -o '\(binaryFile.path)' '\(sourceFile.path)' "
-            + "-I/opt/homebrew/include -L/opt/homebrew/lib -lmtp -lusb-1.0 "
-            + "&& '\(binaryFile.path)' '\(base.path)' \(getuid()) "
-            + ">>'\(base.path)/daemon.log' 2>&1 && echo SWIZARD_DAEMON_STARTED"
+        let shellCommand = "\(MTPHelperLocator.shellQuoted(helperPath)) "
+            + "\(MTPHelperLocator.shellQuoted(base.path)) \(getuid()) "
+            + ">>\(MTPHelperLocator.shellQuoted(base.path + "/daemon.log")) "
+            + "2>&1 && echo SWIZARD_DAEMON_STARTED"
         do {
             try await runPrivilegedShell(shellCommand)
         } catch {
@@ -392,7 +394,7 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
     }
 
     /// 先试同 token 重连旧守护进程（其保留 30 秒宽限，见
-    /// MTPDaemonSource 的 DISCONNECT_GRACE_MS）：成功免管理
+    /// Helpers/mtpd.c 的 DISCONNECT_GRACE_MS）：成功免管理
     /// 员密码。只有 connect 被拒/socket 已消失才证明守护
     /// 进程已死，返回 unavailable 由调用方清旧工作目录后走
     /// 全新启动；BUSY（旧命令还在收尾）、HELLO 超时/断开

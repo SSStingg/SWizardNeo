@@ -26,7 +26,6 @@ struct HekateBrowserView: View {
             }
             .padding(.leading, 12)
             .padding(.bottom, 12)
-            dialogOverlay
         }
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
                    value: state.transfer == nil)
@@ -938,12 +937,17 @@ struct HekateBrowserView: View {
     // MARK: - 居中弹窗
 
     @ViewBuilder
-    private var dialogOverlay: some View {
+    /// 弹窗由 ContentView 挂到主窗口层 overlay，居中于整个窗口，
+    /// 不在本页内容区（日志栏左侧、标题栏下方）内居中。
+    var dialogOverlay: some View {
         if state.namePrompt != nil || state.deletePrompt != nil
             || state.conflictPrompt != nil || state.replaceDirectoryPrompt != nil
             || state.cancelTransferPrompt
             || state.ejectConfirmPrompt
             || state.upgradePreview != nil
+            || state.upgradeStage != nil
+            || state.upgradeResumePrompt != nil
+            || state.upgradeInterruptionPrompt != nil
             || state.upgradeCompletedPrompt
             || state.backupCleanupPrompt {
             ZStack {
@@ -960,6 +964,7 @@ struct HekateBrowserView: View {
                     .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.namePrompt == nil)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
@@ -1007,6 +1012,12 @@ struct HekateBrowserView: View {
             } else {
                 upgradePreviewDialog(preview)
             }
+        } else if state.upgradeStage != nil {
+            upgradeProgressDialog
+        } else if let prompt = state.upgradeInterruptionPrompt {
+            upgradeInterruptionDialog(prompt)
+        } else if let prompt = state.upgradeResumePrompt {
+            upgradeResumeDialog(prompt)
         } else if state.upgradeCompletedPrompt {
             upgradeCompletedDialog
         } else if state.backupCleanupPrompt {
@@ -1202,6 +1213,119 @@ struct HekateBrowserView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
+            }
+        }
+        .padding(20)
+    }
+
+    /// 升级窗口：警示 + 6 步状态（完成绿/进行红/未开始灰）
+    /// + 总进度条。恢复续做时已完成步直接绿色。
+    private var upgradeProgressDialog: some View {
+        let stage = state.upgradeStage ?? 1
+        let titles = [
+            tr("正在传输新整合包"), tr("合并金手指"),
+            tr("备份原整合包"), tr("删除原整合包"),
+            tr("移动新整合包到根目录"), tr("清理并完成"),
+        ]
+        let stageFraction = state.transfer?.fraction ?? 0
+        let overall = min(1, (Double(stage - 1) + stageFraction) / 6)
+        return VStack(alignment: .leading, spacing: 14) {
+            Label(tr("切勿触碰数据线，不要点击任何操作"),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 16, weight: .bold))
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(1...6, id: \.self) { step in
+                    HStack(spacing: 10) {
+                        Image(systemName: step < stage
+                              ? "checkmark.circle.fill"
+                              : step == stage
+                                  ? "arrow.triangle.2.circlepath.circle.fill"
+                                  : "circle")
+                            .foregroundStyle(step < stage ? .green
+                                             : step == stage ? .red
+                                             : .gray)
+                        Text("\(step). \(titles[step - 1])")
+                            .font(.system(
+                                size: 15,
+                                weight: step == stage
+                                    ? .bold : .regular))
+                            .foregroundStyle(step < stage ? .green
+                                             : step == stage ? .red
+                                             : .gray)
+                    }
+                }
+            }
+            ProgressView(value: overall)
+                .progressViewStyle(.linear)
+                .tint(.red)
+                .scaleEffect(y: 1.8)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                if let transfer = state.transfer {
+                    Text(stage == 4 || stage == 5
+                         ? "\(transfer.sent) / \(transfer.total)"
+                         : transferDetail(transfer))
+                        .font(.system(size: 13.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack {
+                Text("\(Int(overall * 100))%")
+                    .font(.system(size: 13.5).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button(tr("取消")) {
+                    state.requestCancelTransfer()
+                }
+                .disabled(state.isUpgradeRollingBack)
+            }
+        }
+        .padding(20)
+    }
+
+    private func upgradeResumeDialog(
+        _ prompt: HekateUSBState.UpgradeResumePrompt) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text(tr("上次升级未完成"))
+                .font(.system(size: 17, weight: .semibold))
+            Text(prompt.reason
+                 ?? trf("可从第 {0} 步继续升级。", prompt.stage))
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button(tr("回滚")) {
+                    Task { await state.rollbackUpgradeResume() }
+                }
+                Spacer()
+                Button(tr("稍后")) {
+                    state.dismissUpgradeResumePrompt()
+                }
+                Button(tr("继续升级")) {
+                    Task { await state.continueUpgradeResume() }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(20)
+    }
+
+    private func upgradeInterruptionDialog(
+        _ prompt: String) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(tr("升级中断"),
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(.red)
+            Text(prompt)
+                .font(.system(size: 14))
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button(tr("知道了")) {
+                    state.upgradeInterruptionPrompt = nil
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .padding(20)

@@ -235,7 +235,7 @@ final class MTPDaemonProtocolTests: XCTestCase {
     }
 
     func testDaemonSourceContainsSocketAndNoInterpolation() {
-        let source = MTPDaemonSource.source
+        let source = Self.helperSource("mtpd.c")
         XCTAssertTrue(source.contains("AF_UNIX"))
         XCTAssertTrue(source.contains("LIBMTP_Open_Raw_Device_Uncached"))
         XCTAssertTrue(source.contains("LIBMTP_Send_File_From_File"))
@@ -244,7 +244,7 @@ final class MTPDaemonProtocolTests: XCTestCase {
     }
 
     func testDaemonSourceCancelAndWritePolicyGuards() {
-        let source = MTPDaemonSource.source
+        let source = Self.helperSource("mtpd.c")
         // 未知存储编号 fail-closed 只读
         XCTAssertTrue(source.contains("该存储编号无法识别，已按只读处理"))
         // 4 号仅 Mods & Cheats 子树可写，守护进程沿 parent 链判定
@@ -260,7 +260,7 @@ final class MTPDaemonProtocolTests: XCTestCase {
     /// 无条件清零覆盖；读线程 CANCEL 分支必须先记 target
     /// id 再置取消标志，pending 命令走 precancel。
     func testDaemonCancelRaceInitializationOrder() {
-        let source = MTPDaemonSource.source
+        let source = Self.helperSource("mtpd.c")
 
         guard let dispatch = Self.bracedBlock(
             in: source, startingAt: "static int dispatch_line") else {
@@ -348,5 +348,15 @@ final class MTPDaemonProtocolTests: XCTestCase {
             }
             cursor = range.upperBound
         }
+    }
+
+    /// 预编译助手 C 源码（Helpers/ 下，构建时编译进 App）。
+    static func helperSource(_ name: String) -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Helpers/\(name)")
+        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
 }

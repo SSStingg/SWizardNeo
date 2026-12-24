@@ -13,7 +13,7 @@ INSTALL_TO_APPLICATIONS=false
 # 版本号唯一真源是代码里的 AppVersionInfo.current（界面/更新比较同源），
 # 不再取 git tag；发版时改常量，或用 --version=x.y.z 覆盖。
 APP_VERSION="$(sed -n 's/.*static let current = "\([0-9][0-9.]*\)".*/\1/p' "$ROOT_DIR/Sources/SWizardNeo/AppUpdate.swift" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.0.3}"
+APP_VERSION="${APP_VERSION:-1.0.4}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -79,9 +79,32 @@ mkdir -p "${MACOS_DIR}" "${RESOURCES_DIR}"
 # Copy executable
 cp "${BUILD_DIR}/${APP_NAME}" "${MACOS_DIR}/${APP_NAME}"
 
+# 预编译特权助手（mtpd / mtp-install）进 Contents/Helpers：
+# 运行时不再现编译，用户机器不需要 Homebrew / Xcode 命令行工具。
+# libusb/libmtp 只在构建机上需要，dylib 由 bundle-dylibs.sh 捆进包。
+HELPERS_DIR="${CONTENTS_DIR}/Helpers"
+mkdir -p "${HELPERS_DIR}"
+BREW_PREFIX="$(brew --prefix 2>/dev/null || echo /opt/homebrew)"
+for header in libusb-1.0/libusb.h libmtp.h; do
+    if [[ ! -f "${BREW_PREFIX}/include/${header}" ]]; then
+        echo "构建机缺少 ${header}，请先 brew install libusb libmtp" >&2
+        exit 1
+    fi
+done
+for helper in mtpd mtp-install; do
+    cc -O2 -arch arm64 -mmacosx-version-min=15.0 \
+        -I"${BREW_PREFIX}/include" -L"${BREW_PREFIX}/lib" \
+        "$ROOT_DIR/Helpers/${helper}.c" -o "${HELPERS_DIR}/${helper}" \
+        -lmtp -lusb-1.0 -lpthread
+done
+
 if [[ -f "${ICON_SOURCE}" ]]; then
     cp "${ICON_SOURCE}" "${RESOURCES_DIR}/${APP_NAME}.icns"
 fi
+
+# 第三方库许可证（libusb/libmtp 为 LGPL，打包分发须附说明与全文）
+mkdir -p "${RESOURCES_DIR}/Licenses"
+cp "$ROOT_DIR"/Licenses/*.txt "${RESOURCES_DIR}/Licenses/"
 
 # 本地化资源（系统标准面板/菜单按所选语言显示）
 for lproj in "$ROOT_DIR"/Assets/*.lproj; do

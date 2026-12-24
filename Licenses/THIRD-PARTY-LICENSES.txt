@@ -1,0 +1,19 @@
+Third-party libraries bundled with SWizardNeo
+=============================================
+
+This application bundles the following unmodified dynamic libraries
+in Contents/Frameworks:
+
+- libusb (libusb-1.0) — https://libusb.info/
+  Licensed under the GNU Lesser General Public License v2.1 or later.
+  Full license text: LGPL-2.1.txt in this folder.
+  Source code: https://github.com/libusb/libusb
+
+- libmtp — https://github.com/libmtp/libmtp
+  Licensed under the GNU Lesser General Public License v2.1.
+  Full license text: LGPL-2.1.txt in this folder.
+  Source code: https://github.com/libmtp/libmtp
+
+You may replace these libraries with your own build of the same
+libraries; they are loaded from Contents/Frameworks inside the
+application bundle.

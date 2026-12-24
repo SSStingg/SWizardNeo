@@ -26,7 +26,6 @@ struct FileBrowserView: View {
             }
             .padding(.leading, 12)
             .padding(.bottom, 12)
-            dialogOverlay
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86),
                    value: state.selectedStorageID)
@@ -1201,7 +1200,9 @@ struct FileBrowserView: View {
     // MARK: - 居中弹窗（反馈在弹窗内，不用原生 prompt/confirm）
 
     @ViewBuilder
-    private var dialogOverlay: some View {
+    /// 弹窗由 ContentView 挂到主窗口层 overlay，居中于整个窗口，
+    /// 不在本页内容区（日志栏左侧、标题栏下方）内居中。
+    var dialogOverlay: some View {
         if state.namePrompt != nil || state.deletePrompt != nil
             || state.conflictPrompt != nil || state.confirmPrompt != nil
             || state.cancelTransferPrompt || state.uploadSummaryPrompt != nil {
@@ -1219,6 +1220,7 @@ struct FileBrowserView: View {
                     .shadow(color: .black.opacity(0.25), radius: 24, y: 8)
                     .transition(.scale(scale: 0.94).combined(with: .opacity))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),
                        value: state.namePrompt == nil)
             .animation(.spring(response: 0.3, dampingFraction: 0.85),

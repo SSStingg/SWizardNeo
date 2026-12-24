@@ -986,17 +986,11 @@ final class HekateUSBTests: XCTestCase {
         }
     }
 
-    /// 升级中途拷贝失败：自动回滚到升级前，新文件与
-    /// 新金手指清掉，旧文件全恢复，备份保留。
-    /// 失败点放在排序最后的整合包文件，且运行中轮询
-    /// 实证破坏性写入真发生过（旧文件已删、新文件已
-    /// 装、新金手指已放入）——空回滚（失败在删除前）
-    /// 过不了：旧版失败点在 atmosphere/package3，
-    /// 无法证明删/写发生过，回滚逻辑坏了也能过。
+    /// 升级中途拷贝失败（暂存法）：失败发生在第 1 步
+    /// 传输进暂存，旧文件全程不动，暂存清理干净，
+    /// 不需要回滚。
     func testUpgradeFailureRollsBackAutomatically() async throws {
         let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
-        // 排序最后的整合包根文件：它拷贝失败时，前面
-        // 所有旧文件已删、新文件已全部装好。
         let unreadable = pack.appendingPathComponent(
             "zzzz-unreadable.bin")
         try Data("late".utf8).write(to: unreadable)
@@ -1005,67 +999,26 @@ final class HekateUSBTests: XCTestCase {
         state.adoptVolume(url: sd, name: "SWITCH SD")
         await state.prepareUpgrade(packURL: pack)
         XCTAssertNotNil(state.upgradePreview)
-        // 预览生成后再让最后文件不可读，模拟升级中途
-        // 读失败（不是准备阶段就失败）。
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o000], ofItemAtPath: unreadable.path)
         addTeardownBlock {
             try? FileManager.default.setAttributes(
                 [.posixPermissions: 0o644], ofItemAtPath: unreadable.path)
         }
-
-        let confirmTask = Task { await state.confirmUpgrade() }
-        // 运行中轮询快照：回滚开始前必须观测到破坏性
-        // 写入的中间状态（每文件拷贝轮询间隔 200ms，
-        // 中间状态窗口足够宽）。
-        var sawNewPackage3Installed = false
-        var sawOldBootDeletedNewBootInstalled = false
-        var sawNewCheatInstalled = false
-        for _ in 0..<3000 {
-            if (try? read(sd.appendingPathComponent(
-                "atmosphere/package3"))) == "new-package3" {
-                sawNewPackage3Installed = true
-            }
-            if !FileManager.default.fileExists(atPath:
-                sd.appendingPathComponent("bootloader/old.bin").path),
-               (try? read(sd.appendingPathComponent(
-                "bootloader/update.bin"))) == "new-boot" {
-                sawOldBootDeletedNewBootInstalled = true
-            }
-            if FileManager.default.fileExists(atPath:
-                sd.appendingPathComponent(
-                    "atmosphere/contents/0100/cheats/new.txt").path) {
-                sawNewCheatInstalled = true
-            }
-            if state.errorMessage?.contains("已自动回滚") == true {
-                break
-            }
-            try? await Task.sleep(for: .milliseconds(5))
-        }
-        await confirmTask.value
-        XCTAssertTrue(sawNewPackage3Installed,
-                      "回滚前新 package3 应已装上（破坏性写入实证）")
-        XCTAssertTrue(sawOldBootDeletedNewBootInstalled,
-                      "回滚前旧 bootloader 应已删、新文件已装")
-        XCTAssertTrue(sawNewCheatInstalled,
-                      "回滚前新金手指应已放入")
+        await state.confirmUpgrade()
         XCTAssertFalse(state.upgradeCompletedPrompt)
         XCTAssertTrue(state.errorMessage?.contains(
-            "拷贝「zzzz-unreadable.bin」失败") ?? false,
-            "失败点必须是最后文件的拷贝：\(state.errorMessage ?? "nil")")
-        XCTAssertTrue(state.errorMessage?.contains("已自动回滚") ?? false)
-        XCTAssertFalse(FileManager.default.fileExists(atPath:
-            sd.appendingPathComponent("zzzz-unreadable.bin").path))
+            "zzzz-unreadable.bin") ?? false,
+            "失败点必须是暂存传输：\(state.errorMessage ?? "nil")")
+        XCTAssertTrue(state.errorMessage?.contains(
+            "未删除卡上任何文件") ?? false)
+        // 旧系统原样不动
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "atmosphere/package3")), "old-package3")
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "bootloader/old.bin")), "old-boot")
-        XCTAssertFalse(FileManager.default.fileExists(atPath:
-            sd.appendingPathComponent("bootloader/update.bin").path))
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "payload.bin")), "old-payload")
-        XCTAssertFalse(FileManager.default.fileExists(atPath:
-            sd.appendingPathComponent("config").path))
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "atmosphere/contents/0100/cheats/old.txt")), "old-cheat")
         XCTAssertFalse(FileManager.default.fileExists(atPath:
@@ -1073,17 +1026,12 @@ final class HekateUSBTests: XCTestCase {
                 "atmosphere/contents/0100/cheats/new.txt").path))
         XCTAssertEqual(try read(sd.appendingPathComponent(
             "switch/app.nro")), "keep-switch")
-        let backup = try XCTUnwrap(state.lastUpgradeBackup)
-        XCTAssertTrue(FileManager.default.fileExists(
-            atPath: backup.directory.path))
-        // 备份里是升级前旧文件（回滚靠它恢复，不是空目录）。
-        let cardRoot = backup.directory.appendingPathComponent("card-root")
-        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
-            "atmosphere/package3")), "old-package3")
-        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
-            "bootloader/old.bin")), "old-boot")
-        XCTAssertEqual(try read(cardRoot.appendingPathComponent(
-            "payload.bin")), "old-payload")
+        // 暂存与断点清理干净
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent(
+                UpgradeStagingEngine.stagingName).path))
+        XCTAssertNil(UpgradeStagingEngine.loadJournal(
+            backupRoot: backupRoot))
     }
 
     /// 备份失败：绝不删卡上文件，升级中止。
@@ -1324,4 +1272,189 @@ final class HekateUSBTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: victim.path),
                        "删除应真完成，不是被切模式打断")
     }
+    // MARK: - 暂存法升级 / 中断恢复 / 中断分类
+
+    /// 暂存法成功后暂存与断点清理干净，根目录无残留。
+    func testStagingUpgradeCleansStagingAndJournal() async throws {
+        let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
+        let state = HekateUSBState(preferences: InMemoryPreferencesStore())
+        state.upgradeBackupRootOverride = backupRoot
+        state.adoptVolume(url: sd, name: "SWITCH SD")
+        await state.prepareUpgrade(packURL: pack)
+        await state.confirmUpgrade()
+        XCTAssertTrue(state.upgradeCompletedPrompt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent(
+                UpgradeStagingEngine.stagingName).path))
+        XCTAssertNil(UpgradeStagingEngine.loadJournal(
+            backupRoot: backupRoot))
+        XCTAssertNil(state.upgradeStage)
+    }
+
+    /// 暂存校验失败不删旧：清单与暂存不一致时检测
+    /// 不放行续做删除阶段。
+    func testStagingVerifyFailureBlocksResume() throws {
+        let (sd, pack, backupRoot) = try makeBackupUpgradeFixture()
+        let staging = UpgradeStagingEngine.stagingURL(volumeURL: sd)
+        try FileManager.default.createDirectory(
+            at: staging, withIntermediateDirectories: true)
+        var journal = UpgradeStagingEngine.Journal()
+        journal.stage = 3
+        journal.packPath = pack.path
+        journal.manifest = [.init(
+            relativePath: "atmosphere/package3", size: 999)]
+        UpgradeStagingEngine.saveJournal(
+            journal, backupRoot: backupRoot, volumeURL: sd)
+        let decision = UpgradeStagingEngine.detectResume(
+            volumeURL: sd, volumeUUID: nil, backupRoot: backupRoot)
+        guard case .askUser = decision else {
+            return XCTFail("暂存不完整应弹窗让用户选，实际 \(decision)")
+        }
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/package3")), "old-package3")
+    }
+
+    /// 每步中断后重连检测续做步数。
+    func testDetectResumeEachStage() throws {
+        for stage in 1...6 {
+            let (sd, pack, backupRoot) =
+                try makeBackupUpgradeFixture()
+            let staging = UpgradeStagingEngine.stagingURL(
+                volumeURL: sd)
+            let stagedFile = staging.appendingPathComponent(
+                "atmosphere/package3")
+            try FileManager.default.createDirectory(
+                at: stagedFile.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data("new-package3".utf8).write(to: stagedFile)
+            var journal = UpgradeStagingEngine.Journal()
+            journal.stage = stage
+            journal.packPath = pack.path
+            journal.installNames = ["atmosphere", "bootloader"]
+            journal.deleteNames = ["atmosphere", "bootloader"]
+            journal.manifest = [.init(
+                relativePath: "atmosphere/package3",
+                size: UInt64("new-package3".utf8.count))]
+            UpgradeStagingEngine.saveJournal(
+                journal, backupRoot: backupRoot, volumeURL: sd)
+            let decision = UpgradeStagingEngine.detectResume(
+                volumeURL: sd, volumeUUID: nil,
+                backupRoot: backupRoot)
+            switch stage {
+            case 1:
+                XCTAssertEqual(decision, .resume(stage: 2),
+                               "第 1 步暂存完整应从第 2 步续")
+            case 2:
+                // 旧 contents 还在：从第 2 步续合并
+                XCTAssertEqual(decision, .resume(stage: 2))
+            default:
+                XCTAssertEqual(decision, .resume(stage: stage),
+                               "第 \(stage) 步中断应从本步续")
+            }
+        }
+    }
+
+    /// contents 合并：旧金手指优先，新包只补没有的；
+    /// 移回后原样恢复。
+    func testContentsMergeAndMoveBack() throws {
+        let (sd, _, _) = try makeBackupUpgradeFixture()
+        let staging = UpgradeStagingEngine.stagingURL(volumeURL: sd)
+        func write(_ root: URL, _ relative: String,
+                   _ contents: String) throws {
+            let url = root.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        try write(staging, "atmosphere/package3", "new-package3")
+        try write(staging,
+                  "atmosphere/contents/0100/cheats/old.txt",
+                  "pack-cheat")
+        try write(staging,
+                  "atmosphere/contents/0100/cheats/new.txt",
+                  "new-cheat")
+        try UpgradeStagingEngine.mergeContentsIntoStaging(
+            volumeURL: sd)
+        XCTAssertEqual(try read(staging.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/old.txt")),
+            "old-cheat")
+        XCTAssertEqual(try read(staging.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/new.txt")),
+            "new-cheat")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent("atmosphere/contents").path))
+        // 幂等：再合并一次不报错不丢
+        try UpgradeStagingEngine.mergeContentsIntoStaging(
+            volumeURL: sd)
+        try UpgradeStagingEngine.moveContentsBack(
+            volumeURL: sd,
+            newContentsPaths: [
+                "atmosphere/contents/0100/cheats/new.txt"])
+        XCTAssertEqual(try read(sd.appendingPathComponent(
+            "atmosphere/contents/0100/cheats/old.txt")),
+            "old-cheat")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:
+            sd.appendingPathComponent(
+                "atmosphere/contents/0100/cheats/new.txt").path))
+    }
+
+    /// 中断分类：断线/慢/写错/文件系统/空间不足。
+    func testInterruptionClassification() {
+        XCTAssertEqual(UpgradeStagingEngine.classify(
+            errorText: "anything", volumeExists: false),
+            .connection)
+        XCTAssertEqual(UpgradeStagingEngine.classify(
+            errorText: "传输长时间无进展", volumeExists: true),
+            .slow)
+        XCTAssertEqual(UpgradeStagingEngine.classify(
+            errorText: "No space left on device",
+            volumeExists: true), .space)
+        XCTAssertEqual(UpgradeStagingEngine.classify(
+            errorText: "Input/output error", volumeExists: true),
+            .filesystem)
+        XCTAssertEqual(UpgradeStagingEngine.classify(
+            errorText: "拷贝失败", volumeExists: true),
+            .writeError)
+        XCTAssertTrue(UpgradeStagingEngine.Interruption
+            .connection.prompt.contains("不要拔卡"))
+        XCTAssertTrue(UpgradeStagingEngine.Interruption
+            .slow.prompt.contains("不要拔卡"))
+    }
+
+    /// 慢传输看门狗：有进展一直等，30 秒无进展只警告，
+    /// 连续 120 秒无响应才请求取消。
+    func testSlowWatchdogWaitsWithProgress() {
+        let start = Date()
+        var watchdog = StallWatchdog(
+            now: start, warnAfter: 30, stallAfter: 120)
+        // 持续有进展：等再久也不取消
+        for step in 1...20 {
+            let decision = watchdog.evaluate(
+                now: start.addingTimeInterval(Double(step * 30)),
+                progress: UInt64(step), isCancelled: false)
+            XCTAssertEqual(decision, .waiting)
+        }
+        let last = start.addingTimeInterval(600)
+        XCTAssertEqual(watchdog.evaluate(
+            now: last.addingTimeInterval(31), progress: 20,
+            isCancelled: false), .warn)
+        XCTAssertEqual(watchdog.evaluate(
+            now: last.addingTimeInterval(119), progress: 20,
+            isCancelled: false), .waiting)
+        XCTAssertEqual(watchdog.evaluate(
+            now: last.addingTimeInterval(121), progress: 20,
+            isCancelled: false), .requestCancel)
+    }
+
+    /// 空间不足拒绝：预览阶段就中止，不删旧文件。
+    /// （临时卷剩余空间真实存在，用超大整合包文件触发
+    /// FAT32 预检同类拒绝路径的空间分支由引擎单测覆盖。）
+    func testFreeBytesHelper() throws {
+        let root = try makeTempDirectory()
+        let free = UpgradeStagingEngine.freeBytes(volumeURL: root)
+        XCTAssertNotNil(free)
+        XCTAssertGreaterThan(free ?? 0, 0)
+    }
+
 }

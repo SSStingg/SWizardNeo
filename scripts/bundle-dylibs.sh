@@ -1,11 +1,13 @@
 #!/bin/bash
 # 把 Homebrew 的 libusb/libmtp 动态库捆进 .app，避免未装 Homebrew 的机器
-# 打开应用时报「无法打开」（上游 issue #1）。
+# 打开应用时报「无法打开」（上游 issue #1）。主程序与预编译特权助手
+# （Contents/Helpers/mtpd、mtp-install）一并扫描、改引用、加 rpath、签名。
 # 用法：scripts/bundle-dylibs.sh <SWizardNeo.app 路径>
 set -euo pipefail
 
 APP_DIR="${1:?用法：bundle-dylibs.sh <SWizardNeo.app 路径>}"
 EXE="$APP_DIR/Contents/MacOS/SWizardNeo"
+HELPERS_DIR="$APP_DIR/Contents/Helpers"
 FRAMEWORKS_DIR="$APP_DIR/Contents/Frameworks"
 mkdir -p "$FRAMEWORKS_DIR"
 
@@ -71,6 +73,9 @@ bundle_dep() {
 }
 
 queue=("$EXE")
+for helper in "$HELPERS_DIR"/*; do
+    [[ -f "$helper" ]] && queue+=("$helper")
+done
 queue_index=0
 while [[ $queue_index -lt ${#queue[@]} ]]; do
     current="${queue[$queue_index]}"
@@ -142,10 +147,33 @@ rewrite_refs() {
 }
 
 rewrite_refs "$EXE"
+for helper in "$HELPERS_DIR"/*; do
+    [[ -f "$helper" ]] || continue
+    rewrite_refs "$helper"
+    # 助手在 Contents/Helpers，库在 Contents/Frameworks；
+    # @executable_path 兜底助手与库同目录的布局。
+    for rpath in "@executable_path/../Frameworks" "@executable_path"; do
+        if ! otool -l "$helper" | grep -qF "path $rpath "; then
+            install_name_tool -add_rpath "$rpath" "$helper"
+        fi
+    done
+done
 for lib in "$FRAMEWORKS_DIR"/*.dylib; do
     [[ -e "$lib" ]] || continue
     install_name_tool -id "@rpath/$(basename "$lib")" "$lib"
     rewrite_refs "$lib"
+    # Homebrew 库按构建机系统版本打 minos（如 macOS 27），
+    # 直接打包会让旧系统用户 dyld 拒绝加载。libusb/libmtp
+    # 只用老 POSIX/IOKit 接口，把 minos 降到与主程序一致
+    # 的 15.0；降完逐个核对，核对不过构建直接失败。
+    xcrun vtool -set-build-version macos 15.0 15.0 \
+        -replace -output "$lib.vtool" "$lib"
+    mv "$lib.vtool" "$lib"
+    minos="$(otool -l "$lib" | awk '/LC_BUILD_VERSION/{f=1} f && /minos/{print $2; exit}')"
+    if [[ "$minos" != "15.0" ]]; then
+        echo "动态库 minos 降版失败：$lib minos=$minos" >&2
+        exit 1
+    fi
 done
 
 if ! otool -l "$EXE" | grep -q "@executable_path/../Frameworks"; then
@@ -157,7 +185,14 @@ for lib in "$FRAMEWORKS_DIR"/*.dylib; do
     [[ -e "$lib" ]] || continue
     codesign --force --sign - "$lib"
 done
+for helper in "$HELPERS_DIR"/*; do
+    [[ -f "$helper" ]] || continue
+    codesign --force --sign - "$helper"
+done
 codesign --force --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 echo "已捆绑动态库："
 ls "$FRAMEWORKS_DIR"
+echo "已打包特权助手："
+ls "$HELPERS_DIR"

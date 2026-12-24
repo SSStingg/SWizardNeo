@@ -74,7 +74,7 @@ English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français �
 
 ## Build & install
 
-Requires macOS 15 or later (Apple Silicon), Xcode, and Homebrew dependencies.
+Requires macOS 15 or later (Apple Silicon). The downloaded app needs no Homebrew or other dependencies — MTP libraries are bundled. Building from source requires Xcode and Homebrew dependencies.
 
 Clone the repository, install the dependencies, then build:
 
@@ -120,6 +120,16 @@ The script builds the app, installs it to `/Applications`, and launches it.
   ```
 - **Installing to `/Applications` fails** — quit the running SWizardNeo first and build from an admin account. Do not use `sudo ./Build-SWizardNeo.command` (root-owned build files break later builds).
 - **FTP cannot connect and no permission prompt appeared** — allow it manually: System Settings → Privacy & Security → Local Network → enable SWizardNeo.
+
+## Changelog
+
+### v1.0.4
+
+- MTP works out of the box: helpers are prebuilt and libusb/libmtp are bundled, no Homebrew needed.
+- One-click Atmosphere upgrade rebuilt around a staging folder: new pack is copied and verified on the card before anything old is removed, with a 6-step progress window.
+- Interrupted upgrades can resume after reconnecting the cable; interruption prompts explain the likely cause, and slow cards are waited on instead of timed out.
+- Upgrade dialogs are centered in the main window.
+
 
 ## Credits
 

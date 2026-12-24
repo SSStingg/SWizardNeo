@@ -1,13 +1,7 @@
-import Foundation
-
-/// MTP 文件管理守护进程的 C 源码，运行时编译（与安装助手同一机制）。
-/// 一切参数走 Unix socket 行协议，不拼进源码，避免文件名注入。
-public enum MTPDaemonSource {
-    public static let source = #"""
 /*
  * SWizardNeo MTP 文件管理守护进程（特权助手）
  *
- * 由 SWizardNeo 在运行时编译，经 osascript 一次提权以 root 启动，
+ * 随 SWizardNeo.app 预编译打包（Contents/Helpers/mtpd），经 osascript 一次提权以 root 启动，
  * 通过 Unix socket 与应用通信（一行一条命令，字符串字段 base64）。
  * 驱动分离与 Uncached 打开沿用安装路径的已验证做法：
  * libusb 分离内核驱动 -> LIBMTP_Open_Raw_Device_Uncached。
@@ -2624,6 +2618,4 @@ int main(int argc, char *argv[]) {
         }
         probe_device_gone(0);
     }
-}
-"""#
 }

@@ -5,7 +5,7 @@ protocol AppVersionProviding {
 }
 
 /// 版本号只认 Info.plist（构建脚本写入，与 AppVersionInfo.current 同源）；
-/// 无 bundle 信息时（如 swift run）回退到代码内唯一真源 1.0.3，
+/// 无 bundle 信息时（如 swift run）回退到代码内唯一真源 1.0.4，
 /// 不再从 git tag 推版本号，避免界面冒出与发布不一致的版本。
 struct BundleAppVersionProvider: AppVersionProviding {
     private let infoDictionaryProvider: () -> [String: Any]?

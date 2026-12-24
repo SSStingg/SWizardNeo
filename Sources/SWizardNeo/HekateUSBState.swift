@@ -306,6 +306,7 @@ final class HekateUSBState {
 
         /// 瞬时速度（指数平滑），与平均速度同一口径四模式统一。
         var instantBytesPerSecond: Double = 0
+        var lastProgressAt: Date = Date()
         private var lastSampleSent: UInt64 = 0
         private var lastSampleAt: Date = Date()
 
@@ -317,6 +318,7 @@ final class HekateUSBState {
         }
 
         mutating func noteSent(_ newSent: UInt64, at now: Date = Date()) {
+            if newSent != sent { lastProgressAt = now }
             sent = newSent
             let dt = now.timeIntervalSince(lastSampleAt)
             guard dt >= 0.25 else { return }
@@ -430,6 +432,22 @@ final class HekateUSBState {
     /// 回滚中取消无效，必须等回滚完成。
     private(set) var isUpgradeExecuting = false
     private(set) var isUpgradeRollingBack = false
+    /// 升级窗口当前步（1-6），nil 不显示升级窗口。
+    private(set) var upgradeStage: Int?
+    /// 重连检测到未完成升级：弹窗让用户选继续或回滚。
+    struct UpgradeResumePrompt: Equatable, Sendable {
+        var stage: Int
+        var reason: String?
+        var packName: String
+    }
+    var upgradeResumePrompt: UpgradeResumePrompt?
+    /// 中断提示弹窗（原因分类，简洁文案）。
+    var upgradeInterruptionPrompt: String?
+    /// 30 秒无进展时升级窗口显示的慢提示（仍在等待）。
+    private(set) var upgradeSlowHint = false
+    private var pendingResumeJournal: UpgradeStagingEngine.Journal?
+    private var pendingResumeStage = 1
+    private var resumeCheckedVolumePath: String?
     /// 测试注入备份根目录；nil 用默认 Application Support。
     var upgradeBackupRootOverride: URL?
     private var pendingUpgradeJobs: [CopyJob] = []
@@ -774,10 +792,12 @@ final class HekateUSBState {
                 errorMessage = nil
                 logHandler(trf("[Hekate USB] 已检测到 SD 卡卷「{0}」，可直接管理文件。", found.name), .info)
                 refresh()
+                checkUpgradeResume()
             }
         } else if volume != nil {
             logHandler(tr("[Hekate USB] SD 卡卷已消失（已弹出或断开）。"), .warning)
             clearPendingPrompts()
+            resumeCheckedVolumePath = nil
             volume = nil
             currentURL = nil
             items = []
@@ -811,6 +831,161 @@ final class HekateUSBState {
         backStack = []
         forwardStack = []
         updateNavFlags()
+        refresh()
+        checkUpgradeResume()
+    }
+
+    /// 重连自动检测未完成升级：判断出续做步数或状态
+    /// 对不上时弹窗，用户选继续升级或回滚，不瞎猜。
+    func checkUpgradeResume() {
+        guard let volume, transfer == nil, !isUpgradeExecuting,
+              upgradeResumePrompt == nil else { return }
+        if resumeCheckedVolumePath == volume.url.path { return }
+        resumeCheckedVolumePath = volume.url.path
+        let backupRoot = upgradeBackupRootOverride
+            ?? UpgradeBackupEngine.defaultBackupRoot()
+        let volumeURL = volume.url
+        let volumeUUID = volume.volumeUUID
+        Task { [weak self] in
+            let decision = await Self.runBlocking {
+                UpgradeStagingEngine.detectResume(
+                    volumeURL: volumeURL, volumeUUID: volumeUUID,
+                    backupRoot: backupRoot)
+            }
+            guard let self, self.volume?.url == volumeURL,
+                  self.transfer == nil, !self.isUpgradeExecuting
+            else { return }
+            switch decision {
+            case .none:
+                break
+            case .resume(let stage):
+                let journal = UpgradeStagingEngine.loadMarker(
+                    volumeURL: volumeURL)
+                    ?? UpgradeStagingEngine.loadJournal(
+                        backupRoot: backupRoot)
+                guard let journal else { return }
+                self.pendingResumeJournal = journal
+                self.pendingResumeStage = stage
+                self.upgradeResumePrompt = UpgradeResumePrompt(
+                    stage: stage, reason: nil,
+                    packName: journal.packName)
+                self.logHandler(trf(
+                    "[Hekate USB] 检测到上次升级中断，可从第 {0} 步继续。",
+                    stage), .warning)
+            case .askUser(let reason):
+                let journal = UpgradeStagingEngine.loadMarker(
+                    volumeURL: volumeURL)
+                    ?? UpgradeStagingEngine.loadJournal(
+                        backupRoot: backupRoot)
+                self.pendingResumeJournal = journal
+                self.pendingResumeStage = journal?.stage ?? 1
+                self.upgradeResumePrompt = UpgradeResumePrompt(
+                    stage: journal?.stage ?? 1, reason: reason,
+                    packName: journal?.packName ?? "")
+                self.logHandler(trf(
+                    "[Hekate USB] 检测到上次升级未完成：{0}", reason),
+                    .warning)
+            }
+        }
+    }
+
+    func dismissUpgradeResumePrompt() {
+        upgradeResumePrompt = nil
+    }
+
+    /// 继续未完成升级：按检测步数续做，已完成步在
+    /// 升级窗口直接显示绿色。
+    func continueUpgradeResume() async {
+        guard let journal = pendingResumeJournal,
+              let volume else { return }
+        upgradeResumePrompt = nil
+        pendingResumeJournal = nil
+        resumeCheckedVolumePath = nil
+        var plan = SDCardUpgradePlan()
+        plan.installNames = journal.installNames
+        plan.deleteNames = journal.deleteNames
+        plan.keepNames = journal.keepNames
+        plan.mergeContents = journal.mergeContents
+        let preview = UpgradePreview(
+            packURL: URL(fileURLWithPath: journal.packPath),
+            volumeURL: volume.url, volumeUUID: volume.volumeUUID,
+            plan: plan,
+            installFileCount: journal.manifest.count,
+            installBytes: journal.manifest.reduce(0) { $0 + $1.size },
+            skippedContentsCount: journal.skippedContentsCount,
+            backupFileCount: journal.backupFileCount,
+            backupBytes: journal.backupBytes,
+            writeEpoch: writeEpoch)
+        await executeUpgrade(preview, resumeJournal: journal,
+                             resumeStage: pendingResumeStage)
+    }
+
+    /// 回滚未完成升级：contents 移回、删暂存；已删旧
+    /// 文件时靠 Mac 备份恢复。
+    func rollbackUpgradeResume() async {
+        guard let journal = pendingResumeJournal,
+              let volume else { return }
+        upgradeResumePrompt = nil
+        pendingResumeJournal = nil
+        resumeCheckedVolumePath = nil
+        let volumeURL = volume.url
+        let backupRoot = upgradeBackupRootOverride
+            ?? UpgradeBackupEngine.defaultBackupRoot()
+        transfer = TransferState(
+            title: tr("一键升级：正在自动回滚…"),
+            sent: 0, total: 0, startedAt: Date())
+        isUpgradeExecuting = true
+        isUpgradeRollingBack = true
+        let result = await Self.runBlocking { () -> String? in
+            do {
+                if journal.stage >= 4,
+                   let backupPath = journal.backupDirectory {
+                    // 已删旧：先把 contents 归位到根目录，
+                    // 再靠备份恢复旧文件。
+                    try UpgradeStagingEngine.moveContentsBack(
+                        volumeURL: volumeURL,
+                        newContentsPaths: journal.newContentsPaths)
+                    let backup = UpgradeBackupInfo(
+                        directory: URL(fileURLWithPath: backupPath),
+                        fileCount: journal.backupFileCount,
+                        bytes: journal.backupBytes)
+                    var snapshot = UpgradeBackupEngine.ContentsSnapshot()
+                    snapshot.files = Set(journal.contentsFiles)
+                    snapshot.directories = Set(
+                        journal.contentsDirectories)
+                    try UpgradeBackupEngine.performRollback(
+                        backup: backup, volumeURL: volumeURL,
+                        installNames: journal.installNames,
+                        deleteNames: journal.deleteNames,
+                        mergeContents: journal.mergeContents,
+                        contentsSnapshot: snapshot) { _ in }
+                } else {
+                    try UpgradeStagingEngine.moveContentsBack(
+                        volumeURL: volumeURL,
+                        newContentsPaths: journal.newContentsPaths)
+                }
+                try? FileManager.default.removeItem(
+                    at: UpgradeStagingEngine.stagingURL(
+                        volumeURL: volumeURL))
+                UpgradeStagingEngine.syncVolume(volumeURL)
+                UpgradeStagingEngine.clearJournal(
+                    backupRoot: backupRoot)
+                return nil
+            } catch let error as UpgradeBackupEngine.BackupError {
+                return error.text
+            } catch {
+                return error.localizedDescription
+            }
+        }
+        isUpgradeExecuting = false
+        isUpgradeRollingBack = false
+        transfer = nil
+        if let result {
+            errorMessage = trf("自动回滚失败：{0}", result)
+            logHandler("[Hekate USB] \(errorMessage ?? "")", .error)
+        } else {
+            logHandler(tr("[Hekate USB] 已回滚到升级前状态。"), .info)
+        }
         refresh()
     }
 
@@ -1789,6 +1964,26 @@ final class HekateUSBState {
             logHandler(trf("[Hekate USB] 一键升级中止：{0}", errorMessage ?? ""), .error)
             return
         }
+        if FileManager.default.fileExists(atPath:
+            UpgradeStagingEngine.stagingURL(volumeURL: volume.url).path) {
+            resumeCheckedVolumePath = nil
+            checkUpgradeResume()
+            errorMessage = tr("检测到上次升级未完成，请先选择继续升级或回滚。")
+                + discardedNote
+            logHandler(tr("[Hekate USB] 一键升级中止：卡上有未完成升级的暂存。"),
+                       .warning)
+            return
+        }
+        if let free = UpgradeStagingEngine.freeBytes(
+            volumeURL: volume.url),
+           free < preview.installBytes + 67_108_864 {
+            errorMessage = trf(
+                "SD 卡空间不足，暂存新整合包需要 {0}，升级已中止，未删除卡上任何文件。",
+                Self.formatBytes(preview.installBytes)) + discardedNote
+            logHandler(trf("[Hekate USB] 一键升级中止：{0}",
+                           errorMessage ?? ""), .error)
+            return
+        }
         preview.volumeUUID = volume.volumeUUID
         preview.writeEpoch = writeEpoch
         pendingUpgradeJobs = result.jobs
@@ -2154,42 +2349,32 @@ final class HekateUSBState {
         }
     }
 
-    /// 执行一键升级：自动备份旧文件到 Mac 并校验 → 删旧
-    /// （保留三文件夹，atmosphere 只删 contents 以外）→
-    /// 建目录 → 放入新文件。备份失败绝不删卡上文件；
-    /// 删除开始后任何失败/取消自动回滚到升级前状态。
-    private func executeUpgrade(_ preview: UpgradePreview) async {
-        let jobs = pendingUpgradeJobs
-        let directories = pendingUpgradeDirectories
-        let deleteURLs = pendingUpgradeDeleteURLs
-        guard preview.writeEpoch == writeEpoch else {
-            pendingUpgradeJobs = []
-            pendingUpgradeDirectories = []
-            pendingUpgradeDeleteURLs = []
-            errorMessage = tr("一键升级预览已作废：SD 卡文件已被其他写操作改动，请重新选择整合包。")
-            logHandler(tr("[Hekate USB] 一键升级中止：预览写纪元对不上，未删任何文件。"), .error)
-            return
-        }
+    /// 执行一键升级（暂存法，PAPA 设计）：
+    /// 1 新整合包拷进卡上暂存并校验 2 金手指合并进暂存
+    /// 3 旧文件备份到 Mac 并校验 4 删除旧文件
+    /// 5 暂存移到根目录 6 清理并完成。
+    /// 每步幂等、断点双记（Mac + 卡上标记），中断重连
+    /// 自动检测续做步数；删旧前失败清暂存旧系统不动，
+    /// 删旧后失败靠备份自动回滚。
+    private func executeUpgrade(
+        _ previewInput: UpgradePreview,
+        resumeJournal: UpgradeStagingEngine.Journal? = nil,
+        resumeStage: Int = 1) async {
+        var preview = previewInput
+        var jobs = pendingUpgradeJobs
+        var directories = pendingUpgradeDirectories
+        var deleteURLs = pendingUpgradeDeleteURLs
+        pendingUpgradeJobs = []
+        pendingUpgradeDirectories = []
+        pendingUpgradeDeleteURLs = []
         guard let volume, volume.url == preview.volumeURL,
-              preview.volumeUUID == nil || volume.volumeUUID == preview.volumeUUID else {
-            // 卷已变：清单指向旧卡，必须清掉防误用。
-            pendingUpgradeJobs = []
-            pendingUpgradeDirectories = []
-            pendingUpgradeDeleteURLs = []
+              preview.volumeUUID == nil
+                || volume.volumeUUID == preview.volumeUUID else {
             errorMessage = tr("SD 卡卷已变化，已取消一键升级，未删任何文件。")
             logHandler(tr("[Hekate USB] 一键升级中止：SD 卡卷已变化。"), .error)
             return
         }
         guard transfer == nil, !isEjecting, writeInFlight == 0 else {
-            // 忙时不保留预览：忙的这段时间卡上文件会被传输/
-            // 后台 worker 改动，保留的删除/放入清单随即变陈旧，
-            // 忙完直接确认可能删掉新文件或漏删旧文件。预览与
-            // 清单一并作废，忙完重新选整合包生成新预览。
-            // writeInFlight > 0 多为上次升级/拷贝超时后后台
-            // worker 还在删旧树，此时执行会与它同树并发。
-            pendingUpgradeJobs = []
-            pendingUpgradeDirectories = []
-            pendingUpgradeDeleteURLs = []
             let reason = isEjecting
                 ? tr("正在弹出 SD 卡，不能一键升级。")
                 : transfer != nil
@@ -2197,12 +2382,26 @@ final class HekateUSBState {
                     : tr("上一个写操作还没收尾，后台仍在处理 SD 卡文件，等它结束后再试，不要拔卡。")
             errorMessage = reason
                 + tr("一键升级预览已作废，忙完后请重新选择整合包。")
-            logHandler(trf("[Hekate USB] 一键升级已取消：{0}", errorMessage ?? ""), .warning)
+            logHandler(trf("[Hekate USB] 一键升级已取消：{0}",
+                           errorMessage ?? ""), .warning)
             return
         }
-        pendingUpgradeJobs = []
-        pendingUpgradeDirectories = []
-        pendingUpgradeDeleteURLs = []
+        let volumeURL = volume.url
+        let stagingURL = UpgradeStagingEngine.stagingURL(
+            volumeURL: volumeURL)
+        let backupRoot = upgradeBackupRootOverride
+            ?? UpgradeBackupEngine.defaultBackupRoot()
+        // 全新升级但卡上已有暂存残留：先走重连检测弹窗，
+        // 不直接覆盖残留。
+        if resumeJournal == nil,
+           FileManager.default.fileExists(atPath: stagingURL.path) {
+            resumeCheckedVolumePath = nil
+            checkUpgradeResume()
+            errorMessage = tr("检测到上次升级未完成，请先选择继续升级或回滚。")
+            logHandler(tr("[Hekate USB] 一键升级中止：卡上有未完成升级的暂存。"),
+                       .warning)
+            return
+        }
         errorMessage = nil
         upgradeCompletedPrompt = false
         selection = []
@@ -2217,14 +2416,12 @@ final class HekateUSBState {
         defer {
             isUpgradeExecuting = false
             isUpgradeRollingBack = false
+            upgradeStage = nil
         }
         let cancelFlag = TransferCancelFlag()
         activeCancelFlag = cancelFlag
         cancelRequested = false
         isCancellingTransfer = false
-        transfer = TransferState(
-            title: tr("一键升级：正在自动备份旧文件…"),
-            sent: 0, total: preview.backupBytes, startedAt: Date())
         func isCurrent() -> Bool { generation == transferGeneration }
         func finish(_ message: String?, level: LogLevel,
                     completed: Bool = false) {
@@ -2235,6 +2432,7 @@ final class HekateUSBState {
                 pendingBackupCleanupAfterEject = lastUpgradeBackup != nil
             }
             transfer = nil
+            upgradeStage = nil
             isCancellingTransfer = false
             cancelRequested = false
             activeCancelFlag = nil
@@ -2244,152 +2442,521 @@ final class HekateUSBState {
                 logBox.log("[Hekate USB] \(message)", level)
             }
         }
-        logHandler(trf("[Hekate USB] 开始一键升级：删除 {0} 项旧条目，放入 {1} 个新文件，保留 {2}。", deleteURLs.count, jobs.count, preview.plan.keepNames.joined(separator: "、")), .info)
-
-        let volumeURL = volume.url
+        // 续做第 1 步：重新收集整合包清单。
+        if resumeJournal != nil, resumeStage == 1 {
+            let resumePackURL = preview.packURL
+            let result = await Self.runBlocking {
+                Self.collectUpgrade(packURL: resumePackURL,
+                                    volumeURL: volumeURL,
+                                    cancelFlag: cancelFlag)
+            }
+            guard isCurrent() else { return }
+            if let error = result.error {
+                finish(error, level: .error)
+                return
+            }
+            guard let recollected = result.preview else {
+                finish(tr("整合包检查失败，未做任何改动。"), level: .error)
+                return
+            }
+            preview = recollected
+            preview.volumeUUID = volume.volumeUUID
+            jobs = result.jobs
+            directories = result.directories
+            deleteURLs = result.deleteURLs
+        }
+        if resumeJournal != nil, resumeStage > 1 {
+            // 续做后续步：删除清单按记录重建。
+            deleteURLs = preview.plan.deleteNames.map {
+                volumeURL.appendingPathComponent($0)
+            }.filter {
+                FileManager.default.fileExists(atPath: $0.path)
+            }
+        }
         let mergeContents = preview.plan.mergeContents
-        // 金手指清单枚举带超时：慢速卡上阻塞枚举不许无限等，
-        // 超时在删任何文件前中止（后台只读枚举自行跑完无害）。
-        let snapshotOrNil = await Self.raceBlocking(seconds: 30) {
-            UpgradeBackupEngine.contentsSnapshot(volumeURL: volumeURL)
+        // 清单（相对卡根路径）：暂存校验与断点记录共用。
+        func relativePath(of url: URL) -> String {
+            let root = Self.canonicalPath(volumeURL)
+            let path = Self.canonicalPath(url)
+            return path.hasPrefix(root + "/")
+                ? String(path.dropFirst(root.count + 1))
+                : url.lastPathComponent
         }
-        guard isCurrent() else { return }
-        guard let contentsSnapshot = snapshotOrNil else {
-            finish(tr("读取 atmosphere/contents 清单超过 30 秒无响应，一键升级已中止，未删除卡上任何文件。"),
-                   level: .error)
-            return
+        var journal = resumeJournal ?? UpgradeStagingEngine.Journal()
+        if resumeJournal == nil || resumeStage == 1 {
+            journal.packPath = preview.packURL.path
+            journal.packName = preview.packURL.lastPathComponent
+            journal.volumeName = volume.name
+            journal.volumeUUID = volume.volumeUUID
+            journal.installNames = preview.plan.installNames
+            journal.deleteNames = preview.plan.deleteNames
+            journal.keepNames = preview.plan.keepNames
+            journal.mergeContents = mergeContents
+            journal.manifest = jobs.map {
+                UpgradeStagingEngine.ManifestEntry(
+                    relativePath: relativePath(
+                        of: $0.destinationDirectory
+                            .appendingPathComponent(
+                                $0.source.lastPathComponent)),
+                    size: $0.size)
+            }
+            journal.directories = directories.map {
+                relativePath(of: $0)
+            }
+            journal.newContentsPaths = journal.manifest
+                .map(\.relativePath).filter {
+                    let parts = $0.lowercased()
+                        .split(separator: "/").map(String.init)
+                    return parts.count > 2
+                        && parts[0] == "atmosphere"
+                        && parts[1] == "contents"
+                }
+            journal.skippedContentsCount = preview.skippedContentsCount
+            journal.backupFileCount = preview.backupFileCount
+            journal.backupBytes = preview.backupBytes
         }
-        if mergeContents, let readError = contentsSnapshot.readError {
-            finish(readError, level: .error)
-            return
+        let stageTitles = [
+            tr("正在传输新整合包"), tr("合并金手指"),
+            tr("备份原整合包"), tr("删除原整合包"),
+            tr("移动新整合包到根目录"), tr("清理并完成"),
+        ]
+        func setStage(_ stage: Int, total: UInt64) {
+            upgradeStage = stage
+            journal.stage = stage
+            UpgradeStagingEngine.saveJournal(
+                journal, backupRoot: backupRoot, volumeURL: volumeURL)
+            transfer = TransferState(
+                title: stageTitles[stage - 1], sent: 0, total: total,
+                startedAt: Date())
+            logHandler(trf("[Hekate USB] 一键升级第 {0} 步：{1}",
+                           stage, stageTitles[stage - 1]), .info)
+        }
+        /// 删旧前中止：contents 移回、清暂存、清断点，
+        /// 旧系统原样不动。
+        func abortBeforeDelete(_ message: String) async {
+            if !FileManager.default.fileExists(
+                atPath: volumeURL.path) {
+                // 连接断开：保留断点与暂存，重连自动续做。
+                logHandler(trf(
+                    "[Hekate USB] 升级中断（连接断开）：{0}", message),
+                    .error)
+                upgradeInterruptionPrompt =
+                    UpgradeStagingEngine.Interruption.connection.prompt
+                resumeCheckedVolumePath = nil
+                finish(UpgradeStagingEngine.Interruption
+                    .connection.prompt, level: .error)
+                return
+            }
+            let newContents = journal.newContentsPaths
+            _ = await Self.runBlocking { () -> Bool in
+                try? UpgradeStagingEngine.moveContentsBack(
+                    volumeURL: volumeURL,
+                    newContentsPaths: newContents)
+                try? FileManager.default.removeItem(at: stagingURL)
+                UpgradeStagingEngine.syncVolume(volumeURL)
+                UpgradeStagingEngine.clearJournal(
+                    backupRoot: backupRoot)
+                return true
+            }
+            let kind = UpgradeStagingEngine.classify(
+                errorText: message, volumeExists: true)
+            if !message.contains("已取消") {
+                upgradeInterruptionPrompt = kind.prompt
+            }
+            logHandler(trf(
+                "[Hekate USB] 升级中断（{0}）：{1}",
+                String(describing: kind), message), .error)
+            finish(message, level: .error)
+        }
+        logHandler(trf(
+            "[Hekate USB] 开始一键升级：删除 {0} 项旧条目，放入 {1} 个新文件，保留 {2}。",
+            preview.plan.deleteNames.count,
+            preview.installFileCount,
+            preview.plan.keepNames.joined(separator: "、")), .info)
+        if resumeStage > 1 {
+            logHandler(trf(
+                "[Hekate USB] 从第 {0} 步继续上次中断的升级。",
+                resumeStage), .warning)
         }
 
-        // 自动备份阶段：旧文件全备份到 Mac 并校验，
-        // 校验通过才开始删除；备份失败/取消/空间不足
-        // 一律中止，卡上文件原样不动。
-        let backupRoot = upgradeBackupRootOverride
-            ?? UpgradeBackupEngine.defaultBackupRoot()
-        let freeBytes = (try? FileManager.default.attributesOfFileSystem(
-            forPath: NSHomeDirectory()))?[.systemFreeSize] as? NSNumber
-        if let freeBytes,
-           freeBytes.uint64Value < preview.backupBytes + 67_108_864 {
-            finish(trf("Mac 空间不足，自动备份需要 {0}，升级已中止，未删除卡上任何文件。",
-                       Self.formatBytes(preview.backupBytes)),
-                   level: .error)
-            return
+        // 金手指清单（回滚剪枝用），删任何文件前枚举。
+        var contentsSnapshot = UpgradeBackupEngine.ContentsSnapshot()
+        contentsSnapshot.files = Set(journal.contentsFiles)
+        contentsSnapshot.directories = Set(journal.contentsDirectories)
+        if resumeStage <= 2 {
+            let snapshotOrNil = await Self.raceBlocking(seconds: 30) {
+                UpgradeBackupEngine.contentsSnapshot(
+                    volumeURL: volumeURL)
+            }
+            guard isCurrent() else { return }
+            guard let snapshot = snapshotOrNil else {
+                finish(tr("读取 atmosphere/contents 清单超过 30 秒无响应，一键升级已中止，未删除卡上任何文件。"),
+                       level: .error)
+                return
+            }
+            if mergeContents, let readError = snapshot.readError,
+               resumeStage == 1 {
+                finish(readError, level: .error)
+                return
+            }
+            if !snapshot.files.isEmpty
+                || !snapshot.directories.isEmpty
+                || resumeStage == 1 {
+                contentsSnapshot = snapshot
+                journal.contentsFiles = Array(snapshot.files).sorted()
+                journal.contentsDirectories = Array(
+                    snapshot.directories).sorted()
+            }
         }
-        logHandler(trf("[Hekate USB] 自动备份开始：将备份 {0} 个文件（{1}）到 Mac，校验通过才删除旧文件。",
-                       preview.backupFileCount,
-                       Self.formatBytes(preview.backupBytes)), .info)
-        let backupProgress = CopyProgressBox()
-        let scanProgress = CopyProgressBox()
-        let backupOutcome = UpgradeBackupOutcomeBox()
-        let backupCounter = writeCounter
-        let volumeName = volume.name
-        backupCounter.begin()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { backupCounter.end() }
-            let scan = UpgradeBackupEngine.scan(
-                deleteURLs: deleteURLs, mergeContents: mergeContents,
-                cancelFlag: cancelFlag) {
-                scanProgress.add(1)
+
+        // MARK: 第 1 步：新整合包拷进暂存并校验
+        if resumeStage <= 1 {
+            setStage(1, total: preview.installBytes)
+            if let free = UpgradeStagingEngine.freeBytes(
+                volumeURL: volumeURL),
+               free < preview.installBytes + 67_108_864 {
+                await abortBeforeDelete(trf(
+                    "SD 卡空间不足，暂存新整合包需要 {0}，升级已中止，未删除卡上任何文件。",
+                    Self.formatBytes(preview.installBytes)))
+                return
+            }
+            let stagingDirectories = journal.directories
+            let createResult = await Self.runBlocking { () -> String? in
+                do {
+                    try FileManager.default.createDirectory(
+                        at: stagingURL, withIntermediateDirectories: true)
+                    for relative in stagingDirectories {
+                        try FileManager.default.createDirectory(
+                            at: stagingURL.appendingPathComponent(
+                                relative, isDirectory: true),
+                            withIntermediateDirectories: true)
+                    }
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
+            }
+            guard isCurrent() else { return }
+            if let createResult {
+                await abortBeforeDelete(trf(
+                    "创建暂存文件夹失败：{0}。升级已中止，未删除卡上任何文件。",
+                    createResult))
+                return
+            }
+            // 断点标记落卡（暂存已建）。
+            UpgradeStagingEngine.saveJournal(
+                journal, backupRoot: backupRoot, volumeURL: volumeURL)
+            var sent: UInt64 = 0
+            for job in jobs {
+                guard isCurrent() else { return }
+                if cancelFlag.isCancelled {
+                    await abortBeforeDelete(
+                        tr("已取消一键升级，未删除卡上任何文件。"))
+                    return
+                }
+                let relative = relativePath(
+                    of: job.destinationDirectory
+                        .appendingPathComponent(
+                            job.source.lastPathComponent))
+                let destination = stagingURL.appendingPathComponent(
+                    relative)
+                let progress = CopyProgressBox()
+                let outcome = CopyOutcomeBox()
+                let baseSent = sent
+                let jobSource = job.source
+                let jobSize = job.size
+                let flag = cancelFlag
+                let counter = writeCounter
+                let logBox = self.logBox
+                counter.begin()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { counter.end() }
+                    // 单文件写报错自动重试 3 次再报。
+                    var attempt = 0
+                    while true {
+                        attempt += 1
+                        let firstAttempt = attempt == 1
+                        do {
+                            try Self.copyFileBlocking(
+                                jobSource, to: destination,
+                                expectedSize: jobSize,
+                                replaceExisting: true, cancelFlag: flag,
+                                onEvent: { message, level in
+                                    logBox.log("[Hekate USB] \(message)",
+                                               level)
+                                }) { chunk in
+                                    if firstAttempt {
+                                        progress.add(chunk)
+                                    }
+                                }
+                            outcome.set(.success)
+                            break
+                        } catch is CancellationError {
+                            outcome.set(.cancelled)
+                            break
+                        } catch {
+                            if attempt >= 3 || flag.isCancelled {
+                                outcome.set(.failure(
+                                    error.localizedDescription))
+                                break
+                            }
+                            logBox.log(trf(
+                                "[Hekate USB] 拷贝「{0}」失败，自动重试（第 {1} 次）：{2}",
+                                jobSource.lastPathComponent,
+                                attempt, error.localizedDescription),
+                                .warning)
+                        }
+                    }
+                }
+                var watchdog = StallWatchdog(warnAfter: 30, stallAfter: 120)
+                var stalled = false
+                while outcome.value == nil {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    guard isCurrent() else { return }
+                    transfer?.noteSent(baseSent + progress.total)
+                    switch watchdog.evaluate(
+                        now: Date(), progress: progress.total,
+                        isCancelled: cancelFlag.isCancelled) {
+                    case .waiting:
+                        break
+                    case .warn:
+                        upgradeSlowHint = true
+                        logHandler(trf(
+                            "[Hekate USB] 传输「{0}」超过 30 秒无进展，继续等待…",
+                            job.source.lastPathComponent), .warning)
+                    case .requestCancel, .abandon:
+                        cancelFlag.cancel()
+                        stalled = true
+                    }
+                    if stalled { break }
+                }
+                if stalled {
+                    await abortBeforeDelete(trf(
+                        "传输「{0}」长时间无进展，一键升级已中止，未删除卡上任何文件。",
+                        job.source.lastPathComponent))
+                    return
+                }
+                upgradeSlowHint = false
+                switch outcome.value {
+                case .success:
+                    sent = baseSent + job.size
+                    transfer?.noteSent(sent)
+                case .cancelled:
+                    await abortBeforeDelete(
+                        tr("已取消一键升级，未删除卡上任何文件。"))
+                    return
+                case .failure(let message):
+                    await abortBeforeDelete(trf(
+                        "拷贝「{0}」失败：{1}。升级已中止，未删除卡上任何文件。",
+                        job.source.lastPathComponent, message))
+                    return
+                case nil:
+                    await abortBeforeDelete(tr("一键升级已中止。"))
+                    return
+                }
+            }
+            // 逐文件校验暂存完整，不完整绝不删旧。
+            let manifest = journal.manifest
+            let bad = await Self.runBlocking {
+                UpgradeStagingEngine.verifyStaging(
+                    volumeURL: volumeURL, manifest: manifest)
+            }
+            guard isCurrent() else { return }
+            if !bad.isEmpty {
+                await abortBeforeDelete(trf(
+                    "暂存校验失败：{0} 等 {1} 个文件不完整，升级已中止，未删除卡上任何文件。",
+                    bad[0], bad.count))
+                return
+            }
+            UpgradeStagingEngine.syncVolume(volumeURL)
+        }
+
+        // MARK: 第 2 步：金手指合并进暂存
+        if resumeStage <= 2 {
+            setStage(2, total: 0)
+            if mergeContents && !journal.contentsMerged {
+                let mergeResult = await Self.runBlocking { () -> String? in
+                    do {
+                        try UpgradeStagingEngine
+                            .mergeContentsIntoStaging(
+                                volumeURL: volumeURL)
+                        UpgradeStagingEngine.syncVolume(volumeURL)
+                        return nil
+                    } catch let error as UpgradeBackupEngine.BackupError {
+                        return error.text
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }
+                guard isCurrent() else { return }
+                if let mergeResult {
+                    await abortBeforeDelete(trf(
+                        "合并金手指失败：{0}。升级已中止，未删除卡上任何文件。",
+                        mergeResult))
+                    return
+                }
+                journal.contentsMerged = true
+                UpgradeStagingEngine.saveJournal(
+                    journal, backupRoot: backupRoot,
+                    volumeURL: volumeURL)
             }
             if cancelFlag.isCancelled {
-                backupOutcome.set(.cancelled)
+                await abortBeforeDelete(
+                    tr("已取消一键升级，未删除卡上任何文件。"))
                 return
             }
-            if !scan.errors.isEmpty {
-                backupOutcome.set(.failure(scan.errors[0]))
-                return
-            }
-            do {
-                let info = try UpgradeBackupEngine.performBackup(
-                    scan: scan, backupRoot: backupRoot,
-                    volumeName: volumeName, cancelFlag: cancelFlag,
-                    onChunk: { backupProgress.add($0) },
-                    onHeartbeat: { scanProgress.add(1) })
-                backupOutcome.set(.success(info))
-            } catch is CancellationError {
-                backupOutcome.set(.cancelled)
-            } catch let error as UpgradeBackupEngine.BackupError {
-                backupOutcome.set(.failure(error.text))
-            } catch {
-                backupOutcome.set(.failure(error.localizedDescription))
-            }
         }
-        // 备份等待看门狗：扫描/拷贝/校验心跳持续推进就不误杀；
-        // 30 秒无进展请求取消，取消后 30 秒 worker 还不退出就
-        // 放弃等待报错（卡上未删任何文件，写闸门仍挡新操作）。
-        var backupWatchdog = StallWatchdog(stallAfter: 30)
-        var backupStalled = false
-        var backupAbandoned = false
-        while backupOutcome.value == nil {
-            try? await Task.sleep(for: .milliseconds(200))
-            guard isCurrent() else { return }
-            let bytes = backupProgress.total
-            transfer?.noteSent(bytes)
-            switch backupWatchdog.evaluate(
-                now: Date(), progress: bytes + scanProgress.total,
-                isCancelled: cancelFlag.isCancelled) {
-            case .waiting:
-                break
-            case .warn:
-                logHandler(tr("[Hekate USB] 自动备份超过 10 秒无进展，继续等待…"), .warning)
-            case .requestCancel:
-                cancelFlag.cancel()
-                backupStalled = true
-            case .abandon:
-                backupAbandoned = true
-            }
-            if backupAbandoned { break }
-        }
-        if backupAbandoned {
-            finish(tr("自动备份长时间无响应且取消后未退出，一键升级已中止，未删除卡上任何文件。请不要拔卡，等后台收尾后再试。"),
-                   level: .error)
-            return
-        }
-        let backupInfo: UpgradeBackupInfo
-        switch backupOutcome.value {
-        case .success(let info):
-            backupInfo = info
-            pendingBackupCleanupAfterEject = false
-            lastUpgradeBackup = info
-            logHandler(trf("[Hekate USB] 自动备份完成并校验通过：{0} 个文件（{1}），备份文件夹「{2}」。开始删除旧文件。",
-                           info.fileCount, Self.formatBytes(info.bytes),
-                           info.folderName), .info)
-        case .cancelled:
-            finish(backupStalled
-                ? tr("自动备份长时间无进展，升级已中止，未删除卡上任何文件。")
-                : tr("已取消自动备份，未删除卡上任何文件，升级已中止。"),
-                   level: .error)
-            return
-        case .failure(let message):
-            finish(trf("自动备份失败：{0}。未删除卡上任何文件，升级已中止。", message),
-                   level: .error)
-            return
-        case .rolledBack, nil:
-            finish(tr("一键升级已中止。"), level: .error)
-            return
-        }
-        // 备份完成到删除开始之间取消：卡上还没动任何文件，
-        // 直接中止，不走完整回滚。备份文件夹保留可自行删除。
-        if cancelFlag.isCancelled {
-            finish(trf("已取消一键升级，未删除卡上任何文件。备份文件夹「{0}」保留在 Mac 上，可自行删除。",
-                       backupInfo.folderName), level: .error)
-            return
-        }
-        transfer = TransferState(
-            title: tr("一键升级：正在删除旧文件…"),
-            sent: 0, total: preview.installBytes, startedAt: Date())
 
-        /// 失败自动回滚：先等后台 worker 真退出（回滚与
-        /// 还在删/拷的 worker 并发会互相破坏），再删新文件、
-        /// 拷回备份并校验。回滚不可取消、不放弃。
+        // MARK: 第 3 步：旧文件备份到 Mac 并校验
+        var backupInfo: UpgradeBackupInfo?
+        if resumeStage <= 3 {
+            setStage(3, total: preview.backupBytes)
+            let freeBytes = (try? FileManager.default
+                .attributesOfFileSystem(forPath: NSHomeDirectory()))?[
+                    .systemFreeSize] as? NSNumber
+            if let freeBytes,
+               freeBytes.uint64Value < preview.backupBytes + 67_108_864 {
+                await abortBeforeDelete(trf(
+                    "Mac 空间不足，自动备份需要 {0}，升级已中止，未删除卡上任何文件。",
+                    Self.formatBytes(preview.backupBytes)))
+                return
+            }
+            logHandler(trf(
+                "[Hekate USB] 自动备份开始：将备份 {0} 个文件（{1}）到 Mac，校验通过才删除旧文件。",
+                preview.backupFileCount,
+                Self.formatBytes(preview.backupBytes)), .info)
+            let backupProgress = CopyProgressBox()
+            let scanProgress = CopyProgressBox()
+            let backupOutcome = UpgradeBackupOutcomeBox()
+            let backupCounter = writeCounter
+            let volumeName = volume.name
+            let deleteURLsSnapshot = deleteURLs
+            backupCounter.begin()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { backupCounter.end() }
+                let scan = UpgradeBackupEngine.scan(
+                    deleteURLs: deleteURLsSnapshot,
+                    mergeContents: mergeContents,
+                    cancelFlag: cancelFlag) {
+                    scanProgress.add(1)
+                }
+                if cancelFlag.isCancelled {
+                    backupOutcome.set(.cancelled)
+                    return
+                }
+                if !scan.errors.isEmpty {
+                    backupOutcome.set(.failure(scan.errors[0]))
+                    return
+                }
+                do {
+                    let info = try UpgradeBackupEngine.performBackup(
+                        scan: scan, backupRoot: backupRoot,
+                        volumeName: volumeName, cancelFlag: cancelFlag,
+                        onChunk: { backupProgress.add($0) },
+                        onHeartbeat: { scanProgress.add(1) })
+                    backupOutcome.set(.success(info))
+                } catch is CancellationError {
+                    backupOutcome.set(.cancelled)
+                } catch let error as UpgradeBackupEngine.BackupError {
+                    backupOutcome.set(.failure(error.text))
+                } catch {
+                    backupOutcome.set(.failure(
+                        error.localizedDescription))
+                }
+            }
+            var backupWatchdog = StallWatchdog(warnAfter: 30, stallAfter: 120)
+            var backupStalled = false
+            var backupAbandoned = false
+            while backupOutcome.value == nil {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard isCurrent() else { return }
+                let bytes = backupProgress.total
+                transfer?.noteSent(bytes)
+                switch backupWatchdog.evaluate(
+                    now: Date(), progress: bytes + scanProgress.total,
+                    isCancelled: cancelFlag.isCancelled) {
+                case .waiting:
+                    break
+                case .warn:
+                    logHandler(tr(
+                        "[Hekate USB] 自动备份超过 10 秒无进展，继续等待…"),
+                        .warning)
+                case .requestCancel:
+                    cancelFlag.cancel()
+                    backupStalled = true
+                case .abandon:
+                    backupAbandoned = true
+                }
+                if backupAbandoned { break }
+            }
+            if backupAbandoned {
+                await abortBeforeDelete(tr(
+                    "自动备份长时间无响应且取消后未退出，一键升级已中止，未删除卡上任何文件。请不要拔卡，等后台收尾后再试。"))
+                return
+            }
+            switch backupOutcome.value {
+            case .success(let info):
+                backupInfo = info
+                pendingBackupCleanupAfterEject = false
+                lastUpgradeBackup = info
+                journal.backupDirectory = info.directory.path
+                journal.backupFileCount = info.fileCount
+                journal.backupBytes = info.bytes
+                UpgradeStagingEngine.saveJournal(
+                    journal, backupRoot: backupRoot,
+                    volumeURL: volumeURL)
+                logHandler(trf(
+                    "[Hekate USB] 自动备份完成并校验通过：{0} 个文件（{1}），备份文件夹「{2}」。开始删除旧文件。",
+                    info.fileCount, Self.formatBytes(info.bytes),
+                    info.folderName), .info)
+            case .cancelled:
+                await abortBeforeDelete(backupStalled
+                    ? tr("自动备份长时间无进展，升级已中止，未删除卡上任何文件。")
+                    : tr("已取消自动备份，未删除卡上任何文件，升级已中止。"))
+                return
+            case .failure(let message):
+                await abortBeforeDelete(trf(
+                    "自动备份失败：{0}。未删除卡上任何文件，升级已中止。",
+                    message))
+                return
+            case .rolledBack, nil:
+                await abortBeforeDelete(tr("一键升级已中止。"))
+                return
+            }
+            if cancelFlag.isCancelled {
+                await abortBeforeDelete(trf(
+                    "已取消一键升级，未删除卡上任何文件。备份文件夹「{0}」保留在 Mac 上，可自行删除。",
+                    backupInfo?.folderName ?? ""))
+                return
+            }
+        } else if let backupPath = journal.backupDirectory {
+            backupInfo = UpgradeBackupInfo(
+                directory: URL(fileURLWithPath: backupPath),
+                fileCount: journal.backupFileCount,
+                bytes: journal.backupBytes)
+            lastUpgradeBackup = backupInfo
+        }
+        guard let backupInfo else {
+            await abortBeforeDelete(tr(
+                "找不到自动备份，升级已中止，未删除卡上任何文件。"))
+            return
+        }
+
+        /// 删旧后失败自动回滚：contents 归位、删新条目、
+        /// 拷回备份并校验、清暂存与断点。
         func rollbackAndFinish(_ message: String) async {
-            // 等 worker 真退出带上限：取消已发出 30 秒它还堵在
-            // 系统调用里，就放弃本次回滚并明说（与它并发回滚会
-            // 互相破坏），备份保留、写闸门挡住新操作与弹出，
-            // 等它真退出后可手动恢复。等待不无限挂起。
+            if !FileManager.default.fileExists(
+                atPath: volumeURL.path) {
+                logHandler(trf(
+                    "[Hekate USB] 升级中断（连接断开）：{0}", message),
+                    .error)
+                upgradeInterruptionPrompt =
+                    UpgradeStagingEngine.Interruption.connection.prompt
+                resumeCheckedVolumePath = nil
+                finish(UpgradeStagingEngine.Interruption
+                    .connection.prompt, level: .error)
+                return
+            }
             let workerWaitDeadline = Date().addingTimeInterval(30)
             while writeCounter.current > baselineWriteCount {
                 if Date() >= workerWaitDeadline {
@@ -2405,24 +2972,35 @@ final class HekateUSBState {
             transfer = TransferState(
                 title: tr("一键升级：正在自动回滚…"),
                 sent: 0, total: backupInfo.bytes, startedAt: Date())
-            logHandler(tr("[Hekate USB] 升级失败，正在自动回滚到升级前状态，请不要拔卡…"), .warning)
+            logHandler(tr(
+                "[Hekate USB] 升级失败，正在自动回滚到升级前状态，请不要拔卡…"),
+                .warning)
             let progress = CopyProgressBox()
             let outcome = UpgradeBackupOutcomeBox()
             let counter = writeCounter
             let installNames = preview.plan.installNames
             let deleteNames = preview.plan.deleteNames
+            let newContents = journal.newContentsPaths
+            let snapshotForRollback = contentsSnapshot
             counter.begin()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { counter.end() }
                 do {
+                    try UpgradeStagingEngine.moveContentsBack(
+                        volumeURL: volumeURL,
+                        newContentsPaths: newContents)
                     try UpgradeBackupEngine.performRollback(
                         backup: backupInfo, volumeURL: volumeURL,
                         installNames: installNames,
                         deleteNames: deleteNames,
                         mergeContents: mergeContents,
-                        contentsSnapshot: contentsSnapshot) {
+                        contentsSnapshot: snapshotForRollback) {
                         progress.add($0)
                     }
+                    try? FileManager.default.removeItem(at: stagingURL)
+                    UpgradeStagingEngine.syncVolume(volumeURL)
+                    UpgradeStagingEngine.clearJournal(
+                        backupRoot: backupRoot)
                     outcome.set(.rolledBack)
                 } catch let error as UpgradeBackupEngine.BackupError {
                     outcome.set(.failure(error.text))
@@ -2430,10 +3008,7 @@ final class HekateUSBState {
                     outcome.set(.failure(error.localizedDescription))
                 }
             }
-            // 回滚不可取消，但等待带看门狗：60 秒无进展先警告，
-            // 再 30 秒仍无进展放弃等待并报回滚失败（备份保留，
-            // 写闸门挡新操作），不让界面无限卡在回滚中。
-            var rollbackWatchdog = StallWatchdog()
+            var rollbackWatchdog = StallWatchdog(warnAfter: 30, stallAfter: 120)
             var rollbackAbandoned = false
             while outcome.value == nil {
                 try? await Task.sleep(for: .milliseconds(200))
@@ -2445,9 +3020,13 @@ final class HekateUSBState {
                 case .waiting:
                     break
                 case .warn:
-                    logHandler(tr("[Hekate USB] 自动回滚超过 10 秒无进展，继续等待，请不要拔卡…"), .warning)
+                    logHandler(tr(
+                        "[Hekate USB] 自动回滚超过 10 秒无进展，继续等待，请不要拔卡…"),
+                        .warning)
                 case .requestCancel:
-                    logHandler(tr("[Hekate USB] 自动回滚长时间无进展，继续等待最后宽限，请不要拔卡…"), .error)
+                    logHandler(tr(
+                        "[Hekate USB] 自动回滚长时间无进展，继续等待最后宽限，请不要拔卡…"),
+                        .error)
                 case .abandon:
                     rollbackAbandoned = true
                 }
@@ -2474,225 +3053,137 @@ final class HekateUSBState {
             }
         }
 
-        // 删除阶段（后台）：atmosphere 保留 contents，其余全删。
-        // 单项删失败绝不中止：系统隐藏目录删不掉曾让升级
-        // 删一半停下、大气层残缺开机 fatal error。删不掉的
-        // 只记警告跳过，继续放入新文件（同名新文件拷贝时
-        // 会覆盖旧文件）；真出问题拷贝阶段会报错并自动回滚。
-        let deleteOutcome = await Self.raceBlockingTracked(counter: writeCounter) {
-            () -> (warnings: [String], cancelled: Bool) in
-            var warnings: [String] = []
-            for url in deleteURLs {
-                if cancelFlag.isCancelled { return (warnings, true) }
-                guard Self.isWithinVolume(url, volumeURL: volumeURL),
-                      Self.canonicalPath(url) != Self.canonicalPath(volumeURL),
-                      !SDCardKeepHint.folderNames.contains(
-                          url.lastPathComponent.lowercased()),
-                      !SDCardUpgradePlan.isSystemEntry(
-                          url.lastPathComponent) else {
-                    continue
-                }
-                if mergeContents,
-                   url.lastPathComponent.lowercased() == "atmosphere" {
-                    let children: [URL]
-                    do {
-                        children = try FileManager.default
-                            .contentsOfDirectory(
-                                at: url, includingPropertiesForKeys: nil)
-                    } catch {
-                        warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", url.lastPathComponent, error.localizedDescription))
-                        continue
-                    }
-                    for child in children
-                    where child.lastPathComponent.lowercased() != "contents"
-                        && !SDCardUpgradePlan.isSystemEntry(
-                            child.lastPathComponent) {
-                        if cancelFlag.isCancelled { return (warnings, true) }
-                        do {
-                            try FileManager.default.removeItem(at: child)
-                        } catch {
-                            warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", child.lastPathComponent, error.localizedDescription))
-                        }
-                    }
-                } else {
-                    do {
-                        try FileManager.default.removeItem(at: url)
-                    } catch {
-                        warnings.append(trf("删除「{0}」失败：{1}。已跳过，继续放入新文件，旧条目残留不影响升级。", url.lastPathComponent, error.localizedDescription))
-                    }
-                }
-            }
-            return (warnings, false)
-        }
-        guard isCurrent() else { return }
-        guard let deleteOutcome else {
-            // 超时：置取消标志等后台删除真退出，再自动回滚。
-            cancelFlag.cancel()
-            await rollbackAndFinish(
-                tr("删除旧文件超过 10 秒无响应，一键升级已中止。"))
-            return
-        }
-        if deleteOutcome.cancelled {
-            await rollbackAndFinish(tr("一键升级已取消。"))
-            return
-        }
-        let deleteWarningCount = deleteOutcome.warnings.count
-        for warning in deleteOutcome.warnings {
-            logHandler("[Hekate USB] \(warning)", .warning)
-        }
-        logHandler(tr("[Hekate USB] 旧文件已删除，开始放入整合包新文件。"), .info)
-        transfer?.title = tr("一键升级：正在放入新文件…")
-
-        // 建目录（后台）
-        if !directories.isEmpty {
-            let directoriesToCreate = directories
-            let createError = await Self.raceBlockingTracked(counter: writeCounter) { () -> String in
-                for directory in directoriesToCreate {
-                    if cancelFlag.isCancelled { return "" }
-                    if FileManager.default.fileExists(atPath: directory.path) {
-                        continue
-                    }
-                    do {
-                        try FileManager.default.createDirectory(
-                            at: directory, withIntermediateDirectories: true)
-                    } catch {
-                        return trf("建文件夹「{0}」失败：{1}。升级已中止。", directory.lastPathComponent, error.localizedDescription)
-                    }
-                }
-                return ""
-            }
-            guard isCurrent() else { return }
-            guard let createError else {
-                cancelFlag.cancel()
-                await rollbackAndFinish(
-                    tr("建文件夹超过 10 秒无响应，一键升级已中止。"))
-                return
-            }
-            if !createError.isEmpty {
-                await rollbackAndFinish(createError)
-                return
-            }
-        }
-
-        if cancelFlag.isCancelled {
-            await rollbackAndFinish(tr("一键升级已取消。"))
-            return
-        }
-        var sent: UInt64 = 0
-        var copied = 0
-        var skippedContents = preview.skippedContentsCount
-        for job in jobs {
-            guard isCurrent() else { return }
-            let destinationFile = job.destinationDirectory
-                .appendingPathComponent(job.source.lastPathComponent)
-            let destinationSnapshot = destinationFile
-            let exists = await Self.raceBlocking {
-                FileManager.default.fileExists(atPath: destinationSnapshot.path)
-            }
-            guard isCurrent() else { return }
-            guard let exists else {
-                cancelFlag.cancel()
-                await rollbackAndFinish(
-                    tr("检查目标文件超过 10 秒无响应，一键升级已中止。"))
-                return
-            }
-            if exists && job.preserveExisting {
-                skippedContents += 1
-                sent += job.size
-                transfer?.noteSent(sent)
-                continue
-            }
+        // MARK: 第 4 步：删除旧文件
+        var deleteWarningCount = 0
+        if resumeStage <= 4 {
+            setStage(4, total: UInt64(preview.plan.deleteNames.count))
             let progress = CopyProgressBox()
-            let outcome = CopyOutcomeBox()
-            let baseSent = sent
-            let jobSource = job.source
-            let jobSize = job.size
-            let flag = cancelFlag
+            let outcome = UpgradeBackupOutcomeBox()
+            let warningsBox = CopyProgressBox()
             let counter = writeCounter
+            let deleteNames = preview.plan.deleteNames
             let logBox = self.logBox
             counter.begin()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { counter.end() }
-                do {
-                    try Self.copyFileBlocking(
-                        jobSource, to: destinationSnapshot,
-                        expectedSize: jobSize,
-                        replaceExisting: exists, cancelFlag: flag,
-                        onEvent: { message, level in
-                            logBox.log("[Hekate USB] \(message)", level)
-                        }) { chunk in
-                        progress.add(chunk)
-                    }
-                    outcome.set(.success)
-                } catch is CancellationError {
-                    outcome.set(.cancelled)
-                } catch {
-                    outcome.set(.failure(error.localizedDescription))
+                let warnings = UpgradeStagingEngine.deleteOldEntries(
+                    volumeURL: volumeURL, deleteNames: deleteNames,
+                    cancelFlag: cancelFlag) {
+                    progress.add(1)
                 }
+                warningsBox.add(UInt64(warnings.count))
+                for warning in warnings {
+                    logBox.log("[Hekate USB] \(warning)", .warning)
+                }
+                outcome.set(cancelFlag.isCancelled
+                    ? .cancelled : .rolledBack)
             }
-            // 拷贝等待看门狗：进度持续推进绝不误杀正常大文件；
-            // 60 秒无进展请求取消，取消后等 worker 真退出再回滚
-            // （rollbackAndFinish 内带 30 秒上限，堵死也不无限等）。
-            var copyWatchdog = StallWatchdog()
+            var watchdog = StallWatchdog(warnAfter: 30, stallAfter: 120)
             var stalled = false
             while outcome.value == nil {
                 try? await Task.sleep(for: .milliseconds(200))
                 guard isCurrent() else { return }
-                transfer?.noteSent(baseSent + progress.total)
-                switch copyWatchdog.evaluate(
+                transfer?.noteSent(progress.total)
+                switch watchdog.evaluate(
                     now: Date(), progress: progress.total,
                     isCancelled: cancelFlag.isCancelled) {
-                case .waiting:
+                case .waiting, .warn:
                     break
-                case .warn:
-                    logHandler(trf("[Hekate USB] 拷贝「{0}」超过 10 秒无进展，继续等待…",
-                                   job.source.lastPathComponent), .warning)
-                case .requestCancel:
+                case .requestCancel, .abandon:
                     cancelFlag.cancel()
                     stalled = true
-                case .abandon:
+                }
+                if stalled { break }
+            }
+            deleteWarningCount = Int(warningsBox.total)
+            if stalled {
+                await rollbackAndFinish(tr(
+                    "删除旧文件长时间无进展，一键升级已中止。"))
+                return
+            }
+            if cancelFlag.isCancelled {
+                await rollbackAndFinish(tr("一键升级已取消。"))
+                return
+            }
+            UpgradeStagingEngine.syncVolume(volumeURL)
+        }
+
+        // MARK: 第 5 步：暂存移到根目录
+        if resumeStage <= 5 {
+            setStage(5, total: UInt64(preview.plan.installNames.count))
+            let outcome = UpgradeBackupOutcomeBox()
+            let counter = writeCounter
+            let moveProgress = CopyProgressBox()
+            counter.begin()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { counter.end() }
+                do {
+                    try UpgradeStagingEngine.moveStagingToRoot(
+                        volumeURL: volumeURL) {
+                        moveProgress.add(1)
+                    }
+                    UpgradeStagingEngine.syncVolume(volumeURL)
+                    outcome.set(.rolledBack)
+                } catch {
+                    outcome.set(.failure(error.localizedDescription))
+                }
+            }
+            var watchdog = StallWatchdog(warnAfter: 30, stallAfter: 120)
+            var stalled = false
+            while outcome.value == nil {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard isCurrent() else { return }
+                transfer?.noteSent(moveProgress.total)
+                switch watchdog.evaluate(
+                    now: Date(), progress: moveProgress.total,
+                    isCancelled: cancelFlag.isCancelled) {
+                case .waiting, .warn:
+                    break
+                case .requestCancel, .abandon:
                     stalled = true
                 }
                 if stalled { break }
             }
             if stalled {
-                await rollbackAndFinish(trf(
-                    "拷贝「{0}」长时间无进展，一键升级已中止。",
-                    job.source.lastPathComponent))
+                await rollbackAndFinish(tr(
+                    "移动新整合包长时间无进展，一键升级已中止。"))
                 return
             }
-            guard isCurrent() else { return }
-            switch outcome.value {
-            case .success:
-                sent = baseSent + progress.total
-                transfer?.noteSent(sent)
-                copied += 1
-            case .cancelled:
+            if case .failure(let message) = outcome.value {
+                await rollbackAndFinish(trf(
+                    "移动新整合包失败：{0}。升级已中止。", message))
+                return
+            }
+            if cancelFlag.isCancelled {
                 await rollbackAndFinish(tr("一键升级已取消。"))
                 return
-            case .failure(let message):
-                await rollbackAndFinish(trf(
-                    "拷贝「{0}」失败：{1}。升级已中止。",
-                    job.source.lastPathComponent, message))
-                return
-            case nil:
-                await rollbackAndFinish(tr("一键升级已中止。"))
-                return
             }
         }
-        if cancelFlag.isCancelled {
-            await rollbackAndFinish(tr("一键升级已取消。"))
-            return
+
+        // MARK: 第 6 步：清理并完成
+        setStage(6, total: 0)
+        _ = await Self.runBlocking { () -> Bool in
+            try? FileManager.default.removeItem(at: stagingURL)
+            UpgradeStagingEngine.syncVolume(volumeURL)
+            UpgradeStagingEngine.clearJournal(backupRoot: backupRoot)
+            return true
         }
-        finish(trf("一键升级完成：放入 {0} 个文件，保留 {1}", copied, preview.plan.keepNames.joined(separator: "、"))
+        guard isCurrent() else { return }
+        finish(trf("一键升级完成：放入 {0} 个文件，保留 {1}",
+                   preview.installFileCount,
+                   preview.plan.keepNames.joined(separator: "、"))
                + (preview.plan.mergeContents
-                   ? trf("，金手指合并保留（跳过 {0} 个同名新文件）", skippedContents) : "")
+                   ? trf("，金手指合并保留（跳过 {0} 个同名新文件）",
+                         preview.skippedContentsCount) : "")
                + (deleteWarningCount > 0
-                   ? trf("。有 {0} 项旧条目删不掉已跳过，残留不影响使用", deleteWarningCount) : "")
-               + trf(" 旧文件备份文件夹「{0}」保留在 Mac 上，确认开机正常后可自行删除。", backupInfo.folderName)
-               + tr("。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。"), level: .info,
-               completed: true)
+                   ? trf("。有 {0} 项旧条目删不掉已跳过，残留不影响使用",
+                         deleteWarningCount) : "")
+               + trf(" 旧文件备份文件夹「{0}」保留在 Mac 上，确认开机正常后可自行删除。",
+                     backupInfo.folderName)
+               + tr("。必须重启 Switch，不要直接进入虚拟系统！安全弹出 SD 卡后，回到 hekate 首页正常重启，再进入虚拟系统。"),
+               level: .info, completed: true)
     }
+
 
     private func copy(sources: [URL], into destination: URL, title: String) async {
         guard !isEjecting else {
@@ -3105,9 +3596,10 @@ final class HekateUSBState {
                 }
                 if stopped { break }
                 guard isCurrent() else { return }
+                upgradeSlowHint = false
                 switch outcome.value {
                 case .success:
-                    sent = baseSent + progress.total
+                    sent = baseSent + job.size
                     transfer?.noteSent(sent)
                     copied += 1
                 case .cancelled:

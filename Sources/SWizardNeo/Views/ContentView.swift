@@ -141,6 +141,15 @@ struct ContentView: View {
                 titleModeCloseDialog
             }
         }
+        .overlay {
+            // 文件管理/一键升级弹窗挂主窗口层，居中于整个窗口，
+            // 不在内容区（日志栏左侧）内居中偏左下。
+            if isFileManagerPage {
+                FileBrowserView(state: appState.fileManager).dialogOverlay
+            } else if isHekateUSBPage {
+                HekateBrowserView(state: appState.hekateUSB).dialogOverlay
+            }
+        }
         .animation(.spring(response: 0.3, dampingFraction: 0.85),
                    value: showDeviceInfoDetail)
         .animation(.spring(response: 0.3, dampingFraction: 0.85),

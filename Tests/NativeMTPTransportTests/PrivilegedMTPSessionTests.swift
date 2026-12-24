@@ -31,9 +31,7 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptReportsProgressDuringTransfer() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: 0x057E, productID: 0x201D,
-            files: [.init(path: "/tmp/game.nsp", name: "game.nsp", size: 100)])
+        let script = Self.helperSource("mtp-install.c")
         XCTAssertTrue(script.contains("progress_callback"))
         XCTAssertFalse(script.contains("NULL, // progress callback"))
     }
@@ -73,14 +71,10 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     // MARK: - C script generation
 
     func testScriptIsValidCProgram() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: NintendoSwitchUSB.vendorID,
-            productID: NintendoSwitchUSB.mtpProductID,
-            files: []
-        )
+        let script = Self.helperSource("mtp-install.c")
 
         XCTAssertTrue(script.contains("#include <libmtp.h>"), "Should include libmtp header")
-        XCTAssertTrue(script.contains("int main()"), "Should have main function")
+        XCTAssertTrue(script.contains("int main(int argc"), "Should have main function")
         XCTAssertTrue(script.contains("LIBMTP_Init()"), "Should initialize libmtp")
         XCTAssertTrue(script.contains("LIBMTP_Send_File_From_File"), "Should use libmtp's proven send function")
     }
@@ -91,7 +85,7 @@ final class PrivilegedMTPSessionTests: XCTestCase {
             PrivilegedMTPSession.FileToInstall(path: "/tmp/game2.xci", name: "game2.xci", size: 2000),
         ]
 
-        let script = PrivilegedMTPSession.buildScript(
+        let script = PrivilegedMTPSession.buildManifest(
             vendorID: NintendoSwitchUSB.vendorID,
             productID: NintendoSwitchUSB.mtpProductID,
             files: files
@@ -103,21 +97,17 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptWithEmptyFilesCompiles() {
-        let script = PrivilegedMTPSession.buildScript(
+        let script = PrivilegedMTPSession.buildManifest(
             vendorID: NintendoSwitchUSB.vendorID,
             productID: NintendoSwitchUSB.mtpProductID,
             files: []
         )
 
-        XCTAssertTrue(script.contains("int file_count = 0"))
+        XCTAssertEqual(script, "057e 201d 0 0\n\n", "空清单只有表头与空取消路径两行")
     }
 
     func testScriptUsesHasSuffixForInstallMatch() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: NintendoSwitchUSB.vendorID,
-            productID: NintendoSwitchUSB.mtpProductID,
-            files: []
-        )
+        let script = Self.helperSource("mtp-install.c")
 
         // C code should match storage names ending with "install"
         XCTAssertTrue(script.contains("strcasecmp") || script.contains("install"),
@@ -125,7 +115,7 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptHandlesStorageOverride() {
-        let script = PrivilegedMTPSession.buildScript(
+        let script = PrivilegedMTPSession.buildManifest(
             vendorID: NintendoSwitchUSB.vendorID,
             productID: NintendoSwitchUSB.mtpProductID,
             files: [],
@@ -133,26 +123,22 @@ final class PrivilegedMTPSessionTests: XCTestCase {
         )
 
         XCTAssertTrue(script.contains("65541"))
-        XCTAssertTrue(script.contains("has_override = 1"))
+        XCTAssertTrue(script.hasPrefix("057e 201d 65541 1\n"))
     }
 
     func testScriptWithoutOverride() {
-        let script = PrivilegedMTPSession.buildScript(
+        let script = PrivilegedMTPSession.buildManifest(
             vendorID: NintendoSwitchUSB.vendorID,
             productID: NintendoSwitchUSB.mtpProductID,
             files: [],
             targetStorageID: nil
         )
 
-        XCTAssertTrue(script.contains("has_override = 0"))
+        XCTAssertTrue(script.hasPrefix("057e 201d 0 0\n"))
     }
 
     func testScriptSetsParentIDToRoot() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: NintendoSwitchUSB.vendorID,
-            productID: NintendoSwitchUSB.mtpProductID,
-            files: [PrivilegedMTPSession.FileToInstall(path: "/tmp/t.nsp", name: "t.nsp", size: 100)]
-        )
+        let script = Self.helperSource("mtp-install.c")
 
         // parent_id must be 0xFFFFFFFF (root of install storage), not 0
         XCTAssertTrue(script.contains("0xFFFFFFFF"), "parent_id must be root (0xFFFFFFFF)")
@@ -160,11 +146,7 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptDetachesKernelDriverBeforeLibmtp() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: NintendoSwitchUSB.vendorID,
-            productID: NintendoSwitchUSB.mtpProductID,
-            files: []
-        )
+        let script = Self.helperSource("mtp-install.c")
 
         // Must detach kernel driver with libusb before libmtp opens
         XCTAssertTrue(script.contains("libusb_set_auto_detach_kernel_driver"))
@@ -177,35 +159,30 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptUsesLibmtpNotIOUSBHost() {
-        let script = PrivilegedMTPSession.buildScript(
-            vendorID: NintendoSwitchUSB.vendorID,
-            productID: NintendoSwitchUSB.mtpProductID,
-            files: []
-        )
+        let script = Self.helperSource("mtp-install.c")
 
         XCTAssertTrue(script.contains("LIBMTP_"), "Should use libmtp (proven reference implementation)")
         XCTAssertFalse(script.contains("IOUSBHost"), "Should NOT use IOUSBHost (broken pipe issue)")
     }
     // MARK: - 取消 / 转义 / 选设备 / 指定存储回归
 
-    func testScriptEscapesFileNameAgainstCInjection() {
+    func testManifestCarriesFileNameVerbatim() {
+        // 参数走清单文件不拼 C 源码：引号/反斜杠原样进清单，
+        // 无注入面。控制字符（含 TAB/换行）入口已拒绝。
         let evil = "\"; system(\"touch /tmp/pwned\");//.nsp"
-        let script = PrivilegedMTPSession.buildScript(
+        let manifest = PrivilegedMTPSession.buildManifest(
             vendorID: 0x057E, productID: 0x201D,
-            files: [.init(path: "/tmp/\\evil\npath.nsp", name: evil, size: 1)])
-        // 原始注入串不得原样出现在 C 源码里，引号必须被转义。
-        XCTAssertTrue(script.contains("\\\"; system(\\\"touch /tmp/pwned\\\");//.nsp"))
-        XCTAssertFalse(script.contains("/tmp/\\evil\npath"))
+            files: [.init(path: "/tmp/staged1", name: evil, size: 1)])
+        XCTAssertTrue(manifest.contains("1\t/tmp/staged1\t\(evil)"))
     }
 
-    func testCStringLiteralEscapesControlAndNonASCII() {
-        XCTAssertEqual(PrivilegedMTPSession.cStringLiteral("a\"b\\c"),
-                       "\"a\\\"b\\\\c\"")
-        // 换行与中文走八进制，字节原样保留不破字符串。
-        let literal = PrivilegedMTPSession.cStringLiteral("x\ny")
-        XCTAssertEqual(literal, "\"x\\012y\"")
-        XCTAssertFalse(PrivilegedMTPSession.cStringLiteral("游戏.nsp")
-            .contains("游戏"))
+    func testManifestHeaderAndCancelPath() {
+        let manifest = PrivilegedMTPSession.buildManifest(
+            vendorID: 0x057E, productID: 0x201D,
+            files: [.init(path: "/tmp/游戏.nsp", name: "游戏.nsp", size: 42)],
+            cancelFilePath: "/tmp/cancel")
+        XCTAssertEqual(manifest,
+                       "057e 201d 0 0\n/tmp/cancel\n42\t/tmp/游戏.nsp\t游戏.nsp\n")
     }
 
     func testStagedFileNameIsUUID() {
@@ -216,10 +193,10 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptSelectsDeviceByVendorAndProductID() {
-        let script = PrivilegedMTPSession.buildScript(
+        let manifest = PrivilegedMTPSession.buildManifest(
             vendorID: 0x1234, productID: 0xABCD, files: [])
-        XCTAssertTrue(script.contains("0x1234"))
-        XCTAssertTrue(script.contains("0xABCD"))
+        XCTAssertTrue(manifest.hasPrefix("1234 abcd "))
+        let script = Self.helperSource("mtp-install.c")
         XCTAssertTrue(script.contains("device_entry.vendor_id == g_vendor_id"))
         XCTAssertTrue(script.contains("device_entry.product_id == g_product_id"))
         XCTAssertFalse(script.contains("&rawdevs[0]"),
@@ -227,10 +204,11 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptSpecifiedStorageMissingErrorsWithoutFallback() {
-        let script = PrivilegedMTPSession.buildScript(
+        let script = Self.helperSource("mtp-install.c")
+        let manifest = PrivilegedMTPSession.buildManifest(
             vendorID: 0x057E, productID: 0x201D, files: [],
             targetStorageID: 65541)
-        XCTAssertTrue(script.contains("has_override = 1"))
+        XCTAssertTrue(manifest.hasPrefix("057e 201d 65541 1\n"))
         XCTAssertTrue(script.contains("指定存储 %u 不存在"))
 
         // 不能只比字符串先后（08-1）：删掉报错后的 return、
@@ -321,15 +299,26 @@ final class PrivilegedMTPSessionTests: XCTestCase {
     }
 
     func testScriptProgressCallbackAbortsOnCancel() {
-        let script = PrivilegedMTPSession.buildScript(
+        let manifest = PrivilegedMTPSession.buildManifest(
             vendorID: 0x057E, productID: 0x201D,
             files: [.init(path: "/tmp/g.nsp", name: "g.nsp", size: 1)],
             cancelFilePath: "/tmp/swizardneo_cancel_test")
-        XCTAssertTrue(script.contains("/tmp/swizardneo_cancel_test"))
+        XCTAssertTrue(manifest.contains("/tmp/swizardneo_cancel_test"))
+        let script = Self.helperSource("mtp-install.c")
         XCTAssertTrue(script.contains("if (cancel_requested()) return 1;"),
                       "进度回调查到取消标志必须中止传输")
         XCTAssertTrue(script.contains("cancel_watchdog"),
                       "无进度回调的阻塞点靠看门狗强退 helper")
         XCTAssertTrue(script.contains("_exit(70)"))
+    }
+
+    /// 预编译助手 C 源码（Helpers/ 下，构建时编译进 App）。
+    static func helperSource(_ name: String) -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Helpers/\(name)")
+        return (try? String(contentsOf: url, encoding: .utf8)) ?? ""
     }
 }

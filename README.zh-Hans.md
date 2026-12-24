@@ -74,7 +74,7 @@ English · 简体中文 · 繁體中文 · 日本語 · 한국어 · Français �
 
 ## 构建与安装
 
-需要 macOS 15 或更高（Apple Silicon）、Xcode 与 Homebrew 依赖。
+需要 macOS 15 或更高（Apple Silicon）。下载的 App 无需 Homebrew 或其他依赖，MTP 库已随包打包；从源码构建需要 Xcode 与 Homebrew 依赖。
 
 克隆仓库、安装依赖，然后构建：
 
@@ -120,6 +120,15 @@ brew install libusb libmtp pkg-config
   ```
 - **装到 `/Applications` 失败**——先退出正在运行的 SWizardNeo，并用管理员账号构建。不要用 `sudo ./Build-SWizardNeo.command`（构建文件变 root 所有，后续构建会坏）。
 - **FTP 连不上且没弹权限窗**——手动放行：系统设置 → 隐私与安全性 → 本地网络 → 打开 SWizardNeo。
+
+## 版本记录
+
+### v1.0.4
+
+- MTP 打开就能用：助手预编译、libusb/libmtp 随包打包，无需 Homebrew。
+- 一键升级大气层改暂存法：新包先拷进卡上暂存并校验，再动旧文件，6 步进度窗口全程可见。
+- 升级中断插回线可接着做；中断弹窗说明原因，慢卡一直等不判死。
+- 升级弹窗居中主窗口。
 
 ## 致谢
 
