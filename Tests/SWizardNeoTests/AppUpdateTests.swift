@@ -6,8 +6,8 @@ final class AppUpdateTests: XCTestCase {
     // MARK: - 版本解析与比较
 
     func testCurrentVersionIsUnified100() {
-        XCTAssertEqual(AppVersionInfo.current, "1.0.5")
-        XCTAssertEqual(AppVersionInfo.semantic, SemanticVersion("1.0.5"))
+        XCTAssertEqual(AppVersionInfo.current, "1.0.6")
+        XCTAssertEqual(AppVersionInfo.semantic, SemanticVersion("1.0.6"))
     }
 
     func testParseStripsVPrefixAndBuildMetadata() {

@@ -465,6 +465,12 @@ public final class InstallationCoordinator {
     /// 收尾谁先到谁执行，其余等同一任务结果。日志在任务
     /// 内打，保证等它的人（安装任务收尾）返回时日志已在。
     private func forceDisconnectOnce(generation: Int) async -> Bool {
+        // reset() 只 cancel 旧任务不等收尾：旧任务迟到走到这里
+        // 时，新安装可能已经 connect 上同一 transport。此时对设备
+        // 执行 SET_CONFIGURATION 0 + reset 会把新会话打断（表现为
+        // 瞬间断线并烧掉重连预算）。旧代次一律不动设备——死会话
+        // 的半开 gadget 由新安装的连接流程重建，无需旧任务代劳。
+        guard generation == installGeneration else { return false }
         if forceDisconnectGeneration == generation,
            let existing = forceDisconnectTask {
             return await existing.value

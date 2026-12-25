@@ -533,6 +533,7 @@ private final class FTPUploadSession: @unchecked Sendable {
                 if line.hasSuffix("\r") { line.removeLast() }
                 return line
             }
+            if registry.isCancelled { throw CancellationError() }
             var buffer = [UInt8](repeating: 0, count: 4096)
             let received = recv(controlFD, &buffer, buffer.count, 0)
             if received > 0 {
@@ -551,6 +552,9 @@ private final class FTPUploadSession: @unchecked Sendable {
     private func sendAll(_ fd: Int32, data: Data) throws {
         var offset = 0
         while offset < data.count {
+            // 部分发送成功后也要查取消：取消已 close(fd) 时
+            // fd 号可能被复用，再 send 会写进无关 socket。
+            if registry.isCancelled { throw CancellationError() }
             let result = data.withUnsafeBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return send(fd, base.advanced(by: offset),

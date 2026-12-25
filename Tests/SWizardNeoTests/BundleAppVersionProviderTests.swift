@@ -33,7 +33,7 @@ final class BundleAppVersionProviderTests: XCTestCase {
     func testDisplayVersionFallsBackToUnifiedCurrentWhenMissing() {
         let provider = BundleAppVersionProvider { nil }
 
-        XCTAssertEqual(provider.displayVersion, "1.0.5")
+        XCTAssertEqual(provider.displayVersion, "1.0.6")
         XCTAssertEqual(provider.displayVersion, AppVersionInfo.current)
     }
 

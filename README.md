@@ -123,6 +123,12 @@ The script builds the app, installs it to `/Applications`, and launches it.
 
 ## Changelog
 
+### v1.0.6
+
+- Fixed transfer speed dropping to zero during fast DBI/MTP installs.
+- Resetting an install can no longer disconnect a newly started session.
+- FTP cancellation is checked during send/receive to avoid writing to a reused socket.
+
 ### v1.0.5
 
 - Upgrade safety: resume/rollback now verify the SD card identity, so swapping cards mid-dialog can no longer delete files on the wrong card.

@@ -33,11 +33,18 @@ public final class SpeedCalculator: @unchecked Sendable {
         if let last = samples.last {
             let dt = timestamp.timeIntervalSince(last.timestamp)
             if dt < 0.25 {
+                // 批量到达：不更新瞬时速率（避免几十 MB 除以毫秒
+                // 级间隔爆表），但时间戳必须前进到本样本时刻，
+                // lastIncreaseAt 同理。旧实现把合并样本冻结在链首
+                // 时刻：DBI 1MB 块 ×25 次/秒的高频回调下全部样本
+                // 挤在同一时间戳上，停滞判据 5 秒后恒真——传输
+                // 全速进行，界面却显示 0 速度、ETA 消失。
                 if totalBytes > last.totalBytes {
-                    lastIncreaseAt = last.timestamp
+                    lastIncreaseAt = timestamp
                 }
-                samples[samples.count - 1] = (timestamp: last.timestamp,
+                samples[samples.count - 1] = (timestamp: timestamp,
                                               totalBytes: max(last.totalBytes, totalBytes))
+                pruneOldSamples(relativeTo: timestamp)
                 return
             }
             if totalBytes > last.totalBytes {
