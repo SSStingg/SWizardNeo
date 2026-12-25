@@ -44,6 +44,22 @@ final class MTPFileManagerState {
         case failed(String)
     }
 
+    /// 上传提示通道（与 errorMessage 分开）：提示不是
+    /// 错误，不许借红色错误横幅显示。info=部分成功
+    /// 的汇总（已加入 N 个、忽略 M 个），warning=文件
+    /// 被拒/放错位置的指路、分区限制等需用户改动作
+    /// 的提示；真失败（未连接、传输失败）仍走
+    /// errorMessage 红色横幅。
+    enum UploadNoticeLevel: Equatable {
+        case info
+        case warning
+    }
+
+    struct UploadNotice: Equatable {
+        let message: String
+        let level: UploadNoticeLevel
+    }
+
     struct Breadcrumb: Identifiable, Equatable, Sendable {
         let name: String
         var itemID: UInt32
@@ -208,7 +224,7 @@ final class MTPFileManagerState {
         let queueIDs: [UUID]
         /// 入队时智能识别的提示（忽略了什么/该放哪），
         /// 执行时显示到横幅，排队批也不丢。
-        var dropNotice: String? = nil
+        var dropNotice: UploadNotice? = nil
     }
 
     enum ConflictDecision: Equatable {
@@ -257,6 +273,8 @@ final class MTPFileManagerState {
     private(set) var isListing = false
     private(set) var listingCount = 0
     var errorMessage: String?
+    /// 上传提示（info/warning 分通道，不显红色，见 UploadNoticeLevel）。
+    var uploadNotice: UploadNotice?
     private(set) var transfer: TransferState?
     /// 上传队列（当前批 + 排队批），传完保留结果供查看，
     /// 下一批新上传开始时清掉旧结果。
@@ -1695,8 +1713,11 @@ final class MTPFileManagerState {
         }
         let targetPathNames = target.pathNames + (folder.map { [$0.name] } ?? [])
         guard storage.canUpload(path: targetPathNames) else {
-            errorMessage = storage.restrictionHint(path: targetPathNames)
-                ?? tr("当前分区不允许上传。")
+            errorMessage = nil
+            uploadNotice = UploadNotice(
+                message: storage.restrictionHint(path: targetPathNames)
+                    ?? tr("当前分区不允许上传。"),
+                level: .warning)
             return
         }
         // 安装入口入队前先展开：不管拖几层文件夹，队列里
@@ -1704,14 +1725,20 @@ final class MTPFileManagerState {
         // 绝不拿顶层文件夹名当一条队列项。非游戏包丢弃并
         // 按类型指路；一个游戏包都没有就不入队、直接提示。
         var urls = urls
-        var dropNotice: String?
+        var dropNotice: UploadNotice?
         if storage.isInstallEntrance {
             let result = DropFileFilter.resolveInstallDrop(urls)
+            // 有包入队、只忽略了不相关文件是部分成功的
+            // info 汇总；一个都没入队是 warning 指路。
             dropNotice = DropFileFilter.installDropNotice(result)
+                .map { UploadNotice(message: $0, level: .info) }
             guard !result.accepted.isEmpty else {
-                errorMessage = dropNotice
-                    ?? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
-                if let dropNotice { log(dropNotice, level: .warning) }
+                errorMessage = nil
+                uploadNotice = UploadNotice(
+                    message: dropNotice?.message
+                        ?? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。"),
+                    level: .warning)
+                if let dropNotice { log(dropNotice.message, level: .warning) }
                 return
             }
             urls = result.accepted
@@ -1909,8 +1936,11 @@ final class MTPFileManagerState {
         let targetPathNames = pending.pathNames + (folder.map { [$0.name] } ?? [])
         guard storage.canUpload(path: targetPathNames) else {
             setQueueStatus(pending.queueIDs, .skipped)
-            errorMessage = storage.restrictionHint(path: targetPathNames)
-                ?? tr("当前分区不允许上传。")
+            errorMessage = nil
+            uploadNotice = UploadNotice(
+                message: storage.restrictionHint(path: targetPathNames)
+                    ?? tr("当前分区不允许上传。"),
+                level: .warning)
             return
         }
         var jobs = expandUploadJobs(urls: urls, queueIDs: pending.queueIDs,
@@ -1926,7 +1956,7 @@ final class MTPFileManagerState {
         // 拖放智能识别：受限分区只收该放的东西，错放的丢弃
         // 并按类型指路；SD 卡/自定义等普通目录不限文件类型。
         // 文件夹已在 expandUploadJobs 递归展开，这里只判文件。
-        var dropNotice: String? = pending.dropNotice
+        var dropNotice: UploadNotice? = pending.dropNotice
         let inModsAndCheats = storage.kind == .installedGames
             && targetPathNames.contains("Mods & Cheats")
         if storage.isInstallEntrance || storage.kind == .saves
@@ -1963,21 +1993,30 @@ final class MTPFileManagerState {
                 }
                 let guidance = DropFileFilter.guidance(for: rejected)
                     .joined(separator: " ")
+                // 本批有文件被拒：warning 指路（不显红色）；
+                // 入队时的 info 汇总与本批指路合并时升级
+                // 为 warning，不丢任一段。
                 if storage.isInstallEntrance {
-                    dropNotice = kept.isEmpty
-                        ? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
-                            + " " + guidance
-                        : trf("已加入 {0} 个游戏包，忽略 {1} 个不相关文件。", kept.count, rejectedFiles.count)
-                            + " " + guidance
+                    dropNotice = UploadNotice(
+                        message: kept.isEmpty
+                            ? tr("安装入口只接受 .nsp / .nsz / .xci / .xcz 游戏包，普通文件请传到 1 · SD 卡。")
+                                + " " + guidance
+                            : trf("已加入 {0} 个游戏包，忽略 {1} 个不相关文件。", kept.count, rejectedFiles.count)
+                                + " " + guidance,
+                        level: .warning)
                 } else {
-                    dropNotice = guidance
+                    dropNotice = UploadNotice(message: guidance,
+                                              level: .warning)
                 }
                 if let enqueueNotice = pending.dropNotice,
                    let filterNotice = dropNotice,
-                   enqueueNotice != filterNotice {
-                    dropNotice = enqueueNotice + " " + filterNotice
+                   enqueueNotice.message != filterNotice.message {
+                    dropNotice = UploadNotice(
+                        message: enqueueNotice.message + " "
+                            + filterNotice.message,
+                        level: .warning)
                 }
-                log(dropNotice ?? "", level: .warning)
+                log(dropNotice?.message ?? "", level: .warning)
             }
             jobs = kept
             if storage.isInstallEntrance {
@@ -1996,8 +2035,9 @@ final class MTPFileManagerState {
             setQueueStatus(pending.queueIDs.filter { !keptIDs.contains($0) },
                            .skipped)
             guard !jobs.isEmpty else {
-                errorMessage = dropNotice
-                    ?? tr("没有可上传的文件。")
+                errorMessage = nil
+                uploadNotice = dropNotice ?? UploadNotice(
+                    message: tr("没有可上传的文件。"), level: .warning)
                 return
             }
         }
@@ -2026,7 +2066,10 @@ final class MTPFileManagerState {
             }
         }
 
-        errorMessage = dropNotice
+        // 本批开传：清旧错误横幅，拖放提示走 info/warning
+        // 通道显示（无提示时一并清掉上一批的残留提示）。
+        errorMessage = nil
+        uploadNotice = dropNotice
         // 整批口径：总字节/起始时间整批一份，速度不按单文件重置
         batchTotalBytes = jobs.reduce(0) { $0 + $1.size }
         batchCompletedBytes = 0

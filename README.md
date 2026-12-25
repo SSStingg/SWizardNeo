@@ -123,6 +123,15 @@ The script builds the app, installs it to `/Applications`, and launches it.
 
 ## Changelog
 
+### v1.0.5
+
+- Upgrade safety: resume/rollback now verify the SD card identity, so swapping cards mid-dialog can no longer delete files on the wrong card.
+- Aborting an upgrade keeps the staging folder and journal if restoring cheats fails, instead of deleting the only copy.
+- Missing-backup and journal-write failures are reported honestly and stop before deleting the old pack.
+- Privileged MTP helper hardening: strict install manifest validation, private staging permissions, zombie cleanup, symlink-safe daemon log.
+- Self-update uses atomic replacement; the app never disappears mid-update.
+- Dead code removed (unused MTP/HTTP/IOUSB paths); upload notices no longer show as red errors; language switching keeps window state.
+
 ### v1.0.4
 
 - MTP works out of the box: helpers are prebuilt and libusb/libmtp are bundled, no Homebrew needed.

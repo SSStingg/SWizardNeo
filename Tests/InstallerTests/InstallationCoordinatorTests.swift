@@ -2,7 +2,6 @@ import XCTest
 @testable import Installer
 @testable import DBIProtocol
 @testable import USBTransport
-@testable import MTPTransport
 @testable import NativeMTPTransport
 import NetworkTransport
 
@@ -852,19 +851,6 @@ final class InstallationCoordinatorTests: XCTestCase {
     }
 }
 
-// MARK: - Private mock for MTP tests (minimal, just enough for coordinator)
-
-private final class MockMTPDevice: MTPDeviceProtocol, @unchecked Sendable {
-    func detectDevices() async throws -> [MTPRawDevice] { throw MTPError.deviceNotFound }
-    func open(device: MTPRawDevice) async throws {}
-    func close() async {}
-    func getStorages() async throws -> [MTPStorage] { [] }
-    func getFolders(storageId: UInt32) async throws -> [MTPFolder] { [] }
-    func sendFile(localPath: String, fileName: String, fileSize: UInt64,
-                  parentFolderId: UInt32, storageId: UInt32,
-                  progress: @escaping @Sendable (UInt64, UInt64) -> Bool) async throws {}
-}
-
 /// Mock MTP session that never prompts for password — fails immediately.
 private final class MockMTPSession: MTPSessionProtocol, @unchecked Sendable {
     var shouldSucceed = false
@@ -883,38 +869,5 @@ private final class MockMTPSession: MTPSessionProtocol, @unchecked Sendable {
         } else {
             throw IOUSBHostError.deviceNotFound
         }
-    }
-}
-
-/// MTP device that fails N times then succeeds — for testing retry behavior.
-private final class RetryableMockMTPDevice: MTPDeviceProtocol, @unchecked Sendable {
-    private var failCount: Int
-    private var callCount = 0
-
-    init(failCount: Int) { self.failCount = failCount }
-
-    func detectDevices() async throws -> [MTPRawDevice] {
-        callCount += 1
-        if callCount <= failCount {
-            throw MTPError.transferFailed("transient")
-        }
-        return [MTPRawDevice(busNumber: 1, deviceNumber: 2, vendorId: NintendoSwitchUSB.vendorID, productId: NintendoSwitchUSB.mtpProductID)]
-    }
-
-    func open(device: MTPRawDevice) async throws {}
-    func close() async {}
-
-    func getStorages() async throws -> [MTPStorage] {
-        [MTPStorage(id: 1, description: "SD", freeSpaceInBytes: 32_000_000_000, maxCapacity: 64_000_000_000)]
-    }
-
-    func getFolders(storageId: UInt32) async throws -> [MTPFolder] {
-        [MTPFolder(id: 10, parentId: 0, storageId: 1, name: "MicroSD Install")]
-    }
-
-    func sendFile(localPath: String, fileName: String, fileSize: UInt64,
-                  parentFolderId: UInt32, storageId: UInt32,
-                  progress: @escaping @Sendable (UInt64, UInt64) -> Bool) async throws {
-        _ = progress(fileSize, fileSize)
     }
 }

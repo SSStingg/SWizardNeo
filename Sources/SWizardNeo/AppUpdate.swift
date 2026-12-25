@@ -7,7 +7,7 @@ import Observation
 /// 应用版本唯一真源：界面、Info.plist（构建脚本读此常量）、更新比较都以它为准。
 /// 发新版时只改这里（或构建时 --version 覆盖），不要再从 git tag 推版本号。
 enum AppVersionInfo {
-    static let current = "1.0.4"
+    static let current = "1.0.5"
     static let githubURL = URL(string: "https://github.com/SSStingg/SWizardNeo")!
     static let latestReleaseAPIURL = URL(
         string: "https://api.github.com/repos/SSStingg/SWizardNeo/releases/latest")!
@@ -680,12 +680,33 @@ final class AppUpdateState {
         }
     }
 
+    /// 原子交换两个同目录条目（renameatx_np + RENAME_SWAP）：
+    /// 任一时刻两个路径都存在，进程被杀/断电也不会出现
+    /// 目标路径空缺。文件系统不支持交换（外置 exFAT 等
+    /// 无 VOL_CAP_INT_RENAME_SWAP）时返回 false 且两边
+    /// 原样不动，调用方改走 replaceItemAt 兜底；其它
+    /// 错误同样两边不动（系统调用失败不做一半）。
+    nonisolated static func atomicSwapItems(
+        _ first: URL, _ second: URL
+    ) -> Bool {
+        renameatx_np(AT_FDCWD, first.path, AT_FDCWD, second.path,
+                     UInt32(RENAME_SWAP)) == 0
+    }
+
     /// 备份替换：新版先 ditto 到目标同目录的暂存目录
-    /// （同卷、完整拷贝），再把旧版挪成备份、新版挪到位；
-    /// 任一步失败都把旧版挪回来。成功后备份不删，返回
-    /// 给调用方在新版启动确认后删除（启动失败回滚靠它）。
-    /// 目标已有不低于更新版本的另一份应用、或目标
-    /// 存在但版本读不到时直接中止。
+    /// （同卷、完整拷贝），再与旧版原子交换——交换前
+    /// 目标是旧版、交换后目标是新版、旧版落在暂存路径，
+    /// 随后改名为备份。两次 moveItem 之间被杀导致应用
+    /// 消失的窗口不存在；交换后、改名前被杀也只是旧版
+    /// 以暂存名残留（目标已有新版，残留由
+    /// cleanupStaleBackups 按版本+年龄双守卫清理），
+    /// 因此不再需要启动恢复扫描去「复活」备份——扫描
+    /// 反而可能把陈年备份误恢复成降级。文件系统不支持
+    /// 原子交换时改走 replaceItemAt（同卷、带备份名、
+    /// 不删备份，Apple 保证不丢数据）。成功后备份不删，
+    /// 返回给调用方在新版启动确认后删除（启动失败回滚
+    /// 靠它）。目标已有不低于更新版本的另一份应用、或
+    /// 目标存在但版本读不到时直接中止。
     @discardableResult
     nonisolated static func replaceInstalledApp(
         with newAppURL: URL,
@@ -697,65 +718,95 @@ final class AppUpdateState {
         try checkTargetVersion(targetAppURL: target,
                                expectedVersion: expectedVersion)
         let directory = target.deletingLastPathComponent()
-        let staging = directory.appendingPathComponent(
-            ".\(target.lastPathComponent).update-\(UUID().uuidString)")
-        // 备份名编码生成时间（t<epoch>）：备份是旧 app 目录
-        // move 改名，目录 mtime 保留旧值，只靠 mtime 算年龄
-        // 会让刚生成的备份被当成陈年备份提前清理。编码时间
+        // 暂存/备份名都编码生成时间（t<epoch>）：两者都是
+        // app 目录改名而来、mtime 保留旧值，只靠 mtime 算
+        // 年龄会把刚生成的当成陈年残留提前清理。编码时间
         // 是清理年龄守卫的权威依据（见 cleanupStaleBackups）。
+        let stamp = Int(Date().timeIntervalSince1970)
+        let staging = directory.appendingPathComponent(
+            ".\(target.lastPathComponent).update-t\(stamp)-\(UUID().uuidString)")
         let backup = directory.appendingPathComponent(
-            ".\(target.lastPathComponent).backup-t\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString)")
-        var hadExistingTarget = false
+            ".\(target.lastPathComponent).backup-t\(stamp)-\(UUID().uuidString)")
         do {
             try runProcess("/usr/bin/ditto", [newAppURL.path, staging.path])
             // 去掉隔离属性，避免新版首次启动被 Gatekeeper 拦。
             _ = try? runProcess("/usr/bin/xattr",
                                 ["-dr", "com.apple.quarantine", staging.path])
-            if fm.fileExists(atPath: target.path) {
-                try fm.moveItem(at: target, to: backup)
-                hadExistingTarget = true
-                // 显式刷新备份目录 mtime 到生成时刻（best-effort，
-                // 旧目录 move 改名保留的原 mtime 不能代表备份年龄；
-                // 刷不动也不中止，备份名里的编码时间兜底）。
-                try? fm.setAttributes([.modificationDate: Date()],
-                                      ofItemAtPath: backup.path)
-            }
-            do {
+            guard fm.fileExists(atPath: target.path) else {
+                // 本来就没有旧版：单次同目录改名即原子落位，
+                // 失败则目标仍不存在、暂存由外层 catch 清掉。
                 try fm.moveItem(at: staging, to: target)
+                return InstallReplacement(targetAppURL: target,
+                                          backupAppURL: nil)
+            }
+            if atomicSwapItems(staging, target) {
+                // 已交换：目标是新版，旧版在暂存路径。改名
+                // 成备份失败也不算替换失败——旧版就以暂存
+                // 路径作备份返回，启动确认后照删、回滚照用，
+                // 绝不在新版已落位后报错宣称已恢复旧版。
+                var backupURL = staging
+                do {
+                    try fm.moveItem(at: staging, to: backup)
+                    backupURL = backup
+                } catch {
+                    // 改名失败：旧版留在暂存路径作备份（见上）
+                }
+                // 显式刷新备份目录 mtime 到生成时刻
+                // （best-effort，名字里的编码时间兜底）。
+                try? fm.setAttributes([.modificationDate: Date()],
+                                      ofItemAtPath: backupURL.path)
+                return InstallReplacement(targetAppURL: target,
+                                          backupAppURL: backupURL)
+            }
+            // 交换失败也可能是目标刚被外部删掉：此时没有
+            // 旧版可备份，单次改名落位即可，不走替换。
+            guard fm.fileExists(atPath: target.path) else {
+                try fm.moveItem(at: staging, to: target)
+                return InstallReplacement(targetAppURL: target,
+                                          backupAppURL: nil)
+            }
+            // 文件系统不支持原子交换：replaceItemAt 同卷
+            // 替换并保留备份。失败时按现场对账，不盲目
+            // 宣称已恢复。
+            do {
+                _ = try fm.replaceItemAt(
+                    target, withItemAt: staging,
+                    backupItemName: backup.lastPathComponent,
+                    options: [.usingNewMetadataOnly,
+                              .withoutDeletingBackupItem])
             } catch {
-                // 新版没到位：把旧版挪回来，当前应用保持原样。
-                if fm.fileExists(atPath: backup.path),
-                   !fm.fileExists(atPath: target.path) {
-                    try? fm.moveItem(at: backup, to: target)
+                if fm.fileExists(atPath: target.path),
+                   fm.fileExists(atPath: backup.path),
+                   !fm.fileExists(atPath: staging.path) {
+                    // 新版已落位、旧版已成备份，只是收尾
+                    // 报错：按替换成功处理，启动确认把关。
+                    try? fm.setAttributes(
+                        [.modificationDate: Date()],
+                        ofItemAtPath: backup.path)
+                    return InstallReplacement(targetAppURL: target,
+                                              backupAppURL: backup)
                 }
                 throw error
             }
-            return InstallReplacement(
-                targetAppURL: target,
-                backupAppURL: hadExistingTarget ? backup : nil)
+            try? fm.setAttributes([.modificationDate: Date()],
+                                  ofItemAtPath: backup.path)
+            return InstallReplacement(targetAppURL: target,
+                                      backupAppURL: backup)
         } catch {
+            // 走到这里时交换/替换均未完成（完成路径已
+            // return）：旧版仍在目标原位，或目标原本就
+            // 不存在。只清暂存；万一目标缺失而备份在
+            // （replaceItemAt 中途失败），先把备份挪回。
             try? fm.removeItem(at: staging)
-            // 补全回滚：旧版已挪成备份、新版没到位时把备份挪回原位
-            // （内层已恢复则 target 存在，此处不重复动）。
-            // 恢复仍失败则保留备份不删，并在错误里给出路径供手动恢复，
-            // 且文案分流，绝不宣称已恢复。
             var detail = error.localizedDescription
             var restoreFailed = false
-            if hadExistingTarget,
-               !fm.fileExists(atPath: target.path) {
-                if fm.fileExists(atPath: backup.path) {
-                    do {
-                        try fm.moveItem(at: backup, to: target)
-                    } catch {
-                        restoreFailed = true
-                        detail += trf("；旧版备份保留在 {0}，可手动恢复",
-                                      backup.path)
-                    }
-                } else {
-                    // 旧版已挪成备份、备份却不见了：恢复无从谈起，
-                    // 文案绝不宣称已恢复当前应用。
+            if !fm.fileExists(atPath: target.path),
+               fm.fileExists(atPath: backup.path) {
+                do {
+                    try fm.moveItem(at: backup, to: target)
+                } catch {
                     restoreFailed = true
-                    detail += trf("；旧版备份已不存在（{0}），未能恢复",
+                    detail += trf("；旧版备份保留在 {0}，可手动恢复",
                                   backup.path)
                 }
             }
@@ -769,10 +820,14 @@ final class AppUpdateState {
         }
     }
 
-    /// 新版启动失败回滚：把新版挪开、旧版备份挪回原位，
-    /// 成功后删掉挪开的新版。回滚本身失败时尽量把新版
-    /// 放回原位（至少还有一份应用在），错误文案不宣称
-    /// 已恢复，并给出备份路径供手动恢复。
+    /// 新版启动失败回滚：新版与旧版备份原子交换（目标
+    /// 任一时刻都有应用在），交换后备份路径里是新版，
+    /// 删掉即完成；交换后被杀也只是新版以备份名残留、
+    /// 目标已是旧版。文件系统不支持交换时改走
+    /// replaceItemAt（新版挪到 failed 名保留、旧版落位，
+    /// 成功后删 failed）。回滚本身失败时目标仍是新版、
+    /// 备份原样保留，错误文案不宣称已恢复，并给出
+    /// 备份路径供手动恢复。
     nonisolated static func rollbackReplacement(
         _ replacement: InstallReplacement
     ) throws {
@@ -788,39 +843,75 @@ final class AppUpdateState {
             // 一份应用都不剩），保留目标并报错。
             throw AppUpdateError.backupMissing(path: backup.path)
         }
+        guard fm.fileExists(atPath: target.path) else {
+            // 目标已不在（外部删掉）：单次改名把旧版放回。
+            do {
+                try fm.moveItem(at: backup, to: target)
+            } catch {
+                let detail = error.localizedDescription
+                    + trf("；旧版备份保留在 {0}，可手动恢复", backup.path)
+                throw AppUpdateError.replaceFailedBackupKept(detail: detail)
+            }
+            return
+        }
+        if atomicSwapItems(backup, target) {
+            // 目标已是旧版，备份路径里是启动不了的新版。
+            try? fm.removeItem(at: backup)
+            return
+        }
         let failed = target.deletingLastPathComponent()
             .appendingPathComponent(
-                ".\(target.lastPathComponent).failed-\(UUID().uuidString)")
-        var movedNewAside = false
+                ".\(target.lastPathComponent).failed-t\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString)")
         do {
-            if fm.fileExists(atPath: target.path) {
-                try fm.moveItem(at: target, to: failed)
-                movedNewAside = true
-            }
-            try fm.moveItem(at: backup, to: target)
+            _ = try fm.replaceItemAt(
+                target, withItemAt: backup,
+                backupItemName: failed.lastPathComponent,
+                options: [.usingNewMetadataOnly,
+                          .withoutDeletingBackupItem])
         } catch {
-            // 旧版没挪回来：把新版放回原位，备份保留。
-            if movedNewAside, !fm.fileExists(atPath: target.path) {
-                try? fm.moveItem(at: failed, to: target)
+            if fm.fileExists(atPath: target.path),
+               fm.fileExists(atPath: failed.path),
+               !fm.fileExists(atPath: backup.path),
+               appVersion(at: target) != nil {
+                // 旧版已落位、新版在 failed 名下，只是
+                // 收尾报错：删 failed，按回滚成功处理。
+                try? fm.removeItem(at: failed)
+                return
             }
-            let detail = error.localizedDescription
-                + trf("；旧版备份保留在 {0}，可手动恢复", backup.path)
+            // 回滚没完成：目标与备份按现场如实报。目标
+            // 缺失而备份还在就先挪回；挪不回才报保留路径。
+            var detail = error.localizedDescription
+            if !fm.fileExists(atPath: target.path),
+               fm.fileExists(atPath: backup.path) {
+                do {
+                    try fm.moveItem(at: backup, to: target)
+                    return
+                } catch {
+                    // 挪不回：走下方保留路径报错
+                }
+                detail += trf("；旧版备份保留在 {0}，可手动恢复",
+                              backup.path)
+            } else if fm.fileExists(atPath: backup.path) {
+                detail += trf("；旧版备份保留在 {0}，可手动恢复",
+                              backup.path)
+            }
             throw AppUpdateError.replaceFailedBackupKept(detail: detail)
         }
         try? fm.removeItem(at: failed)
     }
 
-    /// 备份生成时间：优先解析备份名编码的 t<epoch>
-    /// （生成时写入，见 replaceInstalledApp）；无编码的
-    /// 旧格式备份回落目录 mtime。备份是旧 app 目录 move
-    /// 改名、mtime 保留旧值，只靠 mtime 会让刚生成的
-    /// 备份年龄虚高、被年龄守卫提前放行删除。
+    /// 备份/暂存残留的生成时间：优先解析名字编码的
+    /// t<epoch>（生成时写入，见 replaceInstalledApp）；
+    /// 无编码的旧格式备份回落目录 mtime。这些目录都是
+    /// app 目录改名而来、mtime 保留旧值，只靠 mtime 会
+    /// 让刚生成的年龄虚高、被年龄守卫提前放行删除。
     nonisolated static func backupCreationDate(
         name: String,
         modified: Date?
     ) -> Date? {
-        let prefix = ".SWizardNeo.app.backup-t"
-        if name.hasPrefix(prefix) {
+        for kind in ["backup", "update", "failed"] {
+            let prefix = ".SWizardNeo.app.\(kind)-t"
+            guard name.hasPrefix(prefix) else { continue }
             let digits = name.dropFirst(prefix.count)
                 .prefix { $0.isNumber }
             // epoch 至少 10 位，与旧格式 UUID 首段（8 位）
@@ -832,12 +923,17 @@ final class AppUpdateState {
         return modified
     }
 
-    /// 清理旧版备份：只删本应用备份（名前缀
-    /// .SWizardNeo.app.backup-）、版本低于当前运行
-    /// 版本、且生成超过 minimumAge 的备份。版本守卫
-    /// 保证新版真启动过才删；年龄守卫防止更新流程中
-    /// 刚启动的新实例把旧实例启动确认窗口内的备份
-    /// 提前删掉。年龄按备份名编码的生成时间算。
+    /// 清理旧版备份与更新残留：只删本应用的备份/
+    /// 暂存/回滚残留（名前缀 .SWizardNeo.app.backup- /
+    /// .update- / .failed-）、版本低于当前运行版本、
+    /// 且生成超过 minimumAge 的。版本守卫保证新版真
+    /// 启动过才删，也保护进行中的更新暂存（里面是比
+    /// 当前运行版更新的新版，绝不误删）；年龄守卫防止
+    /// 更新流程中刚启动的新实例把旧实例启动确认窗口
+    /// 内的备份提前删掉。年龄按名字编码的生成时间算。
+    /// 这只是残留清理，绝不把残留「恢复」到目标位置：
+    /// 原子交换后目标任一时刻都有应用，无需复活扫描，
+    /// 误复活反而可能把陈年旧版降级盖回去。
     nonisolated static func cleanupStaleBackups(
         currentVersion: SemanticVersion,
         directories: [URL]? = nil,
@@ -861,8 +957,11 @@ final class AppUpdateState {
                 let modified = (try? child.resourceValues(
                     forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate
-                guard name.hasPrefix(".SWizardNeo.app.backup-"),
-                      name.count > ".SWizardNeo.app.backup-".count,
+                guard [".SWizardNeo.app.backup-",
+                       ".SWizardNeo.app.update-",
+                       ".SWizardNeo.app.failed-"].contains(
+                        where: { name.hasPrefix($0)
+                            && name.count > $0.count }),
                       let backupVersion = appVersion(at: child),
                       backupVersion < currentVersion,
                       let created = backupCreationDate(

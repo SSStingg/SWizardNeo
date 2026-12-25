@@ -209,10 +209,14 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
         onLog(tr("正在请求管理员权限以启动文件管理守护进程…"))
         // 守护进程自己 double-fork + setsid 脱离，父进程立即退出；
         // osascript 环境无控制终端，nohup 会报 can't detach from console。
+        // 输出一律 >/dev/null：root shell 若 >>daemon.log 会跟随
+        // 预埋的符号链接以 root 追加任意文件；daemon.log 改由
+        // mtpd 校验工作目录后 O_NOFOLLOW|O_EXCL 自行打开。
+        // 也不能让守护进程继承 osascript 的输出管道，否则
+        // readDataToEndOfFile 等不到 EOF、启动挂死。
         let shellCommand = "\(MTPHelperLocator.shellQuoted(helperPath)) "
             + "\(MTPHelperLocator.shellQuoted(base.path)) \(getuid()) "
-            + ">>\(MTPHelperLocator.shellQuoted(base.path + "/daemon.log")) "
-            + "2>&1 && echo SWIZARD_DAEMON_STARTED"
+            + ">/dev/null 2>&1 && echo SWIZARD_DAEMON_STARTED"
         do {
             try await runPrivilegedShell(shellCommand)
         } catch {

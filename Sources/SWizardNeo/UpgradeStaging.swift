@@ -60,24 +60,249 @@ enum UpgradeStagingEngine {
             .appendingPathComponent("upgrade-journal.json")
     }
 
+    /// 双写结果（结构化）：Mac 断点与卡上标记各自成败，
+    /// 调用方按阶段分级门控——删旧前任一失败中止，
+    /// 删旧后（stage 5/6）只警告不中止。标记只在暂存
+    /// 已建时才算应写（markerExpected），暂存未建时
+    /// 不写标记不算失败，建好后调用方再存一次。
+    struct JournalSaveResult: Equatable, Sendable {
+        var macSaved = false
+        var markerSaved = false
+        var markerExpected = false
+        var macError: String?
+        var markerError: String?
+        var isComplete: Bool {
+            macSaved && (!markerExpected || markerSaved)
+        }
+        var failureDescription: String? {
+            guard !isComplete else { return nil }
+            var parts: [String] = []
+            if !macSaved {
+                parts.append(trf("Mac 升级记录保存失败：{0}",
+                                 macError ?? tr("未知错误")))
+            }
+            if markerExpected, !markerSaved {
+                parts.append(trf("卡上升级标记保存失败：{0}",
+                                 markerError ?? tr("未知错误")))
+            }
+            return parts.joined(separator: "；")
+        }
+    }
+
+    @discardableResult
     static func saveJournal(_ journal: Journal, backupRoot: URL,
-                            volumeURL: URL?) {
+                            volumeURL: URL?) -> JournalSaveResult {
+        var result = JournalSaveResult()
         var copy = journal
         copy.updatedAt = ISO8601DateFormatter().string(from: Date())
-        guard let data = try? JSONEncoder().encode(copy) else { return }
+        let staging = volumeURL.map { stagingURL(volumeURL: $0) }
+        result.markerExpected = staging.map {
+            FileManager.default.fileExists(atPath: $0.path)
+        } ?? false
+        let data: Data
+        do {
+            data = try JSONEncoder().encode(copy)
+        } catch {
+            result.macError = error.localizedDescription
+            if result.markerExpected {
+                result.markerError = error.localizedDescription
+            }
+            return result
+        }
         let macURL = journalURL(backupRoot: backupRoot)
-        try? FileManager.default.createDirectory(
-            at: macURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true)
-        try? data.write(to: macURL, options: [.atomic])
-        if let volumeURL {
-            let staging = stagingURL(volumeURL: volumeURL)
-            if FileManager.default.fileExists(atPath: staging.path) {
-                try? data.write(
+        do {
+            try FileManager.default.createDirectory(
+                at: macURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true)
+            try data.write(to: macURL, options: [.atomic])
+            result.macSaved = true
+        } catch {
+            result.macError = error.localizedDescription
+        }
+        if result.markerExpected, let staging {
+            do {
+                try data.write(
                     to: staging.appendingPathComponent(markerName),
                     options: [.atomic])
+                result.markerSaved = true
+            } catch {
+                result.markerError = error.localizedDescription
             }
         }
+        return result
+    }
+
+    // MARK: - 卷身份校验
+
+    /// journal 与当前卷的身份关系：双方都有 UUID 才比得出
+    /// 对错；任一缺 UUID 为 unverifiable（无 UUID 卷兼容，
+    /// 靠卡上标记证明，见 validateResumeIdentity）。
+    enum JournalVolumeMatch: Equatable, Sendable {
+        case match, mismatch, unverifiable
+    }
+
+    static func journalVolumeMatch(journal: Journal,
+                                   volumeUUID: String?)
+        -> JournalVolumeMatch {
+        guard let recordUUID = journal.volumeUUID,
+              let volumeUUID else { return .unverifiable }
+        return recordUUID == volumeUUID ? .match : .mismatch
+    }
+
+    /// 两次观测是否为同一张卡：都有 UUID 比 UUID（重挂
+    /// 新路径算同一张），否则退回比路径。
+    static func sameVolumeIdentity(oldURL: URL, oldUUID: String?,
+                                   newURL: URL, newUUID: String?)
+        -> Bool {
+        if let oldUUID, let newUUID { return oldUUID == newUUID }
+        return oldURL.standardizedFileURL.path
+            == newURL.standardizedFileURL.path
+    }
+
+    /// 续做/回滚执行前身份校验：UUID 明确对不上直接拒；
+    /// UUID 证明不了时（无 UUID 卷/旧记录无 UUID）靠卡上
+    /// 暂存标记与 journal 对照证明（整合包路径+清单一致，
+    /// 标记 UUID 与 journal 不冲突）。暂存不在又证明不了
+    /// 身份时，继续升级（会删文件）与已删旧回滚（会把
+    /// 备份写回卡）一律拒；删旧前回滚暂存不在只清 Mac
+    /// 记录、不动卡，放行。返回 nil 放行，否则拒绝原因。
+    static func validateResumeIdentity(journal: Journal,
+                                       volumeURL: URL,
+                                       volumeUUID: String?,
+                                       forRollback: Bool) -> String? {
+        if journalVolumeMatch(journal: journal,
+                              volumeUUID: volumeUUID) == .mismatch {
+            return tr("升级记录属于另一张 SD 卡，已取消，未动当前卡上任何文件。")
+        }
+        let staging = stagingURL(volumeURL: volumeURL)
+        let stagingExists = FileManager.default.fileExists(
+            atPath: staging.path)
+        if stagingExists, let marker = loadMarker(volumeURL: volumeURL) {
+            let markerUUIDConflict = marker.volumeUUID != nil
+                && journal.volumeUUID != nil
+                && marker.volumeUUID != journal.volumeUUID
+            if marker.packPath != journal.packPath
+                || marker.manifest != journal.manifest
+                || markerUUIDConflict {
+                return tr("卡上暂存标记与升级记录对不上，已取消，未动当前卡上任何文件。")
+            }
+            return nil
+        }
+        if journalVolumeMatch(journal: journal,
+                              volumeUUID: volumeUUID) == .match {
+            return nil
+        }
+        if !stagingExists, forRollback, journal.stage < 4 {
+            return nil
+        }
+        return tr("无法确认当前 SD 卡就是上次升级那张卡，已取消，未动当前卡上任何文件。")
+    }
+
+    // MARK: - 备份记录分档
+
+    /// journal.backupDirectory 缺失时的分档：合法空备份
+    /// （无旧条目可删、本就没什么可备份）不误伤；旧文件
+    /// 尚存可重新备份/安全中止并如实说未删；旧已删或
+    /// 已部分删除则绝不能清暂存，保留引导继续完成升级。
+    enum BackupRecordState: Equatable, Sendable {
+        case recorded
+        case legitEmpty
+        case oldIntact
+        case oldGoneOrPartial
+    }
+
+    static func backupRecordState(journal: Journal,
+                                  volumeURL: URL) -> BackupRecordState {
+        if journal.backupDirectory != nil { return .recorded }
+        let effectiveDeleteNames = journal.deleteNames.filter { name in
+            !SDCardKeepHint.folderNames.contains(name.lowercased())
+                && !SDCardUpgradePlan.isSystemEntry(name)
+                && name != stagingName
+        }
+        if effectiveDeleteNames.isEmpty, journal.backupFileCount == 0 {
+            return .legitEmpty
+        }
+        // stage 5/6 删除阶段已过，根目录同名条目是新包的，
+        // 存在也不能证明旧文件尚存。
+        guard journal.stage < 5 else { return .oldGoneOrPartial }
+        let rootNames = Set(((try? FileManager.default
+            .contentsOfDirectory(atPath: volumeURL.path)) ?? [])
+            .map { $0.lowercased() })
+        let allPresent = effectiveDeleteNames.allSatisfy {
+            rootNames.contains($0.lowercased())
+        }
+        return allPresent ? .oldIntact : .oldGoneOrPartial
+    }
+
+    // MARK: - 删旧前中止清理
+
+    enum AbortCleanupResult: Equatable, Sendable {
+        case cleaned
+        /// contents 移回失败：暂存与 journal 均保留，
+        /// 金手指唯一副本还在暂存里，绝不能删。
+        case moveBackFailed(String)
+        /// 暂存删除失败：journal 保留，重连可再处理。
+        case stagingRemovalFailed(String)
+    }
+
+    /// 删旧前中止清理：contents 移回成功才删暂存、清
+    /// journal；任一步失败保留暂存与 journal 并如实
+    /// 返回，调用方重弹续做/回滚。moveBack 可注入
+    /// 做失败合成测试，nil 用真实移回。
+    static func abortCleanup(
+        volumeURL: URL, backupRoot: URL,
+        newContentsPaths: [String],
+        moveBack: (() throws -> Void)? = nil) -> AbortCleanupResult {
+        do {
+            if let moveBack {
+                try moveBack()
+            } else {
+                try moveContentsBack(
+                    volumeURL: volumeURL,
+                    newContentsPaths: newContentsPaths)
+            }
+        } catch let error as UpgradeBackupEngine.BackupError {
+            return .moveBackFailed(error.text)
+        } catch {
+            return .moveBackFailed(error.localizedDescription)
+        }
+        do {
+            try FileManager.default.removeItem(
+                at: stagingURL(volumeURL: volumeURL))
+        } catch {
+            // 暂存本就不存在不算失败（第 1 步建暂存前中止）。
+            if FileManager.default.fileExists(
+                atPath: stagingURL(volumeURL: volumeURL).path) {
+                return .stagingRemovalFailed(
+                    error.localizedDescription)
+            }
+        }
+        syncVolume(volumeURL)
+        clearJournal(backupRoot: backupRoot)
+        return .cleaned
+    }
+
+    /// 有界等后台 worker 真退出：超时返回 false，调用方
+    /// 保留暂存与 journal，绝不与仍在写的 worker 并发
+    /// 删暂存/回滚。
+    static func waitForWorkers(counter: InFlightCounter,
+                               baseline: Int,
+                               timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(max(timeout, 0))
+        while counter.current > baseline {
+            if Date() >= deadline { return false }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return true
+    }
+
+    /// 自家半成品临时名（拷贝写一半的 .swz-partial-<UUID>）：
+    /// 迁入根目录/合并时一律过滤不迁入，留暂存里随清理删。
+    static func isPartialEntryName(_ name: String) -> Bool {
+        let prefix = ".swz-partial-"
+        guard name.hasPrefix(prefix) else { return false }
+        return UUID(uuidString: String(
+            name.dropFirst(prefix.count))) != nil
     }
 
     static func loadJournal(backupRoot: URL) -> Journal? {
@@ -204,13 +429,14 @@ enum UpgradeStagingEngine {
                                withIntermediateDirectories: true)
         let target = oldAtmosphere.appendingPathComponent(
             "contents", isDirectory: true)
-        if fm.fileExists(atPath: target.path) {
-            try mergeMove(from: stagedContents, into: target,
-                          sourceWins: true)
-            try? fm.removeItem(at: stagedContents)
-        } else {
-            try fm.moveItem(at: stagedContents, to: target)
-        }
+        // 一律递归合并移回（不整棵 moveItem）：合并过程
+        // 过滤 .swz-partial-* 半成品不迁入，半成品留暂存
+        // 随暂存清理删除。
+        try fm.createDirectory(at: target,
+                               withIntermediateDirectories: true)
+        try mergeMove(from: stagedContents, into: target,
+                      sourceWins: true)
+        try? fm.removeItem(at: stagedContents)
     }
 
     /// 暂存移到根目录：逐顶层条目移动，目标已存在时
@@ -223,7 +449,8 @@ enum UpgradeStagingEngine {
         guard fm.fileExists(atPath: staging.path) else { return }
         for child in try fm.contentsOfDirectory(
             at: staging, includingPropertiesForKeys: nil)
-        where child.lastPathComponent != markerName {
+        where child.lastPathComponent != markerName
+            && !isPartialEntryName(child.lastPathComponent) {
             let target = volumeURL.appendingPathComponent(
                 child.lastPathComponent)
             try moveEntry(from: child, to: target)
@@ -336,6 +563,22 @@ enum UpgradeStagingEngine {
             }
             return .resume(stage: 3)
         case 4, 5, 6:
+            // 备份记录缺失分档：旧尚存退回第 3 步重新
+            // 备份再删；旧已删无法回滚，弹窗明说并引导
+            // 继续完成（暂存与记录保留）；合法空备份与
+            // 有记录的照常续做。
+            switch backupRecordState(journal: record,
+                                     volumeURL: volumeURL) {
+            case .oldIntact:
+                return stagingComplete
+                    ? .resume(stage: 3)
+                    : .askUser(reason: tr("暂存文件不完整。"))
+            case .oldGoneOrPartial:
+                return .askUser(reason: tr(
+                    "自动备份记录缺失，旧文件已删除，无法回滚到升级前。暂存与升级记录已保留，请选择继续升级完成放入新文件。"))
+            case .recorded, .legitEmpty:
+                break
+            }
             // 已删旧或正在移动：暂存或根目录必有完整新包。
             if stagingComplete || rootHasNew {
                 return .resume(stage: record.stage)
@@ -403,7 +646,8 @@ enum UpgradeStagingEngine {
                                   sourceWins: Bool = true) throws {
         let fm = FileManager.default
         for child in try fm.contentsOfDirectory(
-            at: source, includingPropertiesForKeys: [.isDirectoryKey]) {
+            at: source, includingPropertiesForKeys: [.isDirectoryKey])
+        where !isPartialEntryName(child.lastPathComponent) {
             let destination = target.appendingPathComponent(
                 child.lastPathComponent)
             let childIsDir = (try? child.resourceValues(
@@ -442,5 +686,64 @@ enum UpgradeStagingEngine {
             if targetExists { try fm.removeItem(at: target) }
             try fm.moveItem(at: source, to: target)
         }
+    }
+}
+
+/// 旧记录兼容：格式不变（编码仍是同一组字段），解码
+/// 缺字段用默认值，旧版本写的 journal/标记缺后来加的
+/// 字段也能读，不因缺字段整条记录作废。
+extension UpgradeStagingEngine.Journal {
+    private enum CodingKeys: String, CodingKey {
+        case stage, packPath, packName, volumeName, volumeUUID
+        case installNames, deleteNames, keepNames, mergeContents
+        case contentsMerged, manifest, directories
+        case newContentsPaths, skippedContentsCount
+        case backupDirectory, backupFileCount, backupBytes
+        case contentsFiles, contentsDirectories, updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        stage = try container.decodeIfPresent(
+            Int.self, forKey: .stage) ?? 1
+        packPath = try container.decodeIfPresent(
+            String.self, forKey: .packPath) ?? ""
+        packName = try container.decodeIfPresent(
+            String.self, forKey: .packName) ?? ""
+        volumeName = try container.decodeIfPresent(
+            String.self, forKey: .volumeName) ?? ""
+        volumeUUID = try container.decodeIfPresent(
+            String.self, forKey: .volumeUUID)
+        installNames = try container.decodeIfPresent(
+            [String].self, forKey: .installNames) ?? []
+        deleteNames = try container.decodeIfPresent(
+            [String].self, forKey: .deleteNames) ?? []
+        keepNames = try container.decodeIfPresent(
+            [String].self, forKey: .keepNames) ?? []
+        mergeContents = try container.decodeIfPresent(
+            Bool.self, forKey: .mergeContents) ?? false
+        contentsMerged = try container.decodeIfPresent(
+            Bool.self, forKey: .contentsMerged) ?? false
+        manifest = try container.decodeIfPresent(
+            [UpgradeStagingEngine.ManifestEntry].self,
+            forKey: .manifest) ?? []
+        directories = try container.decodeIfPresent(
+            [String].self, forKey: .directories) ?? []
+        newContentsPaths = try container.decodeIfPresent(
+            [String].self, forKey: .newContentsPaths) ?? []
+        skippedContentsCount = try container.decodeIfPresent(
+            Int.self, forKey: .skippedContentsCount) ?? 0
+        backupDirectory = try container.decodeIfPresent(
+            String.self, forKey: .backupDirectory)
+        backupFileCount = try container.decodeIfPresent(
+            Int.self, forKey: .backupFileCount) ?? 0
+        backupBytes = try container.decodeIfPresent(
+            UInt64.self, forKey: .backupBytes) ?? 0
+        contentsFiles = try container.decodeIfPresent(
+            [String].self, forKey: .contentsFiles) ?? []
+        contentsDirectories = try container.decodeIfPresent(
+            [String].self, forKey: .contentsDirectories) ?? []
+        updatedAt = try container.decodeIfPresent(
+            String.self, forKey: .updatedAt) ?? ""
     }
 }

@@ -2399,6 +2399,47 @@ static void cleanup_and_exit(int code) {
 }
 
 /*
+ * daemon.log 由 mtpd 自己打开，绝不经 root shell 重定向：
+ * shell 的 >> 会跟随预埋符号链接以 root 追加任意文件。
+ * 调用前 main 已校验工作目录（启动用户所有、0700、非链接）；
+ * 这里 O_NOFOLLOW|O_EXCL 独占新建（工作目录每次启动都是
+ * 新 UUID，日志预先存在即异常，宁可启动失败），fstat 复核
+ * 普通文件且单链接（防硬链接指向系统文件再被 fchown），
+ * 移交启动用户 0600（应用要读日志尾部诊断），dup2 到
+ * stdout/stderr。此后一切报错进日志；double-fork 的孙进程
+ * 继承这两个 fd，不继承 osascript 管道，不会挂死启动等待。
+ */
+static int open_daemon_log(void) {
+    char log_path[PATH_MAX];
+    if (snprintf(log_path, sizeof(log_path), "%s/daemon.log",
+                 g_base_dir) >= (int)sizeof(log_path))
+        return 0;
+    int fd = open(log_path,
+                  O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NOFOLLOW,
+                  0600);
+    if (fd < 0) return 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_nlink != 1 ||
+        fchown(fd, g_owner_uid, (gid_t)-1) != 0 ||
+        fchmod(fd, 0600) != 0) {
+        close(fd);
+        unlink(log_path);
+        return 0;
+    }
+    fflush(NULL);
+    if (dup2(fd, STDOUT_FILENO) < 0 ||
+        dup2(fd, STDERR_FILENO) < 0) {
+        close(fd);
+        return 0;
+    }
+    if (fd > STDERR_FILENO) close(fd);
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IOLBF, 0);
+    return 1;
+}
+
+/*
  * 双重 fork + setsid 自行脱离控制台（osascript 提权环境没有控制
  * 终端，nohup 会报 "can't detach from console" 直接失败）。
  * 一切校验（目录/token/socket）在 fork 前完成；父进程等孙进程
@@ -2445,23 +2486,13 @@ static void daemonize_or_exit(void) {
     }
     umask(0077);
     if (chdir("/") != 0) { /* 切不走也不影响 socket 绝对路径 */ }
-    char log_path[PATH_MAX];
-    if (snprintf(log_path, sizeof(log_path), "%s/daemon.log", g_base_dir) >=
-        (int)sizeof(log_path))
-        log_path[0] = '\0';
-    int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    /* stdout/stderr 已在 main 里 dup2 到 daemon.log
+     * （open_daemon_log），fork 继承，不重开、不跟随链接。 */
     int null_fd = open("/dev/null", O_RDONLY);
     if (null_fd >= 0) {
         dup2(null_fd, STDIN_FILENO);
         if (null_fd > STDERR_FILENO) close(null_fd);
     }
-    if (log_fd >= 0) {
-        dup2(log_fd, STDOUT_FILENO);
-        dup2(log_fd, STDERR_FILENO);
-        if (log_fd > STDERR_FILENO) close(log_fd);
-    }
-    setvbuf(stdout, NULL, _IOLBF, 0);
-    setvbuf(stderr, NULL, _IOLBF, 0);
     pthread_t watchdog_thread, reader_thread;
     if (pthread_create(&watchdog_thread, NULL, cancel_watchdog, NULL) != 0 ||
         pthread_create(&reader_thread, NULL, socket_reader, NULL) != 0) {
@@ -2510,6 +2541,12 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     g_staging_validated = 1;
+    if (!open_daemon_log()) {
+        /* stderr 此刻还是 shell 的 /dev/null，报错无处可去；
+         * 非零退出让 shell 不打印 STARTED，应用报启动失败。
+         * 日志打不开（预埋链接/文件等异常）宁可不启动。 */
+        return 2;
+    }
     /* token 文件读后立即删除，不进 argv/环境变量；严格单行校验 */
     char token_path[PATH_MAX];
     if (snprintf(token_path, sizeof(token_path), "%s/token", g_base_dir) >=

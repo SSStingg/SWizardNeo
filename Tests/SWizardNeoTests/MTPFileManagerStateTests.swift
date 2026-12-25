@@ -100,7 +100,10 @@ final class MTPFileManagerStateTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: file) }
         await state.upload(urls: [file])
         XCTAssertTrue(daemon.uploads.isEmpty)
-        XCTAssertNotNil(state.errorMessage)
+        // 分区限制走 warning 通道，不再红色 errorMessage
+        XCTAssertNotNil(state.uploadNotice)
+        XCTAssertEqual(state.uploadNotice?.level, .warning)
+        XCTAssertNil(state.errorMessage)
     }
 
     func testUploadNewFileSucceeds() async throws {
@@ -727,7 +730,10 @@ final class MTPFileManagerStateTests: XCTestCase {
         XCTAssertTrue(daemon.uploads.isEmpty)
         XCTAssertEqual(state.uploadQueue.map(\.status), [.skipped])
         XCTAssertNil(state.confirmPrompt)
-        XCTAssertNotNil(state.errorMessage)
+        // 全被拒的指路是 warning 上传提示，不借红色错误横幅
+        XCTAssertNil(state.errorMessage)
+        XCTAssertEqual(state.uploadNotice?.level, .warning)
+        XCTAssertNotNil(state.uploadNotice?.message)
     }
 
     /// Mods & Cheats 同口径：只有压缩包的文件夹全被拒，

@@ -80,9 +80,15 @@ struct ContentView: View {
             }
         }
         .font(.system(size: 15))
+        // 不用 .id(语言) 整树重建：那会丢子视图 @State
+        // （日志级别、滚动位置、HSplitView 分隔位置、
+        // 输入框焦点等）。body 已读 languageStore.current
+        // （@Observable），切换语言即失效重绘整棵视图树，
+        // 各子视图 body 重跑、tr() 按新语言取文案，状态
+        // 对象与 @State 原样保留。已生成的日志/横幅文案
+        // 是状态里存的字符串，切换后不回译（与旧行为同）。
         .environment(\.layoutDirection,
                      languageStore.current.isRightToLeft ? .rightToLeft : .leftToRight)
-        .id(languageStore.current.rawValue)
         .background(SWTheme.background)
         .foregroundStyle(SWTheme.textPrimary)
         .tint(SWTheme.accent)

@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import DBIProtocol
 
 /// 取消状态：osascript 是本进程子进程可直接 terminate，但
@@ -53,7 +54,10 @@ private final class MTPCancelState: @unchecked Sendable {
     }
 
     private static func writeCancelFile(_ url: URL) {
-        FileManager.default.createFile(atPath: url.path, contents: Data())
+        // 0600：取消标志只给本用户与 root helper 看。
+        FileManager.default.createFile(
+            atPath: url.path, contents: Data(),
+            attributes: [.posixPermissions: 0o600])
     }
 }
 
@@ -138,7 +142,9 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         // 编译期间取消、osascript 被 terminate 后孤儿 shell
         // 仍把 helper 拉起来时，helper 见标志立即退出。
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("swizardneo_mtp_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        // 0700：清单/取消标志在里面，root helper 读，
+        // 同机其他用户不许看清单、不许抢先落取消标志。
+        try Self.createPrivateDirectory(at: tempDir)
         defer {
             // 取消时保留 tempDir：孤儿 helper 可能还没启动，
             // 删掉取消标志它就会当没取消继续装。目录很小，
@@ -153,7 +159,8 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         // Copy files to /tmp so the privileged (root) process can access them.
         // macOS TCC blocks root from reading user directories.
         let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("swizardneo_install_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        // 0700：暂存的游戏包只给本用户与 root helper。
+        try Self.createPrivateDirectory(at: stagingDir)
         defer { try? FileManager.default.removeItem(at: stagingDir) }
 
         var stagedFiles: [FileToInstall] = []
@@ -195,8 +202,14 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
             files: stagedFiles, targetStorageID: targetStorageID,
             cancelFilePath: cancelFile.path)
         let manifestFile = tempDir.appendingPathComponent("manifest.txt")
-        try manifest.write(to: manifestFile, atomically: true,
-                           encoding: .utf8)
+        // 0600 落盘（不用 atomic 写：其临时文件权限随
+        // umask，清单含暂存路径，不给其他用户看）。
+        guard FileManager.default.createFile(
+            atPath: manifestFile.path,
+            contents: Data(manifest.utf8),
+            attributes: [.posixPermissions: 0o600]) else {
+            throw IOUSBHostError.claimFailed("安装清单写入失败，已中止安装。")
+        }
 
         onLog("正在请求管理员权限…")
 
@@ -271,14 +284,13 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
             handleLine(String(decoding: buffer, as: UTF8.self))
         }
 
-        // 回收退出状态，但取消路径上不无限等：osascript
-        // 已 terminate，2 秒还没退就放弃等待（孤儿 helper
-        // 由取消标志+看门狗收尾）。
-        let waitDeadline = Date().addingTimeInterval(cancelState.isCancelled ? 2 : 30)
-        while process.isRunning && Date() < waitDeadline {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        if !process.isRunning { process.waitUntilExit() }
+        // 回收子进程，绝不留僵尸：等满超时（取消 2 秒、
+        // 正常 30 秒）还没退就 terminate，宽限 2 秒仍不退
+        // SIGKILL，最后 waitUntilExit 摘牌。杀的只是
+        // osascript 本身；root helper 孙进程由取消标志+
+        // 看门狗收尾，不靠信号（本进程无权）。
+        await Self.reapProcess(
+            process, timeout: cancelState.isCancelled ? 2 : 30)
 
         // helper 已回 OK 即全部装完：之后到达的取消（等待退出
         // 期间点取消、看门狗补打 ERROR:已取消）不许把成功
@@ -290,9 +302,44 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         if let errorMessage {
             throw IOUSBHostError.claimFailed(errorMessage)
         }
-        guard resultOK || (process.isRunning == false && process.terminationStatus == 0) else {
-            throw IOUSBHostError.claimFailed("特权 MTP 会话已退出，代码 \(process.isRunning ? -1 : process.terminationStatus)")
+        // 退出码 0 但没回 OK 行也判失败：OK 是「全部装完」
+        // 的唯一凭证，osascript/shell 正常退出不等于装完
+        // （helper 被信号带走、输出截断都可能 0 退出无 OK）。
+        throw IOUSBHostError.claimFailed(
+            "特权 MTP 会话未回报完成（退出代码 \(process.terminationStatus)），已按失败处理，请确认 Switch 上安装结果后重试。")
+    }
+
+    /// 建 0700 私有目录：createDirectory 的 attributes
+    /// 可能被 umask 削掉，再 setAttributes 钉死一次。
+    static func createPrivateDirectory(at url: URL) throws {
+        try FileManager.default.createDirectory(
+            at: url, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    /// 等子进程退出并摘牌，超时逐级强杀，绝不留僵尸：
+    /// timeout 内自然退出最好；超时 terminate（SIGTERM），
+    /// 宽限 2 秒仍不退 SIGKILL；无论哪条路最后都
+    /// waitUntilExit 回收退出状态。
+    static func reapProcess(_ process: Process,
+                            timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
         }
+        if process.isRunning {
+            process.terminate()
+            let graceDeadline = Date().addingTimeInterval(2)
+            while process.isRunning && Date() < graceDeadline {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+        }
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        process.waitUntilExit()
     }
 
     /// 分块暂存拷贝，块间查取消：copyItem 拷几个 GB 期间
@@ -301,7 +348,9 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
                                             cancelState: MTPCancelState) throws {
         let reader = try FileHandle(forReadingFrom: source)
         defer { try? reader.close() }
-        FileManager.default.createFile(atPath: dest.path, contents: nil)
+        FileManager.default.createFile(
+            atPath: dest.path, contents: nil,
+            attributes: [.posixPermissions: 0o600])
         let writer = try FileHandle(forWritingTo: dest)
         defer { try? writer.close() }
         while true {

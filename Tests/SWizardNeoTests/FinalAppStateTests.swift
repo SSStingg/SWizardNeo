@@ -408,6 +408,87 @@ final class FinalAppStateTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: backup.path))
     }
 
+    /// 原子交换：两路径任一时刻都存在，内容互换；
+    /// 替换后不留 .update- 暂存残留，旧版只在备份名下。
+    func testAtomicSwapAndReplaceLeavesNoStagingResidue() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let first = root.appendingPathComponent("first", isDirectory: true)
+        let second = root.appendingPathComponent("second", isDirectory: true)
+        try fm.createDirectory(at: first, withIntermediateDirectories: true)
+        try fm.createDirectory(at: second, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: first.appendingPathComponent("m"))
+        try Data("b".utf8).write(to: second.appendingPathComponent("m"))
+        if AppUpdateState.atomicSwapItems(first, second) {
+            XCTAssertEqual(
+                try String(contentsOf: first.appendingPathComponent("m"),
+                           encoding: .utf8), "b")
+            XCTAssertEqual(
+                try String(contentsOf: second.appendingPathComponent("m"),
+                           encoding: .utf8), "a")
+        }
+        // 不支持交换的文件系统上 atomicSwapItems 返回
+        // false 且两边不动，replaceInstalledApp 改走
+        // replaceItemAt——两种路径下替换结果都须一致。
+        let target = try makeFakeApp(
+            in: root, version: "1.0.2", marker: "old")
+        let pkg = root.appendingPathComponent("pkg", isDirectory: true)
+        let newApp = try makeFakeApp(
+            in: pkg, version: "1.0.3", marker: "new")
+        let replacement = try AppUpdateState.replaceInstalledApp(
+            with: newApp, targetAppURL: target,
+            expectedVersion: SemanticVersion("1.0.3"))
+        XCTAssertEqual(marker(of: target), "new")
+        let backup = try XCTUnwrap(replacement.backupAppURL)
+        XCTAssertEqual(marker(of: backup), "old")
+        let residues = try fm.contentsOfDirectory(atPath: root.path)
+            .filter { $0.contains(".update-") || $0.contains(".failed-") }
+        XCTAssertTrue(residues.isEmpty,
+                      "替换后不留暂存残留：\(residues)")
+    }
+
+    /// 交换后改名前被杀留下的 .update- 残留（旧版）：
+    /// 版本+年龄双守卫齐了才清；进行中更新的暂存
+    /// （版本高于当前运行版）与刚生成的残留不许清。
+    func testCleanupStaleUpdateResidueGuards() throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+        let now = Date()
+        let oldEpoch = Int(now.addingTimeInterval(-3600)
+            .timeIntervalSince1970)
+        func residue(_ name: String, version: String) throws -> URL {
+            let holder = root.appendingPathComponent(
+                "holder-\(name)", isDirectory: true)
+            let app = try makeFakeApp(in: holder, version: version,
+                                      marker: name)
+            let url = root.appendingPathComponent(name)
+            try fm.moveItem(at: app, to: url)
+            try fm.removeItem(at: holder)
+            return url
+        }
+        let staleOld = try residue(
+            ".SWizardNeo.app.update-t\(oldEpoch)-stale", version: "1.0.2")
+        let freshOld = try residue(
+            ".SWizardNeo.app.update-t\(Int(now.timeIntervalSince1970))-fresh",
+            version: "1.0.2")
+        // 进行中更新的暂存：新版高于当前运行版，哪怕
+        // 名字时间已过年龄守卫也不许清。
+        let inProgress = try residue(
+            ".SWizardNeo.app.update-t\(oldEpoch)-inprogress",
+            version: "1.0.4")
+        AppUpdateState.cleanupStaleBackups(
+            currentVersion: SemanticVersion("1.0.3")!,
+            directories: [root], now: now, minimumAge: 300)
+        XCTAssertFalse(fm.fileExists(atPath: staleOld.path),
+                       "旧版暂存残留过年龄守卫应清理")
+        XCTAssertTrue(fm.fileExists(atPath: freshOld.path),
+                      "刚生成的残留不许在启动确认窗口内删")
+        XCTAssertTrue(fm.fileExists(atPath: inProgress.path),
+                      "进行中更新的暂存（更高版本）绝不误删")
+    }
+
     func testRollbackWithMissingBackupKeepsTargetAndThrows() throws {
         let root = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

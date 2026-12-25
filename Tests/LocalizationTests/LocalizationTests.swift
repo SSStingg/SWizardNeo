@@ -36,6 +36,23 @@ final class LocalizationTests: XCTestCase {
         XCTAssertTrue(dynamic.contains("3"))
     }
 
+    /// 参数含 {1} 字样不许被顺序替换二次污染：
+    /// translateDynamic 与 trf 同走单次扫描。
+    func testDynamicSubstitutionDoesNotRescanArguments() {
+        // arg0 本身就是 "{1}"，arg1 是 99：顺序替换会把
+        // arg0 里的 {1} 也换成 99，单次扫描必须原样保留。
+        let dynamic = L10n.translateDynamic(
+            "MTP 容器太短：{1} 字节（需要 99 字节）", language: .en)
+        XCTAssertEqual(
+            dynamic,
+            "MTP container too short: {1} bytes (need 99 bytes)")
+        XCTAssertEqual(
+            L10n.substitute(template: "{0} / {1} / {2} / {x} / {",
+                            args: ["{1}", "b"]),
+            "{1} / b / {2} / {x} / {",
+            "越界/非数字占位符原样保留，参数不回扫")
+    }
+
     private func placeholders(in text: String) -> Set<String> {
         var result: Set<String> = []
         var rest = Substring(text)

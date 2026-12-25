@@ -11,6 +11,9 @@
 #include <strings.h>
 #include <stdint.h>
 #include <time.h>
+#include <errno.h>
+#include <ctype.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <pthread.h>
 #include <libusb-1.0/libusb.h>
@@ -95,6 +98,32 @@ static int progress_callback(uint64_t sent, uint64_t total,
     return 0;
 }
 
+/* 清单 size 严格解析：只收纯十进制数字串（strtoull 会
+ * 跳前导空白、吃正负号，负数还会回绕成天文数字），
+ * 再查 errno 与 end 指针，溢出/残尾一律拒绝。 */
+static int parse_size_strict(const char *text, uint64_t *out) {
+    if (!text || !*text) return 0;
+    for (const char *c = text; *c; c++) {
+        if (!isdigit((unsigned char)*c)) return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long value = strtoull(text, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') return 0;
+    *out = (uint64_t)value;
+    return 1;
+}
+
+/* 暂存文件复核：lstat 不跟随链接（路径被换成符号链接
+ * 指向别的文件也拒绝），须为普通文件且实际大小与
+ * 声明 size 逐字节一致。清单加载时全量查一遍（打开
+ * 设备前），发送每个文件前再查一遍收窄竞态窗口。 */
+static int staged_file_matches(const char *path, uint64_t declared_size) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISREG(st.st_mode) &&
+           st.st_size >= 0 && (uint64_t)st.st_size == declared_size;
+}
+
 /* 参数走清单文件（argv[1]），不拼源码：
  * 第 1 行 vendor/product（十六进制）/target_storage/has_override，
  * 第 2 行取消标志文件路径（可空），其后每行 size<TAB>暂存路径<TAB>文件名。
@@ -136,16 +165,32 @@ static int load_manifest(const char *path, FileEntry **out_files,
             files = realloc(files, (size_t)cap * sizeof(FileEntry));
             if (!files) { fclose(fp); return -1; }
         }
-        files[count].size = strtoull(line, NULL, 10);
+        uint64_t declared_size = 0;
+        if (!parse_size_strict(line, &declared_size) ||
+            tab1[1] == '\0' || tab2[1] == '\0') {
+            fclose(fp);
+            return -1;
+        }
+        files[count].size = declared_size;
         files[count].path = strdup(tab1 + 1);
         files[count].name = strdup(tab2 + 1);
         if (!files[count].path || !files[count].name) {
             fclose(fp);
             return -1;
         }
+        /* 打开设备前全量复核：声明 size 必须与暂存文件
+         * 实际大小逐字节一致，且须为普通文件。清单被改/
+         * 暂存被换时宁可整单拒绝，也不按错大小发给 DBI
+         * （libmtp 按声明大小发、DBI 按声明大小收，错位
+         * 会装出坏包或卡死）。 */
+        if (!staged_file_matches(files[count].path, declared_size)) {
+            fclose(fp);
+            return -1;
+        }
         count++;
     }
     fclose(fp);
+    if (count == 0) return -1;
     *out_files = files;
     *out_count = count;
     return 0;
@@ -327,6 +372,15 @@ int main(int argc, char **argv) {
             printf("LOG:正在安装 %s（%llu 字节）\n", safe_name,
                    (unsigned long long)files[i].size);
             fflush(stdout);
+        }
+
+        if (!staged_file_matches(files[i].path, files[i].size)) {
+            char safe_name[512];
+            sanitize_copy(safe_name, sizeof(safe_name), files[i].name);
+            printf("ERROR:%s 暂存文件大小与清单不一致，已中止安装\n",
+                   safe_name);
+            LIBMTP_Release_Device(device);
+            return 1;
         }
 
         LIBMTP_file_t *fileMeta = LIBMTP_new_file_t();

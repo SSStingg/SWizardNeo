@@ -312,6 +312,56 @@ final class PrivilegedMTPSessionTests: XCTestCase {
         XCTAssertTrue(script.contains("_exit(70)"))
     }
 
+    // MARK: - 权限 / 僵尸回收 / 清单校验回归
+
+    func testPrivateDirectoryIs0700() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swizardneo_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try PrivilegedMTPSession.createPrivateDirectory(at: dir)
+        let attrs = try FileManager.default.attributesOfItem(atPath: dir.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        XCTAssertEqual(mode, 0o700)
+    }
+
+    func testReapProcessKillsAndReapsOnTimeout() async throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        try process.run()
+        await PrivilegedMTPSession.reapProcess(process, timeout: 0.2)
+        XCTAssertFalse(process.isRunning, "超时必须杀掉并回收，不留僵尸")
+    }
+
+    func testReapProcessSigkillsTermIgnoringProcess() async throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "trap '' TERM; exec sleep 30"]
+        try process.run()
+        // 给 sh 时间装好 trap，否则 SIGTERM 先到测不到 SIGKILL 路径
+        try await Task.sleep(for: .milliseconds(300))
+        await PrivilegedMTPSession.reapProcess(process, timeout: 0.2)
+        XCTAssertFalse(process.isRunning, "不理 SIGTERM 的进程必须 SIGKILL 回收")
+        XCTAssertEqual(process.terminationReason, .uncaughtSignal)
+    }
+
+    func testHelperValidatesManifestSizeAgainstStagedFile() {
+        let script = Self.helperSource("mtp-install.c")
+        XCTAssertTrue(script.contains("parse_size_strict"),
+                      "size 必须严格解析（查 end/errno）")
+        XCTAssertTrue(script.contains("errno == ERANGE"))
+        XCTAssertTrue(script.contains("staged_file_matches"),
+                      "声明 size 必须与暂存文件实际大小复核")
+        XCTAssertTrue(script.contains("lstat("),
+                      "复核不跟随符号链接")
+        XCTAssertFalse(script.contains("strtoull(line, NULL"),
+                       "不得无校验 strtoull 清单 size")
+        // 全量校验在打开设备之前：load_manifest 先于 libusb 打开
+        let loadPos = script.range(of: "load_manifest(argv[1]")!.lowerBound
+        let openPos = script.range(of: "libusb_detach_kernel_driver")!.lowerBound
+        XCTAssertTrue(loadPos < openPos)
+    }
+
     /// 预编译助手 C 源码（Helpers/ 下，构建时编译进 App）。
     static func helperSource(_ name: String) -> String {
         let url = URL(fileURLWithPath: #filePath)

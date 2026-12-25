@@ -3,7 +3,6 @@ import Darwin
 import Localization
 import DBIProtocol
 import USBTransport
-import MTPTransport
 import NativeMTPTransport
 import NetworkTransport
 
@@ -65,7 +64,6 @@ public final class InstallationCoordinator {
     public private(set) var logs: [LogEntry] = []
 
     private let transport: any TransportProtocol
-    private let mtpDevice: any MTPDeviceProtocol
     private let mtpSession: any MTPSessionProtocol
     private let fileServer = FileServer()
     private let session: DBISession
@@ -134,13 +132,11 @@ public final class InstallationCoordinator {
 
     public init(
         transport: (any TransportProtocol)? = nil,
-        mtpDevice: (any MTPDeviceProtocol)? = nil,
         mtpSession: (any MTPSessionProtocol)? = nil,
         ftpClient: (any FTPUploadClientProtocol)? = nil,
         reconnectPolicy: ReconnectPolicy = .default
     ) {
         self.transport = transport ?? USBTransport().withRetry()
-        self.mtpDevice = mtpDevice ?? MTPDevice()
         self.mtpSession = mtpSession ?? PrivilegedMTPSession()
         self.ftpClient = ftpClient ?? FTPUploadClient()
         self.reconnectPolicy = reconnectPolicy

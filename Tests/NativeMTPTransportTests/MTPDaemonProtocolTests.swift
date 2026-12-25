@@ -243,6 +243,24 @@ final class MTPDaemonProtocolTests: XCTestCase {
         XCTAssertFalse(source.contains("\\("))
     }
 
+    func testDaemonLogOpenedWithNoFollowNotShellRedirect() {
+        let source = Self.helperSource("mtpd.c")
+        XCTAssertTrue(source.contains("open_daemon_log"),
+                      "daemon.log 必须由 mtpd 自己打开")
+        XCTAssertTrue(source.contains("O_NOFOLLOW"),
+                      "打开日志不跟随符号链接")
+        XCTAssertTrue(source.contains("O_EXCL"),
+                      "日志预先存在即异常，独占新建")
+        XCTAssertTrue(source.contains("st.st_nlink != 1"),
+                      "防硬链接指向系统文件")
+        // 校验工作目录在开日志之前：目录不合规时绝不碰日志路径
+        let checkPos = source.range(
+            of: "check_private_dir(g_base_dir)")!.lowerBound
+        let logPos = source.range(
+            of: "if (!open_daemon_log())")!.lowerBound
+        XCTAssertTrue(checkPos < logPos)
+    }
+
     func testDaemonSourceCancelAndWritePolicyGuards() {
         let source = Self.helperSource("mtpd.c")
         // 未知存储编号 fail-closed 只读

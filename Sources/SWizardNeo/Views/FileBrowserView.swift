@@ -341,6 +341,9 @@ struct FileBrowserView: View {
                state.isConnected {
                 hintBanner(hint)
             }
+            if let notice = state.uploadNotice {
+                uploadNoticeBanner(notice)
+            }
             if let error = state.errorMessage {
                 errorBanner(error)
             }
@@ -545,6 +548,36 @@ struct FileBrowserView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
         .background(SWTheme.warning.opacity(0.10))
+    }
+
+    /// 上传提示横幅：info 蓝、warning 橙，文字都不用
+    /// 红色——提示不是错误，红色只留给 errorBanner。
+    private func uploadNoticeBanner(
+        _ notice: MTPFileManagerState.UploadNotice
+    ) -> some View {
+        let isWarning = notice.level == .warning
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: isWarning
+                  ? "exclamationmark.triangle.fill"
+                  : "info.circle.fill")
+                .foregroundStyle(isWarning ? .orange : SWTheme.accent)
+            Text(notice.message)
+                .font(.system(size: 14))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button {
+                state.uploadNotice = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background((isWarning ? SWTheme.warning : SWTheme.accent)
+            .opacity(0.10))
     }
 
     private func errorBanner(_ error: String) -> some View {

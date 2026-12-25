@@ -1335,6 +1335,12 @@ final class HekateUSBTests: XCTestCase {
             journal.manifest = [.init(
                 relativePath: "atmosphere/package3",
                 size: UInt64("new-package3".utf8.count))]
+            if stage >= 4 {
+                // 删旧阶段正常应已有备份记录；缺失分档
+                // 由 UpgradePipelineTests 单独覆盖。
+                journal.backupDirectory = backupRoot
+                    .appendingPathComponent("Backup-test").path
+            }
             UpgradeStagingEngine.saveJournal(
                 journal, backupRoot: backupRoot, volumeURL: sd)
             let decision = UpgradeStagingEngine.detectResume(

@@ -26,32 +26,19 @@ let package = Package(
             dependencies: ["CLibUSB", "DBIProtocol", "Localization"]
         ),
 
-        // C Bridge — wraps libmtp for Swift import
-        .systemLibrary(
-            name: "CLibMTP",
-            pkgConfig: "libmtp",
-            providers: [.brew(["libmtp"])]
-        ),
-
         // Domain — DBI protocol encode/decode and command handling
         .target(
             name: "DBIProtocol",
             dependencies: ["Localization"]
         ),
 
-        // Infrastructure — MTP device communication
-        .target(
-            name: "MTPTransport",
-            dependencies: ["CLibMTP", "DBIProtocol", "Localization"]
-        ),
-
-        // Infrastructure — Native MTP via IOUSBHost (replaces libmtp)
+        // Infrastructure — MTP via privileged helpers (libmtp in Helpers/*.c)
         .target(
             name: "NativeMTPTransport",
             dependencies: ["DBIProtocol", "Localization"]
         ),
 
-        // Infrastructure — HTTP network file server
+        // Infrastructure — FTP network transfer
         .target(
             name: "NetworkTransport",
             dependencies: ["DBIProtocol", "Localization"]
@@ -60,7 +47,7 @@ let package = Package(
         // Orchestration — wires protocol + USB + MTP + Network + file serving
         .target(
             name: "Installer",
-            dependencies: ["USBTransport", "DBIProtocol", "MTPTransport", "NativeMTPTransport", "NetworkTransport", "Localization"]
+            dependencies: ["USBTransport", "DBIProtocol", "NativeMTPTransport", "NetworkTransport", "Localization"]
         ),
 
         // Presentation — SwiftUI app
@@ -87,12 +74,8 @@ let package = Package(
             dependencies: ["Installer", "Localization"]
         ),
         .testTarget(
-            name: "MTPTransportTests",
-            dependencies: ["MTPTransport", "DBIProtocol"]
-        ),
-        .testTarget(
             name: "NativeMTPTransportTests",
-            dependencies: ["NativeMTPTransport", "MTPTransport"]
+            dependencies: ["NativeMTPTransport"]
         ),
         .testTarget(
             name: "NetworkTransportTests",
