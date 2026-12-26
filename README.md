@@ -152,4 +152,4 @@ Special thanks to the upstream project [Flagrare/swizard](https://github.com/Fla
 
 ## License
 
-[GNU General Public License v3.0](LICENSE)
+[GNU General Public License v3.0](LICENSE). Upstream portions by Flagrare remain under the [MIT License](LICENSE-MIT).
