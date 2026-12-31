@@ -286,7 +286,7 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
 
         // 回收子进程，绝不留僵尸：等满超时（取消 2 秒、
         // 正常 30 秒）还没退就 terminate，宽限 2 秒仍不退
-        // SIGKILL，最后 waitUntilExit 摘牌。杀的只是
+        // SIGKILL，最后轮询摘牌。杀的只是
         // osascript 本身；root helper 孙进程由取消标志+
         // 看门狗收尾，不靠信号（本进程无权）。
         await Self.reapProcess(
@@ -322,7 +322,7 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
     /// 等子进程退出并摘牌，超时逐级强杀，绝不留僵尸：
     /// timeout 内自然退出最好；超时 terminate（SIGTERM），
     /// 宽限 2 秒仍不退 SIGKILL；无论哪条路最后都
-    /// waitUntilExit 回收退出状态。
+    /// 轮询回收退出状态（不用 waitUntilExit，async 里会死锁）。
     static func reapProcess(_ process: Process,
                             timeout: TimeInterval) async {
         let deadline = Date().addingTimeInterval(timeout)
@@ -339,7 +339,13 @@ public final class PrivilegedMTPSession: @unchecked Sendable {
         if process.isRunning {
             kill(process.processIdentifier, SIGKILL)
         }
-        process.waitUntilExit()
+        // 不用 waitUntilExit：async 上下文里它可能死等退出
+        // 通知（实测挂死）。轮询 isRunning 有界等待，超时
+        // 也返回，宁留僵尸不挂死界面。
+        let reapDeadline = Date().addingTimeInterval(5)
+        while process.isRunning && Date() < reapDeadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
     }
 
     /// 分块暂存拷贝，块间查取消：copyItem 拷几个 GB 期间

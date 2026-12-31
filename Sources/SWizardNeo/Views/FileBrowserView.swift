@@ -183,6 +183,8 @@ struct FileBrowserView: View {
 
     private func storageRow(_ storage: MTPDaemonStorage) -> some View {
         let isSelected = storage.id == state.selectedStorageID
+        // 与网页版一致：SD 卡安装入口橙色高亮（recommended）。
+        let isRecommended = storage.kind == .sdInstall
         return Button {
             Task { await state.selectStorage(storage) }
         } label: {
@@ -191,48 +193,63 @@ struct FileBrowserView: View {
                     if let number = storage.number {
                         Text("\(number)")
                             .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(isSelected ? SWTheme.accent
+                            .foregroundStyle(isRecommended ? .white
+                                             : isSelected ? SWTheme.accent
                                              : SWTheme.textSecondary)
                             .frame(width: 26, height: 36)
                             .background(
                                 RoundedRectangle(cornerRadius: 7)
-                                    .fill(SWTheme.elevated)
+                                    .fill(isRecommended ? SWTheme.modeOrange
+                                          : SWTheme.elevated)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(isSelected ? SWTheme.accent
+                                    .strokeBorder(isRecommended ? SWTheme.modeOrange
+                                                  : isSelected ? SWTheme.accent
                                                   : SWTheme.border, lineWidth: 1)
                             )
                     }
                     Image(systemName: storage.symbolName)
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(storageColor(storage))
+                        .foregroundStyle(isRecommended ? .white
+                                         : storageColor(storage))
                         .frame(width: 32, height: 36)
                         .background(
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(storageColor(storage).opacity(0.16))
+                                .fill(isRecommended ? SWTheme.modeOrange
+                                      : storageColor(storage).opacity(0.16))
                         )
+                        .shadow(color: isRecommended
+                                ? SWTheme.modeOrange.opacity(0.5) : .clear,
+                                radius: isRecommended ? 5 : 0)
                     Text(storageTitle(storage))
-                        .font(.system(size: 14,
-                                      weight: isSelected ? .semibold : .medium))
+                        .font(.system(size: isRecommended ? 14.5 : 14,
+                                      weight: isRecommended ? .heavy
+                                              : isSelected ? .semibold : .medium))
+                        .foregroundStyle(isRecommended ? .white
+                                         : SWTheme.textPrimary)
                         .lineLimit(1)
                     .truncationMode(.tail)
                     Spacer(minLength: 4)
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.system(size: 14))
-                            .foregroundStyle(SWTheme.accent)
+                                .foregroundStyle(isRecommended ? SWTheme.modeOrange
+                                                 : SWTheme.accent)
                     }
                 }
                 HStack(spacing: 6) {
                     Text(storage.badgeText)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .padding(.horizontal, 6)
+                        .font(.system(size: 11.5,
+                                      weight: isRecommended ? .bold : .medium))
+                        .padding(.horizontal, isRecommended ? 7 : 6)
                         .padding(.vertical, 2)
-                        .background(badgeColor(storage).opacity(0.16))
-                        .foregroundStyle(badgeColor(storage))
+                        .background(isRecommended ? SWTheme.modeOrange
+                                    : badgeColor(storage).opacity(0.16))
+                        .foregroundStyle(isRecommended ? .white
+                                         : badgeColor(storage))
                         .clipShape(Capsule())
-                    if storage.rawName != storage.displayTitle, storage.kind != .custom {
+                    if !isRecommended, storage.rawName != storage.displayTitle, storage.kind != .custom {
                         Text(storage.rawName)
                             .font(.system(size: 11.5))
                             .foregroundStyle(.tertiary)
@@ -256,16 +273,29 @@ struct FileBrowserView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 12)
-                    .fill(isSelected ? SWTheme.accent.opacity(0.14)
-                          : SWTheme.elevated.opacity(0.55))
+                    .fill(isRecommended
+                          ? AnyShapeStyle(LinearGradient(
+                                colors: [SWTheme.modeOrange.opacity(
+                                             isSelected ? 0.34 : 0.24),
+                                         SWTheme.accent.opacity(
+                                             isSelected ? 0.16 : 0.10)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing))
+                          : AnyShapeStyle(isSelected
+                                          ? SWTheme.accent.opacity(0.14)
+                                          : SWTheme.elevated.opacity(0.55)))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(isSelected ? SWTheme.accent : SWTheme.border,
-                                  lineWidth: isSelected ? 1.5 : 1)
+                    .strokeBorder(isRecommended
+                                  ? SWTheme.modeOrange.opacity(0.85)
+                                  : isSelected ? SWTheme.accent : SWTheme.border,
+                                  lineWidth: isRecommended || isSelected ? 1.5 : 1)
             )
-            .shadow(color: isSelected ? SWTheme.accent.opacity(0.30) : .clear,
-                    radius: isSelected ? 8 : 0)
+            .shadow(color: isRecommended
+                    ? SWTheme.modeOrange.opacity(isSelected ? 0.5 : 0.28)
+                    : isSelected ? SWTheme.accent.opacity(0.30) : .clear,
+                    radius: isRecommended ? 8 : isSelected ? 8 : 0)
             .contentShape(RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
@@ -358,6 +388,10 @@ struct FileBrowserView: View {
             if let transfer = state.transfer {
                 Divider()
                 transferBar(transfer)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if state.isExpandingUpload {
+                Divider()
+                expandingUploadBar
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
@@ -1080,6 +1114,30 @@ struct FileBrowserView: View {
         case .skipped: return tr("已跳过")
         case .cancelled: return tr("已取消")
         }
+    }
+
+    private var expandingUploadBar: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(trf("正在准备 {0}…", tr("上传")))
+                    .font(.system(size: 16, weight: .semibold))
+                    .lineLimit(1)
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(SWTheme.accent)
+                    .scaleEffect(y: 1.8)
+            }
+            Button(state.isCancellingTransfer ? tr("正在取消…") : tr("取消")) {
+                state.requestCancelTransfer()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+            .font(.system(size: 15))
+            .disabled(state.isCancellingTransfer)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 13)
+        .background(SWTheme.elevated.opacity(0.7))
     }
 
     private func transferBar(_ transfer: MTPFileManagerState.TransferState) -> some View {

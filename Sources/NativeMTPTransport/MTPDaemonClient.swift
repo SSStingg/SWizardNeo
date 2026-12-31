@@ -730,18 +730,56 @@ public final class PrivilegedMTPDaemonClient: MTPFileDaemonProtocol, @unchecked 
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
         let script = "do shell script \"\(escaped)\" with administrator privileges"
-        let output: (status: Int32, text: String) = try await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError = pipe
-            try process.run()
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
-        }.value
+        final class ProcessBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var process: Process?
+            private var cancelled = false
+            func registerAndRun(_ p: Process) throws -> Bool {
+                let shouldRun = lock.withLock { () -> Bool in
+                    if cancelled { return false }
+                    process = p
+                    return true
+                }
+                guard shouldRun else { return false }
+                try p.run()
+                let needTerminate = lock.withLock { cancelled }
+                if needTerminate, p.isRunning { p.terminate() }
+                return true
+            }
+            func cancelAndTerminate() {
+                let p = lock.withLock { () -> Process? in
+                    cancelled = true
+                    return process
+                }
+                if let p, p.isRunning { p.terminate() }
+            }
+            var isCancelled: Bool { lock.withLock { cancelled } }
+        }
+        let box = ProcessBox()
+        let output: (status: Int32, text: String) = try await withTaskCancellationHandler {
+            try await Task.detached {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                process.arguments = ["-e", script]
+                let pipe = Pipe()
+                process.standardOutput = pipe
+                process.standardError = pipe
+                guard try box.registerAndRun(process) else {
+                    throw CancellationError()
+                }
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                process.waitUntilExit()
+                if box.isCancelled {
+                    throw CancellationError()
+                }
+                return (process.terminationStatus, String(data: data, encoding: .utf8) ?? "")
+            }.value
+        } onCancel: {
+            box.cancelAndTerminate()
+        }
+        if box.isCancelled {
+            throw CancellationError()
+        }
         guard output.status == 0, output.text.contains("SWIZARD_DAEMON_STARTED") else {
             let detail = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
             throw MTPDaemonError(

@@ -36,10 +36,12 @@ public enum MTPHelperLocator {
 
     private static func locate(named name: String) throws -> URL {
         var searchDirs: [URL] = []
+        #if DEBUG
         if let override = ProcessInfo.processInfo
             .environment["SWIZARDNEO_HELPERS_DIR"], !override.isEmpty {
             searchDirs.append(URL(fileURLWithPath: override))
         }
+        #endif
         searchDirs.append(Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers"))
         if let executable = Bundle.main.executableURL {
@@ -59,12 +61,14 @@ public enum MTPHelperLocator {
     }
 
     private static func isAllowedLocation(_ url: URL) -> Bool {
+        #if DEBUG
         if let override = ProcessInfo.processInfo
             .environment["SWIZARDNEO_HELPERS_DIR"], !override.isEmpty {
             let base = URL(fileURLWithPath: override)
                 .resolvingSymlinksInPath().path
             if url.path.hasPrefix(base + "/") { return true }
         }
+        #endif
         let bundle = Bundle.main.bundleURL
             .resolvingSymlinksInPath().path
         return url.path.hasPrefix(bundle + "/Contents/Helpers/")

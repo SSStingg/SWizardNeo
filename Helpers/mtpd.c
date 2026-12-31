@@ -2078,7 +2078,10 @@ static void *socket_reader(void *arg) {
                     }
                     close(accepted);
                 } else {
-                    g_client_fd = accepted;
+                    /* 先清断开计时再发布新 fd，防主循环在两条赋值之间误退。 */
+                    g_disconnected_at_ms = 0;
+                    g_accepted_at_ms = mono_ms();
+                    g_last_activity_ms = g_accepted_at_ms;
                     g_authenticated = 0;
                     g_client_gone = 0;
                     /* 新连接清掉旧连接的残留取消标志，防 id 复用
@@ -2089,9 +2092,7 @@ static void *socket_reader(void *arg) {
                     g_cancel_deadline_ms = 0;
                     g_precancel_id = 0;
                     pthread_mutex_unlock(&g_queue_mutex);
-                    g_accepted_at_ms = mono_ms();
-                    g_disconnected_at_ms = 0;
-                    g_last_activity_ms = mono_ms();
+                    g_client_fd = accepted;
                     len = 0;
                 }
             }

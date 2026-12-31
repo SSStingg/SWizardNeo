@@ -657,8 +657,11 @@ public final class InstallationCoordinator {
     /// （状态/日志与断线重连同一口径），返回已消耗的
     /// 重连次数，供会话断线重连共享同一预算。取消立即停，
     /// 不把取消当连接失败继续重试。
-    private func connectWithReconnect(generation: Int) async throws -> Int {
-        var reconnectAttempts = 0
+    private func connectWithReconnect(
+        generation: Int,
+        initialAttempts: Int = 0
+    ) async throws -> Int {
+        var reconnectAttempts = initialAttempts
         while true {
             do {
                 try await transport.connect()
@@ -731,7 +734,9 @@ public final class InstallationCoordinator {
                     throw CancellationError()
                 }
 
-                try await transport.connect()
+                reconnectAttempts = try await connectWithReconnect(
+                    generation: generation,
+                    initialAttempts: reconnectAttempts)
                 log(tr("已重新连接 Switch，等待它恢复请求（长时间无响应将判失败）。"),
                     level: .info)
             }

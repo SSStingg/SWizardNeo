@@ -2781,7 +2781,7 @@ final class HekateUSBState {
         /// 并发删暂存；contents 移回成功才清暂存与断点，
         /// 移回失败保留暂存与 journal 重弹并引导回滚，
         /// 正常中止旧系统原样不动。
-        func abortBeforeDelete(_ message: String) async {
+        func abortBeforeDelete(_ message: String, isCancelled: Bool) async {
             if !FileManager.default.fileExists(
                 atPath: volumeURL.path) {
                 // 连接断开：保留断点与暂存，重连自动续做。
@@ -2835,7 +2835,7 @@ final class HekateUSBState {
             }
             let kind = UpgradeStagingEngine.classify(
                 errorText: message, volumeExists: true)
-            if !message.contains("已取消") {
+            if !isCancelled {
                 upgradeInterruptionPrompt = kind.prompt
             }
             logHandler(trf(
@@ -2888,7 +2888,7 @@ final class HekateUSBState {
         if effectiveResumeStage <= 1 {
             if let failure = journalGateFailure(
                 setStage(1, total: preview.installBytes), stage: 1) {
-                await abortBeforeDelete(failure)
+                await abortBeforeDelete(failure, isCancelled: false)
                 return
             }
             if let free = UpgradeStagingEngine.freeBytes(
@@ -2896,7 +2896,7 @@ final class HekateUSBState {
                free < preview.installBytes + 67_108_864 {
                 await abortBeforeDelete(trf(
                     "SD 卡空间不足，暂存新整合包需要 {0}，升级已中止，未删除卡上任何文件。",
-                    Self.formatBytes(preview.installBytes)))
+                    Self.formatBytes(preview.installBytes)), isCancelled: false)
                 return
             }
             let stagingDirectories = journal.directories
@@ -2919,12 +2919,12 @@ final class HekateUSBState {
             if let createResult {
                 await abortBeforeDelete(trf(
                     "创建暂存文件夹失败：{0}。升级已中止，未删除卡上任何文件。",
-                    createResult))
+                    createResult), isCancelled: false)
                 return
             }
             // 断点标记落卡（暂存已建）：双写失败删旧前中止。
             if let failure = saveJournalGated(stage: 1) {
-                await abortBeforeDelete(failure)
+                await abortBeforeDelete(failure, isCancelled: false)
                 return
             }
             var sent: UInt64 = 0
@@ -2932,7 +2932,8 @@ final class HekateUSBState {
                 guard isCurrent() else { return }
                 if cancelFlag.isCancelled {
                     await abortBeforeDelete(
-                        tr("已取消一键升级，未删除卡上任何文件。"))
+                        tr("已取消一键升级，未删除卡上任何文件。"),
+                        isCancelled: true)
                     return
                 }
                 let relative = relativePath(
@@ -3014,7 +3015,7 @@ final class HekateUSBState {
                 if stalled {
                     await abortBeforeDelete(trf(
                         "传输「{0}」长时间无进展，一键升级已中止，未删除卡上任何文件。",
-                        job.source.lastPathComponent))
+                        job.source.lastPathComponent), isCancelled: false)
                     return
                 }
                 upgradeSlowHint = false
@@ -3024,15 +3025,16 @@ final class HekateUSBState {
                     transfer?.noteSent(sent)
                 case .cancelled:
                     await abortBeforeDelete(
-                        tr("已取消一键升级，未删除卡上任何文件。"))
+                        tr("已取消一键升级，未删除卡上任何文件。"),
+                        isCancelled: true)
                     return
                 case .failure(let message):
                     await abortBeforeDelete(trf(
                         "拷贝「{0}」失败：{1}。升级已中止，未删除卡上任何文件。",
-                        job.source.lastPathComponent, message))
+                        job.source.lastPathComponent, message), isCancelled: false)
                     return
                 case nil:
-                    await abortBeforeDelete(tr("一键升级已中止。"))
+                    await abortBeforeDelete(tr("一键升级已中止。"), isCancelled: false)
                     return
                 }
             }
@@ -3046,7 +3048,7 @@ final class HekateUSBState {
             if !bad.isEmpty {
                 await abortBeforeDelete(trf(
                     "暂存校验失败：{0} 等 {1} 个文件不完整，升级已中止，未删除卡上任何文件。",
-                    bad[0], bad.count))
+                    bad[0], bad.count), isCancelled: false)
                 return
             }
             UpgradeStagingEngine.syncVolume(volumeURL)
@@ -3056,7 +3058,7 @@ final class HekateUSBState {
         if effectiveResumeStage <= 2 {
             if let failure = journalGateFailure(
                 setStage(2, total: 0), stage: 2) {
-                await abortBeforeDelete(failure)
+                await abortBeforeDelete(failure, isCancelled: false)
                 return
             }
             if mergeContents && !journal.contentsMerged {
@@ -3077,18 +3079,19 @@ final class HekateUSBState {
                 if let mergeResult {
                     await abortBeforeDelete(trf(
                         "合并金手指失败：{0}。升级已中止，未删除卡上任何文件。",
-                        mergeResult))
+                        mergeResult), isCancelled: false)
                     return
                 }
                 journal.contentsMerged = true
                 if let failure = saveJournalGated(stage: 2) {
-                    await abortBeforeDelete(failure)
+                    await abortBeforeDelete(failure, isCancelled: false)
                     return
                 }
             }
             if cancelFlag.isCancelled {
                 await abortBeforeDelete(
-                    tr("已取消一键升级，未删除卡上任何文件。"))
+                    tr("已取消一键升级，未删除卡上任何文件。"),
+                    isCancelled: true)
                 return
             }
         }
@@ -3098,7 +3101,7 @@ final class HekateUSBState {
         if effectiveResumeStage <= 3 {
             if let failure = journalGateFailure(
                 setStage(3, total: preview.backupBytes), stage: 3) {
-                await abortBeforeDelete(failure)
+                await abortBeforeDelete(failure, isCancelled: false)
                 return
             }
             let freeBytes = (try? FileManager.default
@@ -3108,7 +3111,7 @@ final class HekateUSBState {
                freeBytes.uint64Value < preview.backupBytes + 67_108_864 {
                 await abortBeforeDelete(trf(
                     "Mac 空间不足，自动备份需要 {0}，升级已中止，未删除卡上任何文件。",
-                    Self.formatBytes(preview.backupBytes)))
+                    Self.formatBytes(preview.backupBytes)), isCancelled: false)
                 return
             }
             logHandler(trf(
@@ -3181,7 +3184,7 @@ final class HekateUSBState {
             }
             if backupAbandoned {
                 await abortBeforeDelete(tr(
-                    "自动备份长时间无响应且取消后未退出，一键升级已中止，未删除卡上任何文件。请不要拔卡，等后台收尾后再试。"))
+                    "自动备份长时间无响应且取消后未退出，一键升级已中止，未删除卡上任何文件。请不要拔卡，等后台收尾后再试。"), isCancelled: false)
                 return
             }
             switch backupOutcome.value {
@@ -3193,7 +3196,7 @@ final class HekateUSBState {
                 journal.backupFileCount = info.fileCount
                 journal.backupBytes = info.bytes
                 if let failure = saveJournalGated(stage: 3) {
-                    await abortBeforeDelete(failure)
+                    await abortBeforeDelete(failure, isCancelled: false)
                     return
                 }
                 logHandler(trf(
@@ -3203,21 +3206,23 @@ final class HekateUSBState {
             case .cancelled:
                 await abortBeforeDelete(backupStalled
                     ? tr("自动备份长时间无进展，升级已中止，未删除卡上任何文件。")
-                    : tr("已取消自动备份，未删除卡上任何文件，升级已中止。"))
+                    : tr("已取消自动备份，未删除卡上任何文件，升级已中止。"),
+                    isCancelled: !backupStalled)
                 return
             case .failure(let message):
                 await abortBeforeDelete(trf(
                     "自动备份失败：{0}。未删除卡上任何文件，升级已中止。",
-                    message))
+                    message), isCancelled: false)
                 return
             case .rolledBack, nil:
-                await abortBeforeDelete(tr("一键升级已中止。"))
+                await abortBeforeDelete(tr("一键升级已中止。"), isCancelled: false)
                 return
             }
             if cancelFlag.isCancelled {
                 await abortBeforeDelete(trf(
                     "已取消一键升级，未删除卡上任何文件。备份文件夹「{0}」保留在 Mac 上，可自行删除。",
-                    backupInfo?.folderName ?? ""))
+                    backupInfo?.folderName ?? ""),
+                    isCancelled: true)
                 return
             }
         } else if let backupPath = journal.backupDirectory {
@@ -3246,13 +3251,13 @@ final class HekateUSBState {
                 journal.backupFileCount = 0
                 journal.backupBytes = 0
                 if let failure = saveJournalGated(stage: 4) {
-                    await abortBeforeDelete(failure)
+                    await abortBeforeDelete(failure, isCancelled: false)
                     return
                 }
             } catch {
                 await abortBeforeDelete(trf(
                     "创建空备份文件夹失败：{0}。升级已中止，未删除卡上任何文件。",
-                    error.localizedDescription))
+                    error.localizedDescription), isCancelled: false)
                 return
             }
         }
@@ -3262,7 +3267,7 @@ final class HekateUSBState {
         // 第 3 步重新备份，不会落到这里。
         guard backupInfo != nil || !hasRecordedBackup else {
             await abortBeforeDelete(tr(
-                "找不到自动备份，升级已中止，未删除卡上任何文件。"))
+                "找不到自动备份，升级已中止，未删除卡上任何文件。"), isCancelled: false)
             return
         }
 
@@ -3474,11 +3479,14 @@ final class HekateUSBState {
                 defer { counter.end() }
                 do {
                     try UpgradeStagingEngine.moveStagingToRoot(
-                        volumeURL: volumeURL) {
+                        volumeURL: volumeURL,
+                        cancelFlag: cancelFlag) {
                         moveProgress.add(1)
                     }
                     UpgradeStagingEngine.syncVolume(volumeURL)
                     outcome.set(.rolledBack)
+                } catch is CancellationError {
+                    outcome.set(.cancelled)
                 } catch {
                     outcome.set(.failure(error.localizedDescription))
                 }
@@ -3495,6 +3503,7 @@ final class HekateUSBState {
                 case .waiting, .warn:
                     break
                 case .requestCancel, .abandon:
+                    cancelFlag.cancel()
                     stalled = true
                 }
                 if stalled { break }
@@ -3502,6 +3511,10 @@ final class HekateUSBState {
             if stalled {
                 await rollbackAndFinish(tr(
                     "移动新整合包长时间无进展，一键升级已中止。"))
+                return
+            }
+            if case .cancelled = outcome.value {
+                await rollbackAndFinish(tr("一键升级已取消。"))
                 return
             }
             if case .failure(let message) = outcome.value {
@@ -4136,7 +4149,11 @@ final class HekateUSBState {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
-        return ".swz-backup-\(UUID().uuidString)-\(encoded)"
+        let candidate = ".swz-backup-\(UUID().uuidString)-\(encoded)"
+        if candidate.utf8.count <= 255 {
+            return candidate
+        }
+        return ".swz-backup-\(UUID().uuidString)"
     }
 
     /// 解析 .swz-backup-* 残留名：新格式返回原目录名；
@@ -4204,8 +4221,8 @@ final class HekateUSBState {
             guard parsed.isResidue else { continue }
             guard let attributes = try? FileManager.default
                 .attributesOfItem(atPath: url.path),
-                (attributes[.type] as? FileAttributeType)
-                    == .typeDirectory else {
+                let fileType = attributes[.type] as? FileAttributeType,
+                fileType == .typeDirectory || fileType == .typeRegular else {
                 if !alreadyReported.contains(url.path) {
                     newlyReported.insert(url.path)
                     log(trf("[Hekate USB] 发现备份残留但类型异常，已保留未删：{0}。请确认后手动处理。", url.path), .warning)

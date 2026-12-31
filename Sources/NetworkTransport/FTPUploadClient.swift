@@ -404,10 +404,33 @@ private final class FTPUploadSession: @unchecked Sendable {
               let passive = FTPReplyParser.parsePassiveAddress(pasvReply.text) else {
             throw replyError(pasvReply, stage: tr("打开数据通道"))
         }
-        // DBI 回的地址若是 0.0.0.0 就用控制连接的地址。
-        let dataHost = passive.host == "0.0.0.0" ? connection.host : passive.host
+        // DBI 回的地址若是 0.0.0.0 或与控制连接对端 IP 不一致，回退控制连接地址（防 PASV bounce）。
+        let peerIP = controlPeerIPv4()
+        let dataHost = (passive.host == "0.0.0.0" || (peerIP != nil && passive.host != peerIP))
+            ? connection.host : passive.host
         return try connectSocket(host: dataHost, port: passive.port,
                                  timeout: 10, role: .data)
+    }
+
+    private func controlPeerIPv4() -> String? {
+        var address = sockaddr_storage()
+        var length = socklen_t(MemoryLayout<sockaddr_storage>.size)
+        let result = withUnsafeMutablePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getpeername(controlFD, $0, &length)
+            }
+        }
+        guard result == 0, address.ss_family == sa_family_t(AF_INET) else { return nil }
+        return withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { sin in
+                var addr = sin.pointee.sin_addr
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else {
+                    return nil
+                }
+                return String(cString: buf)
+            }
+        }
     }
 
     private func controlConnectionIsIPv6() -> Bool {
@@ -537,9 +560,22 @@ private final class FTPUploadSession: @unchecked Sendable {
             var buffer = [UInt8](repeating: 0, count: 4096)
             let received = recv(controlFD, &buffer, buffer.count, 0)
             if received > 0 {
-                controlBuffer.append(contentsOf: buffer[..<received])
+                let incoming = buffer[..<received]
+                let incompleteLength: Int
+                if let nl = incoming.firstIndex(of: 0x0A) {
+                    incompleteLength = controlBuffer.count + incoming.distance(from: incoming.startIndex, to: nl)
+                } else {
+                    incompleteLength = controlBuffer.count + received
+                }
+                if incompleteLength > 65_536 {
+                    throw FTPUploadError.transferFailed(
+                        trf("{0}时响应行过长，已断开连接", stage))
+                }
+                controlBuffer.append(contentsOf: incoming)
             } else if registry.isCancelled {
                 throw CancellationError()
+            } else if received < 0 && errno == EINTR {
+                continue
             } else {
                 throw FTPUploadError.transferFailed(
                     trf("{0}时连接断开或超时，确认 Switch 未休眠、DBI 仍在 FTP 界面后重试", stage))

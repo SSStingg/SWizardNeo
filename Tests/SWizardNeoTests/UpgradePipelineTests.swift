@@ -655,4 +655,126 @@ final class UpgradePipelineTests: XCTestCase {
         XCTAssertEqual(try read(staging.appendingPathComponent(
             "atmosphere/contents/0100/cheats/old.txt")), "old-cheat")
     }
+
+    // H-12 regression: atomic moveEntry replaces files and dir->file cleanly,
+    // isPartialEntryName ignores .swz-backup-* names, and sweepResidues restores
+    // an orphaned regular-file backup when the original destination is missing.
+    func testMoveEntryAtomicReplaceAndBackupResidueRecovery() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // File -> file atomic replace
+        let src = dir.appendingPathComponent("src.bin")
+        let dst = dir.appendingPathComponent("dst.bin")
+        try Data("new".utf8).write(to: src)
+        try Data("old".utf8).write(to: dst)
+        try UpgradeStagingEngine.moveEntry(from: src, to: dst)
+        XCTAssertEqual(try read(dst), "new")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: src.path))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["dst.bin"])
+
+        // Dir -> existing file replacement leaves no residue
+        let srcDir = dir.appendingPathComponent("newdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: srcDir, withIntermediateDirectories: true)
+        try Data("inside".utf8).write(to: srcDir.appendingPathComponent("a.txt"))
+        let targetFile = dir.appendingPathComponent("slot")
+        try Data("old-file".utf8).write(to: targetFile)
+        try UpgradeStagingEngine.moveEntry(from: srcDir, to: targetFile)
+        XCTAssertEqual(try read(targetFile.appendingPathComponent("a.txt")), "inside")
+
+        // .swz-backup-* recognition and sweepResidues recovery for regular-file backup
+        let residueName = HekateUSBState.backupResidueName(forDestinationName: "recover.bin")
+        XCTAssertTrue(UpgradeStagingEngine.isPartialEntryName(residueName))
+        XCTAssertFalse(UpgradeStagingEngine.isPartialEntryName(".swz-backup-not-a-uuid"))
+        let orphan = dir.appendingPathComponent(residueName)
+        try Data("saved".utf8).write(to: orphan)
+        _ = HekateUSBState.sweepResidues(
+            in: dir, isWriteActive: { false }, alreadyReported: [], log: { _, _ in })
+        XCTAssertEqual(try read(dir.appendingPathComponent("recover.bin")), "saved")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: orphan.path))
+    }
+
+    // M-26 regression: empty root directory from interrupted Stage 4 must NOT be treated as oldIntact.
+    func testBackupRecordStateRejectsEmptyRootDirectory() throws {
+        let sd = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sd) }
+        let atmosphere = sd.appendingPathComponent("atmosphere", isDirectory: true)
+        let config = sd.appendingPathComponent("config", isDirectory: true)
+        try FileManager.default.createDirectory(at: atmosphere, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: config, withIntermediateDirectories: true)
+        try Data("cfg".utf8).write(to: config.appendingPathComponent("a.ini"))
+
+        var journal = UpgradeStagingEngine.Journal()
+        journal.stage = 4
+        journal.deleteNames = ["atmosphere", "config"]
+        journal.backupDirectory = nil
+        journal.backupFileCount = 5
+
+        XCTAssertEqual(
+            UpgradeStagingEngine.backupRecordState(journal: journal, volumeURL: sd),
+            .oldGoneOrPartial)
+
+        try Data("ok".utf8).write(to: atmosphere.appendingPathComponent("package3"))
+        XCTAssertEqual(
+            UpgradeStagingEngine.backupRecordState(journal: journal, volumeURL: sd),
+            .oldIntact)
+    }
+
+    // L-29 regression: cancelled flag causes moveStagingToRoot to throw CancellationError.
+    func testMoveStagingToRootHonorsCancelFlag() throws {
+        let sd = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: sd) }
+        let staging = UpgradeStagingEngine.stagingURL(volumeURL: sd)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try Data("payload".utf8).write(to: staging.appendingPathComponent("boot.dat"))
+
+        let flag = TransferCancelFlag()
+        flag.cancel()
+        XCTAssertThrowsError(
+            try UpgradeStagingEngine.moveStagingToRoot(volumeURL: sd, cancelFlag: flag)
+        ) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(
+            atPath: staging.appendingPathComponent("boot.dat").path))
+    }
+
+
+    // H-12 regression: long UTF-8 filename (>154 bytes) degrades backup residue name to <=255 bytes.
+    func testMoveEntryLongChineseFilenameStaysWithin255Bytes() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let longName = String(repeating: "测", count: 60) + ".bin"
+        XCTAssertGreaterThan(longName.utf8.count, 180)
+        let backupName = HekateUSBState.backupResidueName(forDestinationName: longName)
+        XCTAssertLessThanOrEqual(backupName.utf8.count, 255)
+        XCTAssertTrue(HekateUSBState.parseBackupResidueName(backupName).isResidue)
+        XCTAssertNil(HekateUSBState.parseBackupResidueName(backupName).originalName)
+
+        let src = dir.appendingPathComponent("src.bin")
+        let dst = dir.appendingPathComponent(longName)
+        try Data("new".utf8).write(to: src)
+        try Data("old".utf8).write(to: dst)
+        try UpgradeStagingEngine.moveEntry(from: src, to: dst)
+        XCTAssertEqual(try read(dst), "new")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), [longName])
+    }
+
+    // L-29 regression: mergeMove checks cancelFlag inside recursive directory merge.
+    func testMergeMoveHonorsCancelFlag() throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let src = dir.appendingPathComponent("src", isDirectory: true)
+        let dst = dir.appendingPathComponent("dst", isDirectory: true)
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+        try Data("a".utf8).write(to: src.appendingPathComponent("a.txt"))
+        let flag = TransferCancelFlag()
+        flag.cancel()
+        XCTAssertThrowsError(
+            try UpgradeStagingEngine.mergeMove(from: src, into: dst, cancelFlag: flag)
+        ) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+    }
 }

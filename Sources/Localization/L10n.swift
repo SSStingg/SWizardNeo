@@ -170,35 +170,59 @@ public enum L10n {
         return result
     }
 
-    static func matchTemplate(_ template: String, _ message: String) -> [String]? {
-        // 把模板按 {n} 切开，逐段锚定匹配。
-        var parts: [String] = []
+    private static let regexCacheLock = NSLock()
+    private nonisolated(unsafe) static var regexCache: [String: (regex: NSRegularExpression, count: Int)?] = [:]
+
+    private static func cachedTemplateRegex(_ template: String) -> (regex: NSRegularExpression, count: Int)? {
+        regexCacheLock.lock()
+        if let hit = regexCache[template] {
+            regexCacheLock.unlock()
+            return hit
+        }
+        regexCacheLock.unlock()
+
+        // 把模板按 {n} 切开，编译为严格锚定正则（\A...\z），支持相邻占位符 {0}{1} 与重复分隔符。
+        var pattern = "\\A"
         var rest = Substring(template)
+        var placeholderCount = 0
         while let open = rest.firstIndex(of: "{"),
               let close = rest[open...].firstIndex(of: "}") {
-            parts.append(String(rest[..<open]))
+            pattern += NSRegularExpression.escapedPattern(for: String(rest[..<open]))
+            pattern += "(.*?)"
+            placeholderCount += 1
             rest = rest[rest.index(after: close)...]
         }
-        parts.append(String(rest))
-        guard parts.count > 1 else { return nil }
-        var args: [String] = []
-        var cursor = Substring(message)
-        for (index, part) in parts.enumerated() {
-            if index == 0 {
-                guard cursor.hasPrefix(part) else { return nil }
-                cursor = cursor.dropFirst(part.count)
-            } else if index == parts.count - 1 {
-                if part.isEmpty {
-                    args.append(String(cursor)); cursor = ""
-                } else {
-                    guard cursor.hasSuffix(part) else { return nil }
-                    args.append(String(cursor.dropLast(part.count))); cursor = ""
-                }
+        let compiled: (regex: NSRegularExpression, count: Int)?
+        if placeholderCount == 0 {
+            compiled = nil
+        } else {
+            pattern += NSRegularExpression.escapedPattern(for: String(rest)) + "\\z"
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) {
+                compiled = (regex, placeholderCount)
             } else {
-                guard let range = cursor.range(of: part), !part.isEmpty else { return nil }
-                args.append(String(cursor[..<range.lowerBound]))
-                cursor = cursor[range.upperBound...]
+                compiled = nil
             }
+        }
+        regexCacheLock.lock()
+        regexCache[template] = compiled
+        regexCacheLock.unlock()
+        return compiled
+    }
+
+    static func matchTemplate(_ template: String, _ message: String) -> [String]? {
+        guard let (regex, placeholderCount) = cachedTemplateRegex(template) else {
+            return nil
+        }
+        let nsRange = NSRange(message.startIndex..., in: message)
+        guard let match = regex.firstMatch(in: message, range: nsRange),
+              match.numberOfRanges == placeholderCount + 1 else {
+            return nil
+        }
+        var args: [String] = []
+        args.reserveCapacity(placeholderCount)
+        for i in 1...placeholderCount {
+            guard let r = Range(match.range(at: i), in: message) else { return nil }
+            args.append(String(message[r]))
         }
         return args
     }

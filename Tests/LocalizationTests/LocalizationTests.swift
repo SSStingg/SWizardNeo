@@ -53,6 +53,17 @@ final class LocalizationTests: XCTestCase {
             "越界/非数字占位符原样保留，参数不回扫")
     }
 
+    // L-27 regression: lazy adjacent placeholders, dotMatchesLineSeparators trailing newline,
+    // and strict \z anchor on templates ending with a literal.
+    func testMatchTemplateAdjacentPlaceholdersAndStrictAnchors() {
+        XCTAssertEqual(L10n.matchTemplate("{0}{1}", "ab"), ["", "ab"])
+        XCTAssertEqual(L10n.matchTemplate("ok {0}", "ok x\n"), ["x\n"])
+        XCTAssertNil(L10n.matchTemplate("ok {0}!", "ok x!\n"))
+        XCTAssertEqual(
+            L10n.translateDynamic("MTP 容器太短：12 字节（需要 34 字节）", language: .en),
+            "MTP container too short: 12 bytes (need 34 bytes)")
+    }
+
     private func placeholders(in text: String) -> Set<String> {
         var result: Set<String> = []
         var rest = Substring(text)

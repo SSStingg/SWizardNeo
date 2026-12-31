@@ -4,10 +4,10 @@ import Localization
 import Installer
 
 /// 窗口布局统一常量：所有模式/页面共用同一套最小尺寸，切换不跳变。
-/// 默认宽幅 1280x820（参考图 16:10），三栏：侧边栏 256、日志约 300、中间弹性。
+/// 默认宽幅 1280x740（与网页版比例一致），三栏：侧边栏 256、日志约 300、中间弹性。
 enum WindowLayout {
     static let defaultWidth: CGFloat = 1280
-    static let defaultHeight: CGFloat = 820
+    static let defaultHeight: CGFloat = 740
     static let minWidth: CGFloat = 1100
     static let minHeight: CGFloat = 700
     static let mainPanelMinWidth: CGFloat = 780
@@ -51,16 +51,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             appHeader
-            if appState.coordinator.transportMode != .hekateUSB,
-               !appState.titleModeBoxHiddenThisLaunch,
-               !appState.titleModeBoxPermanentlyHidden {
-                TitleModeBox {
-                    showTitleModeCloseDialog = true
-                }
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
             transportModeGuide
-            transportModePicker
             if isFileManagerPage, appState.fileManager.isConnected {
                 deviceInfoBar
             }
@@ -509,7 +500,18 @@ struct ContentView: View {
                     .font(.system(size: 13.5))
                     .foregroundStyle(SWTheme.textSecondary)
             }
-            Spacer()
+            Spacer(minLength: 8)
+            if appState.coordinator.transportMode != .hekateUSB,
+               !appState.titleModeBoxHiddenThisLaunch,
+               !appState.titleModeBoxPermanentlyHidden {
+                TitleModeBox {
+                    showTitleModeCloseDialog = true
+                }
+                .frame(maxWidth: 720)
+                .layoutPriority(1)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+            Spacer(minLength: 8)
             versionControl
             HStack(spacing: 8) {
                 Circle()
@@ -532,8 +534,8 @@ struct ContentView: View {
             languageMenu
         }
         .padding(.horizontal, 14)
-        .padding(.top, 14)
-        .padding(.bottom, 2)
+        .padding(.top, 9)
+        .padding(.bottom, 0)
     }
 
     /// 顶部版本号（等待 Switch 左边）：点击弹版本信息；
@@ -666,7 +668,7 @@ struct ContentView: View {
     // MARK: - Transport Mode Guide
 
     /// 顶部四模式卡片（参考图）：横排大卡，色标区分，选中发光边框，
-    /// 点卡片切模式；下方分段控件保留，两处状态一致。
+    /// 点卡片切模式（与网页版一致，无重复分段行）。
     private var transportModeGuide: some View {
         HStack(spacing: 10) {
             modeCard(mode: .mtp, color: SWTheme.accent,
@@ -683,7 +685,8 @@ struct ContentView: View {
                      text: tr("在 hekate 下连接，升级大气层整合包使用"), tag: "USB")
         }
         .padding(.horizontal, 12)
-        .padding(.top, 12)
+        .padding(.top, 8)
+        .padding(.bottom, 8)
         .animation(.spring(response: 0.32, dampingFraction: 0.86),
                    value: appState.coordinator.transportMode)
     }
@@ -695,21 +698,21 @@ struct ContentView: View {
         return Button {
             appState.setTransportMode(mode)
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Image(systemName: symbol)
-                    .font(.system(size: 24, weight: .semibold))
+                    .font(.system(size: 20, weight: .semibold))
                     .foregroundStyle(color)
-                    .frame(width: 48, height: 48)
+                    .frame(width: 36, height: 36)
                     .background(color.opacity(0.16),
-                                in: RoundedRectangle(cornerRadius: 14))
+                                in: RoundedRectangle(cornerRadius: 10))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14)
+                        RoundedRectangle(cornerRadius: 10)
                             .strokeBorder(color.opacity(0.35), lineWidth: 1)
                     )
-                VStack(alignment: .leading, spacing: 5) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(mode.displayName)
-                            .font(.system(size: 19, weight: .bold))
+                            .font(.system(size: 17, weight: .bold))
                             .foregroundStyle(SWTheme.textPrimary)
                             .lineLimit(1)
                             .truncationMode(.tail)
@@ -732,7 +735,7 @@ struct ContentView: View {
                         }
                     }
                     Text(text)
-                        .font(.system(size: 13.5))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(SWTheme.textSecondary)
                         .lineLimit(2)
                         .truncationMode(.tail)
@@ -740,33 +743,15 @@ struct ContentView: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: SWTheme.cardRadius))
         }
         .buttonStyle(.plain)
         .swCard(selected: selected, selectedColor: color)
         .disabled(appState.isTransferActive)
         .help(Text(trf("切换到 {0} 模式", mode.displayName)))
-    }
-
-    // MARK: - Transport Mode Picker
-
-    private var transportModePicker: some View {
-        Picker(tr("传输模式"), selection: Binding(
-            get: { appState.coordinator.transportMode },
-            set: { appState.setTransportMode($0) }
-        )) {
-            ForEach(InstallationCoordinator.TransportMode.allCases, id: \.self) { mode in
-                Text(mode.displayName).tag(mode)
-            }
-        }
-        .pickerStyle(.segmented)
-        .controlSize(.large)
-        .font(.system(size: 15, weight: .medium))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .disabled(appState.isTransferActive)
     }
 
     // MARK: - Switch 基本信息栏
@@ -1318,16 +1303,16 @@ private struct TitleModeBox: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 18, weight: .semibold))
+                .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(.orange)
-                .padding(.top, 2)
-            VStack(alignment: .leading, spacing: 3) {
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
                 Text(dbiTitleModeTitle)
-                    .font(.system(size: 17, weight: .bold))
+                    .font(.system(size: 13.5, weight: .bold))
                     .foregroundStyle(SWTheme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(dbiTitleModeTutorialBody)
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 10.5))
                     .foregroundStyle(SWTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1343,14 +1328,12 @@ private struct TitleModeBox: View {
             .help(Text(tr("关闭")))
             .accessibilityLabel(Text(tr("关闭")))
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
         .background(Color.orange.opacity(0.13),
-                    in: RoundedRectangle(cornerRadius: 10))
+                    in: RoundedRectangle(cornerRadius: 9))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
+            RoundedRectangle(cornerRadius: 9)
                 .strokeBorder(Color.orange.opacity(0.38), lineWidth: 1))
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
     }
 }

@@ -123,6 +123,16 @@ The script builds the app, installs it to `/Applications`, and launches it.
 
 ## Changelog
 
+### v1.0.7
+
+- Reliability and safety fixes: upgrade staging errors are no longer mistaken for completion, file replacement is rollback-safe, and backup integrity is verified beyond the folder name.
+- Cancellation is now explicit and works during large-folder expansion and Hekate pack merging, in every language.
+- Large folder expansion and cross-volume copies run in the background, so the UI stays responsive.
+- FTP hardening: response line cap, interrupted-read retry, and data-connection address fallback.
+- External processes get timeouts; reconnect failures use the reconnect budget instead of failing the install.
+- Completed missing localization keys across all 14 languages.
+- UI synced with the web version: removed the duplicate mode row, slimmer mode cards, highlighted SD install entry, centered Title Mode banner, shorter default window.
+
 ### v1.0.6
 
 - Fixed transfer speed dropping to zero during fast DBI/MTP installs.

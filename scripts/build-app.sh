@@ -13,7 +13,7 @@ INSTALL_TO_APPLICATIONS=false
 # 版本号唯一真源是代码里的 AppVersionInfo.current（界面/更新比较同源），
 # 不再取 git tag；发版时改常量，或用 --version=x.y.z 覆盖。
 APP_VERSION="$(sed -n 's/.*static let current = "\([0-9][0-9.]*\)".*/\1/p' "$ROOT_DIR/Sources/SWizardNeo/AppUpdate.swift" | head -n 1)"
-APP_VERSION="${APP_VERSION:-1.0.6}"
+APP_VERSION="${APP_VERSION:-1.0.7}"
 
 for arg in "$@"; do
     case "$arg" in
@@ -192,11 +192,11 @@ if [[ "$INSTALL_TO_APPLICATIONS" == true ]]; then
     # 先暂存新版并校验，再把旧版移到备份路径，最后换入新版；
     # 任一步失败回滚旧版，绝不先删旧版再祈祷新版能落位。
     INSTALL_STAGING_DIR="$(mktemp -d "/Applications/.SWizardNeo.XXXXXX")"
-    BACKUP_APP="/Applications/.SWizardNeo.app.backup-$(date +%Y%m%d-%H%M%S)-$$"
+    BACKUP_APP=""
     INSTALL_COMMITTED=false
     rollback_install() {
         if [[ "$INSTALL_COMMITTED" != true ]]; then
-            if [[ -e "$BACKUP_APP" || -L "$BACKUP_APP" ]]; then
+            if [[ -n "$BACKUP_APP" ]] && [[ -e "$BACKUP_APP" || -L "$BACKUP_APP" ]]; then
                 rm -rf "$TARGET_APP"
                 mv "$BACKUP_APP" "$TARGET_APP" || true
                 echo "⚠️ 安装失败，已回滚旧版到 $TARGET_APP" >&2
@@ -212,10 +212,11 @@ if [[ "$INSTALL_TO_APPLICATIONS" == true ]]; then
     ditto "$APP_DIR" "$INSTALL_STAGING_DIR/${APP_NAME}.app"
     codesign --verify --deep --strict "$INSTALL_STAGING_DIR/${APP_NAME}.app"
     if [[ -e "$TARGET_APP" || -L "$TARGET_APP" ]]; then
-        mv "$TARGET_APP" "$BACKUP_APP"
+        BACKUP_CANDIDATE="/Applications/.SWizardNeo.app.backup-$(date +%Y%m%d-%H%M%S)-$$"
+        mv "$TARGET_APP" "$BACKUP_CANDIDATE"
+        BACKUP_APP="$BACKUP_CANDIDATE"
         echo "旧版已备份到：$BACKUP_APP"
     else
-        BACKUP_APP=""
         echo "未发现旧版，无需备份。"
     fi
     mv "$INSTALL_STAGING_DIR/${APP_NAME}.app" "$TARGET_APP"

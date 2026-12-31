@@ -225,13 +225,26 @@ enum UpgradeStagingEngine {
         // stage 5/6 删除阶段已过，根目录同名条目是新包的，
         // 存在也不能证明旧文件尚存。
         guard journal.stage < 5 else { return .oldGoneOrPartial }
-        let rootNames = Set(((try? FileManager.default
-            .contentsOfDirectory(atPath: volumeURL.path)) ?? [])
-            .map { $0.lowercased() })
-        let allPresent = effectiveDeleteNames.allSatisfy {
-            rootNames.contains($0.lowercased())
+        let fm = FileManager.default
+        guard let rootEntries = try? fm.contentsOfDirectory(atPath: volumeURL.path) else {
+            return .oldGoneOrPartial
         }
-        return allPresent ? .oldIntact : .oldGoneOrPartial
+        let byLower = Dictionary(rootEntries.map { ($0.lowercased(), $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        let allPresentAndNonEmpty = effectiveDeleteNames.allSatisfy { name in
+            guard let actual = byLower[name.lowercased()] else { return false }
+            let url = volumeURL.appendingPathComponent(actual)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { return false }
+            if isDir.boolValue {
+                guard let children = try? fm.contentsOfDirectory(atPath: url.path) else {
+                    return false
+                }
+                return !children.isEmpty
+            }
+            return true
+        }
+        return allPresentAndNonEmpty ? .oldIntact : .oldGoneOrPartial
     }
 
     // MARK: - 删旧前中止清理
@@ -296,13 +309,14 @@ enum UpgradeStagingEngine {
         return true
     }
 
-    /// 自家半成品临时名（拷贝写一半的 .swz-partial-<UUID>）：
-    /// 迁入根目录/合并时一律过滤不迁入，留暂存里随清理删。
+    /// 自家临时名（拷贝半成品 .swz-partial-<UUID> 与原子替换备份 .swz-backup-<UUID>-<编码原名>）：
+    /// 迁入根目录/合并时一律过滤不迁入，留暂存里随清理或 sweepResidues 处理。
     static func isPartialEntryName(_ name: String) -> Bool {
-        let prefix = ".swz-partial-"
-        guard name.hasPrefix(prefix) else { return false }
-        return UUID(uuidString: String(
-            name.dropFirst(prefix.count))) != nil
+        if name.hasPrefix(".swz-partial-"),
+           UUID(uuidString: String(name.dropFirst(".swz-partial-".count))) != nil {
+            return true
+        }
+        return HekateUSBState.parseBackupResidueName(name).isResidue
     }
 
     static func loadJournal(backupRoot: URL) -> Journal? {
@@ -443,6 +457,7 @@ enum UpgradeStagingEngine {
     /// 文件覆盖、文件夹递归合并。幂等可重入：已移走的
     /// 条目不在暂存里，重复执行只移剩下的。
     static func moveStagingToRoot(volumeURL: URL,
+                                  cancelFlag: TransferCancelFlag? = nil,
                                   onProgress: () -> Void = {}) throws {
         let fm = FileManager.default
         let staging = stagingURL(volumeURL: volumeURL)
@@ -451,9 +466,13 @@ enum UpgradeStagingEngine {
             at: staging, includingPropertiesForKeys: nil)
         where child.lastPathComponent != markerName
             && !isPartialEntryName(child.lastPathComponent) {
+            if cancelFlag?.isCancelled == true {
+                throw CancellationError()
+            }
             let target = volumeURL.appendingPathComponent(
                 child.lastPathComponent)
-            try moveEntry(from: child, to: target)
+            try moveEntry(from: child, to: target,
+                          cancelFlag: cancelFlag, onProgress: onProgress)
             onProgress()
         }
     }
@@ -583,9 +602,13 @@ enum UpgradeStagingEngine {
             if stagingComplete || rootHasNew {
                 return .resume(stage: record.stage)
             }
-            // 暂存已移空但标记还在：只剩清理。
-            let stagingChildren = (try? fm.contentsOfDirectory(
-                atPath: staging.path)) ?? []
+            // 暂存已移空但标记还在：只剩清理。读取失败绝不能按空目录误判完成。
+            let stagingChildren: [String]
+            do {
+                stagingChildren = try fm.contentsOfDirectory(atPath: staging.path)
+            } catch {
+                return .askUser(reason: trf("读取暂存目录失败：{0}", error.localizedDescription))
+            }
             if stagingChildren.allSatisfy({ $0 == markerName }) {
                 return .resume(stage: 6)
             }
@@ -642,37 +665,71 @@ enum UpgradeStagingEngine {
 
     /// 递归合并移动：source 条目移入 target 目录，
     /// 同名文件 source 覆盖（sourceWins）或保留 target。
-    private static func mergeMove(from source: URL, into target: URL,
-                                  sourceWins: Bool = true) throws {
+    static func mergeMove(from source: URL, into target: URL,
+                          sourceWins: Bool = true,
+                          cancelFlag: TransferCancelFlag? = nil,
+                          onProgress: () -> Void = {}) throws {
         let fm = FileManager.default
         for child in try fm.contentsOfDirectory(
             at: source, includingPropertiesForKeys: [.isDirectoryKey])
         where !isPartialEntryName(child.lastPathComponent) {
+            if cancelFlag?.isCancelled == true {
+                throw CancellationError()
+            }
             let destination = target.appendingPathComponent(
                 child.lastPathComponent)
-            let childIsDir = (try? child.resourceValues(
-                forKeys: [.isDirectoryKey]))?.isDirectory == true
+            let childIsDir = try child.resourceValues(
+                forKeys: [.isDirectoryKey]).isDirectory == true
             var destIsDir: ObjCBool = false
             let destExists = fm.fileExists(
                 atPath: destination.path, isDirectory: &destIsDir)
             if childIsDir && destExists && destIsDir.boolValue {
                 try mergeMove(from: child, into: destination,
-                              sourceWins: sourceWins)
+                              sourceWins: sourceWins,
+                              cancelFlag: cancelFlag,
+                              onProgress: onProgress)
                 try? fm.removeItem(at: child)
             } else if destExists {
                 if sourceWins {
-                    try fm.removeItem(at: destination)
-                    try fm.moveItem(at: child, to: destination)
+                    let backupName = HekateUSBState.backupResidueName(
+                        forDestinationName: destination.lastPathComponent)
+                    if HekateUSBState.parseBackupResidueName(backupName).originalName == nil {
+                        NSLog("[SWizardNeo] H-12 long filename fallback backup %@ for %@",
+                              backupName, destination.path)
+                    }
+                    let backup = destination.deletingLastPathComponent()
+                        .appendingPathComponent(backupName)
+                    try fm.moveItem(at: destination, to: backup)
+                    do {
+                        try fm.moveItem(at: child, to: destination)
+                    } catch {
+                        do {
+                            try fm.moveItem(at: backup, to: destination)
+                        } catch let restoreError {
+                            NSLog("[SWizardNeo] H-12 rollback failed for %@ -> %@: %@",
+                                  backup.path, destination.path, restoreError.localizedDescription)
+                        }
+                        throw error
+                    }
+                    do {
+                        try fm.removeItem(at: backup)
+                    } catch {
+                        NSLog("[SWizardNeo] H-12 backup cleanup failed for %@: %@",
+                              backup.path, error.localizedDescription)
+                    }
                 } else {
                     try fm.removeItem(at: child)
                 }
             } else {
                 try fm.moveItem(at: child, to: destination)
             }
+            onProgress()
         }
     }
 
-    private static func moveEntry(from source: URL, to target: URL) throws {
+    static func moveEntry(from source: URL, to target: URL,
+                          cancelFlag: TransferCancelFlag? = nil,
+                          onProgress: () -> Void = {}) throws {
         let fm = FileManager.default
         var sourceIsDir: ObjCBool = false
         var targetIsDir: ObjCBool = false
@@ -680,10 +737,37 @@ enum UpgradeStagingEngine {
         let targetExists = fm.fileExists(
             atPath: target.path, isDirectory: &targetIsDir)
         if sourceIsDir.boolValue && targetExists && targetIsDir.boolValue {
-            try mergeMove(from: source, into: target)
+            try mergeMove(from: source, into: target,
+                          cancelFlag: cancelFlag, onProgress: onProgress)
             try? fm.removeItem(at: source)
+        } else if targetExists {
+            let backupName = HekateUSBState.backupResidueName(
+                forDestinationName: target.lastPathComponent)
+            if HekateUSBState.parseBackupResidueName(backupName).originalName == nil {
+                NSLog("[SWizardNeo] H-12 long filename fallback backup %@ for %@",
+                      backupName, target.path)
+            }
+            let backup = target.deletingLastPathComponent()
+                .appendingPathComponent(backupName)
+            try fm.moveItem(at: target, to: backup)
+            do {
+                try fm.moveItem(at: source, to: target)
+            } catch {
+                do {
+                    try fm.moveItem(at: backup, to: target)
+                } catch let restoreError {
+                    NSLog("[SWizardNeo] H-12 rollback failed for %@ -> %@: %@",
+                          backup.path, target.path, restoreError.localizedDescription)
+                }
+                throw error
+            }
+            do {
+                try fm.removeItem(at: backup)
+            } catch {
+                NSLog("[SWizardNeo] H-12 backup cleanup failed for %@: %@",
+                      backup.path, error.localizedDescription)
+            }
         } else {
-            if targetExists { try fm.removeItem(at: target) }
             try fm.moveItem(at: source, to: target)
         }
     }

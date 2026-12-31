@@ -953,6 +953,77 @@ final class MTPFileManagerStateTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
     }
+
+    // M-23 regression: expandUploadJobsOffMain returns structured results and honors cancellation.
+    func testExpandUploadJobsOffMainStructuredResultAndCancellation() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("swz-m23-\(UUID().uuidString)", isDirectory: true)
+        let sub = root.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: sub, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("abc".utf8).write(to: sub.appendingPathComponent("file.txt"))
+        let missing = root.appendingPathComponent("missing.txt")
+
+        let result = MTPFileManagerState.expandUploadJobsOffMain(
+            urls: [root, missing],
+            queueIDs: [UUID(), UUID()],
+            preserveOrder: false)
+        XCTAssertFalse(result.cancelled)
+        XCTAssertEqual(result.missingNames, ["missing.txt"])
+        XCTAssertTrue(result.failures.isEmpty)
+        XCTAssertEqual(result.jobs.count, 3)
+        XCTAssertTrue(result.jobs.contains { $0.name == "file.txt" && $0.size == 3 })
+
+        let cancelledResult = MTPFileManagerState.expandUploadJobsOffMain(
+            urls: [root, missing],
+            queueIDs: [UUID(), UUID()],
+            preserveOrder: false,
+            isCancelled: { true })
+        XCTAssertTrue(cancelledResult.cancelled)
+        XCTAssertTrue(cancelledResult.jobs.isEmpty)
+    }
+
+    // M-23 regression: during upload expansion (transfer == nil), UI cancel wiring
+    // exposes isExpandingUpload == true and cancelCurrentOperation cancels activeExpandCancel.
+    @MainActor
+    func testExpandingUploadCancelWiringWithoutActiveTransfer() {
+        let (state, _, _) = makeState()
+        XCTAssertNil(state.transfer)
+        XCTAssertFalse(state.isExpandingUpload)
+
+        let flag = MTPFileManagerState.CancelFlagBox()
+        state.installExpandCancelForTesting(flag)
+        XCTAssertTrue(state.isExpandingUpload)
+        XCTAssertFalse(flag.isCancelled)
+
+        state.cancelCurrentOperation()
+        XCTAssertTrue(flag.isCancelled)
+
+        state.installExpandCancelForTesting(nil)
+        XCTAssertFalse(state.isExpandingUpload)
+    }
+
+    // M-23 regression: if expansion finishes while cancel prompt is open (transfer still nil,
+    // activeExpandCancel cleared, operation still busy), confirmCancelTransfer must still honor cancel.
+    @MainActor
+    func testConfirmCancelAfterExpansionFinishesStillCancelsBusyOperation() {
+        let (state, _, _) = makeState()
+        state.isBusyOperation = true
+        let flag = MTPFileManagerState.CancelFlagBox()
+        state.installExpandCancelForTesting(flag)
+
+        state.requestCancelTransfer()
+        XCTAssertTrue(state.cancelTransferPrompt)
+
+        // Expansion completes behind the open confirmation prompt.
+        state.installExpandCancelForTesting(nil)
+        XCTAssertNil(state.transfer)
+        XCTAssertFalse(state.isExpandingUpload)
+
+        state.confirmCancelTransfer()
+        XCTAssertFalse(state.cancelTransferPrompt)
+        XCTAssertTrue(state.isCancellingTransfer)
+    }
 }
 
 /// 只 resume 一次的盒：awaitTaskCompletes 竞速用，

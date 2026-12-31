@@ -2,10 +2,10 @@ import XCTest
 @testable import SWizardNeo
 
 final class WindowLayoutTests: XCTestCase {
-    /// 默认宽幅 1280x820（参考图 16:10），最小尺寸统一、切换不跳变。
+    /// 默认宽幅 1280x740（与网页版比例一致），最小尺寸统一、切换不跳变。
     func testUnifiedMinimumFitsDefaultWindow() {
         XCTAssertEqual(WindowLayout.defaultWidth, 1280)
-        XCTAssertEqual(WindowLayout.defaultHeight, 820)
+        XCTAssertEqual(WindowLayout.defaultHeight, 740)
         XCTAssertLessThanOrEqual(WindowLayout.minWidth, WindowLayout.defaultWidth)
         XCTAssertLessThanOrEqual(WindowLayout.minHeight, WindowLayout.defaultHeight)
         // 主区 + 日志栏最小宽（含分隔线余量）放得进默认窗口宽。

@@ -309,7 +309,19 @@ final class MTPFileManagerState {
     private var conflictContinuation: CheckedContinuation<ConflictDecision, Never>?
     private var confirmContinuation: CheckedContinuation<Bool, Never>?
     private var applyToAllDecision: ConflictDecision?
+    final class CancelFlagBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
+    }
     private var batchCancelRequested = false
+    private(set) var activeExpandCancel: CancelFlagBox?
+    var isExpandingUpload: Bool { activeExpandCancel != nil }
+    private var activeDownloadMoveCancel: CancelFlagBox?
+    func installExpandCancelForTesting(_ box: CancelFlagBox?) {
+        activeExpandCancel = box
+    }
     private var transferStartedAt: Date?
     private var listingToken = UUID()
     /// 操作代次：旧操作收尾不许清新操作的 busy/传输状态。
@@ -1378,7 +1390,7 @@ final class MTPFileManagerState {
 
     /// 点底部「取消」：先弹窗确认，不直接断。
     func requestCancelTransfer() {
-        guard transfer != nil, !isCancellingTransfer else { return }
+        guard transfer != nil || activeExpandCancel != nil, !isCancellingTransfer else { return }
         cancelTransferPrompt = true
     }
 
@@ -1391,7 +1403,8 @@ final class MTPFileManagerState {
     /// 恢复失败则自动重连（不用再输管理员密码）。
     func confirmCancelTransfer() {
         cancelTransferPrompt = false
-        guard transfer != nil, !isCancellingTransfer else { return }
+        guard transfer != nil || activeExpandCancel != nil || isBusyOperation,
+              !isCancellingTransfer else { return }
         isCancellingTransfer = true
         log(tr("正在取消传输…"), level: .warning)
         cancelCurrentOperation()
@@ -1431,6 +1444,8 @@ final class MTPFileManagerState {
         discardPendingUploads(status: .cancelled)
         batchCancelRequested = true
         deleteCancelRequested = true
+        activeExpandCancel?.cancel()
+        activeDownloadMoveCancel?.cancel()
         daemon.cancelCurrent()
         if conflictPrompt != nil { resolveConflict(.stop) }
         if confirmPrompt != nil { resolveConfirm(false) }
@@ -1500,7 +1515,7 @@ final class MTPFileManagerState {
 
     // MARK: - 上传
 
-    private struct UploadJob {
+    struct UploadJob: Sendable {
         let queueID: UUID
         let source: URL
         /// 相对目标目录的子目录段（空表示直接传到目标目录）。
@@ -1510,15 +1525,29 @@ final class MTPFileManagerState {
         let isDirectory: Bool
     }
 
-    private func expandUploadJobs(urls: [URL], queueIDs: [UUID],
-                                  preserveOrder: Bool) -> [UploadJob] {
+    struct ExpandUploadResult: Sendable {
+        var jobs: [UploadJob] = []
+        var missingNames: [String] = []
+        var failures: [(queueID: UUID, name: String, message: String)] = []
+        var cancelled = false
+    }
+
+    nonisolated static func expandUploadJobsOffMain(
+        urls: [URL], queueIDs: [UUID], preserveOrder: Bool,
+        isCancelled: @Sendable () -> Bool = { false }
+    ) -> ExpandUploadResult {
+        var result = ExpandUploadResult()
         var jobs: [UploadJob] = []
         let fileManager = FileManager.default
         for (index, url) in urls.enumerated() {
+            if isCancelled() || Task.isCancelled {
+                result.cancelled = true
+                return result
+            }
             let queueID = queueIDs[index]
             var isDirectory: ObjCBool = false
             guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
-                log(trf("跳过不存在的文件：{0}", url.lastPathComponent), level: .warning)
+                result.missingNames.append(url.lastPathComponent)
                 continue
             }
             if !isDirectory.boolValue {
@@ -1554,6 +1583,10 @@ final class MTPFileManagerState {
                     return false
                 }) {
                 for case let child as URL in enumerator {
+                    if isCancelled() || Task.isCancelled {
+                        result.cancelled = true
+                        return result
+                    }
                     var childComponents =
                         child.standardizedFileURL.pathComponents
                     if !childComponents.starts(with: rootComponents) {
@@ -1584,20 +1617,22 @@ final class MTPFileManagerState {
             }
             if let error = failure.error {
                 jobs.removeSubrange(firstJob...)
-                setQueueStatus([queueID], .failed)
-                log(trf("上传 {0} 失败：{1}", url.lastPathComponent, error.localizedDescription),
-                    level: .error)
+                result.failures.append((queueID, url.lastPathComponent, error.localizedDescription))
             }
         }
-        if preserveOrder { return jobs }
-        // 目录先于其内容，浅层先于深层
-        return jobs.sorted {
-            let depthL = $0.relativeDirectories.count + ($0.isDirectory ? 0 : 1)
-            let depthR = $1.relativeDirectories.count + ($1.isDirectory ? 0 : 1)
-            if depthL != depthR { return depthL < depthR }
-            if $0.name != $1.name { return $0.name < $1.name }
-            return $0.source.path < $1.source.path // 严格弱序兜底
+        if preserveOrder {
+            result.jobs = jobs
+        } else {
+            // 目录先于其内容，浅层先于深层
+            result.jobs = jobs.sorted {
+                let depthL = $0.relativeDirectories.count + ($0.isDirectory ? 0 : 1)
+                let depthR = $1.relativeDirectories.count + ($1.isDirectory ? 0 : 1)
+                if depthL != depthR { return depthL < depthR }
+                if $0.name != $1.name { return $0.name < $1.name }
+                return $0.source.path < $1.source.path // 严格弱序兜底
+            }
         }
+        return result
     }
 
     /// 受限分区过滤后剪目录 job：无保留后代文件的目录不建
@@ -1943,8 +1978,38 @@ final class MTPFileManagerState {
                 level: .warning)
             return
         }
-        var jobs = expandUploadJobs(urls: urls, queueIDs: pending.queueIDs,
-                                    preserveOrder: storage.isInstallEntrance)
+        let preserveOrder = storage.isInstallEntrance
+        let expandQueueIDs = pending.queueIDs
+        let expandCancel = CancelFlagBox()
+        activeExpandCancel = expandCancel
+        let expanded = await Task.detached(priority: .userInitiated) {
+            Self.expandUploadJobsOffMain(urls: urls, queueIDs: expandQueueIDs,
+                                         preserveOrder: preserveOrder,
+                                         isCancelled: { expandCancel.isCancelled })
+        }.value
+        if activeExpandCancel === expandCancel {
+            activeExpandCancel = nil
+        }
+        guard operationGeneration == generation,
+              sessionEpoch == epochAtStart else {
+            setQueueStatus(pending.queueIDs, .skipped)
+            log(tr("上传已中止：会话已变更。"), level: .warning)
+            return
+        }
+        if expanded.cancelled || batchCancelRequested {
+            setQueueStatus(pending.queueIDs, .skipped)
+            log(tr("上传已取消。"), level: .warning)
+            return
+        }
+        for name in expanded.missingNames {
+            log(trf("跳过不存在的文件：{0}", name), level: .warning)
+        }
+        for failure in expanded.failures {
+            setQueueStatus([failure.queueID], .failed)
+            log(trf("上传 {0} 失败：{1}", failure.name, failure.message),
+                level: .error)
+        }
+        var jobs = expanded.jobs
         guard !jobs.isEmpty else {
             setQueueStatus(pending.queueIDs, .skipped)
             errorMessage = tr("所选文件展开后为空（可能不存在或读不到），未上传。")
@@ -2506,8 +2571,8 @@ final class MTPFileManagerState {
     /// 分隔符、`.`/`..` 等一律拒绝，绝不让下载写出目标目录。
     /// 先过与上传同一套文件名校验，再验落点父目录确为目标目录
     /// （双保险，防 appendingPathComponent 的路径穿越语义）。
-    static func validatedDownloadURL(directory: URL,
-                                     deviceName: String) throws -> URL {
+    nonisolated static func validatedDownloadURL(directory: URL,
+                                                 deviceName: String) throws -> URL {
         if let invalid = MTPFileNameValidator.validate(deviceName) {
             throw MTPDaemonError(
                 code: "INVALID_NAME",
@@ -2568,17 +2633,31 @@ final class MTPFileManagerState {
             }
         }
         try checkOperationCurrent(generation)
-        let existingNames = Set((try? FileManager.default.contentsOfDirectory(
-            atPath: directory.path)) ?? [])
-        let finalName = Self.uniqueName(item.name, existing: existingNames)
-        // 改名后的落点同样验一遍（长度等），不直接拼路径
-        let finalURL = try Self.validatedDownloadURL(
-            directory: directory, deviceName: finalName)
-        do {
-            try FileManager.default.moveItem(at: stagedURL, to: finalURL)
-        } catch {
-            try FileManager.default.copyItem(at: stagedURL, to: finalURL)
+        let itemName = item.name
+        let moveCancel = CancelFlagBox()
+        activeDownloadMoveCancel = moveCancel
+        defer {
+            if activeDownloadMoveCancel === moveCancel {
+                activeDownloadMoveCancel = nil
+            }
         }
+        let finalName: String = try await Task.detached(priority: .userInitiated) {
+            if moveCancel.isCancelled { throw CancellationError() }
+            let existingNames = Set((try? FileManager.default.contentsOfDirectory(
+                atPath: directory.path)) ?? [])
+            let name = Self.uniqueName(itemName, existing: existingNames)
+            // 改名后的落点同样验一遍（长度等），不直接拼路径
+            let finalURL = try Self.validatedDownloadURL(
+                directory: directory, deviceName: name)
+            if moveCancel.isCancelled { throw CancellationError() }
+            do {
+                try FileManager.default.moveItem(at: stagedURL, to: finalURL)
+            } catch {
+                try FileManager.default.copyItem(at: stagedURL, to: finalURL)
+            }
+            return name
+        }.value
+        try checkOperationCurrent(generation)
         batchCompletedBytes += item.size
         log(trf("已下载 {0}。", finalName))
         return 1
@@ -2807,7 +2886,7 @@ final class MTPFileManagerState {
     // MARK: - 工具
 
     /// 同名时生成「名称 2.扩展名」「名称 3.扩展名」…
-    static func uniqueName(_ name: String, existing: Set<String>) -> String {
+    nonisolated static func uniqueName(_ name: String, existing: Set<String>) -> String {
         let lowered = Set(existing.map { $0.lowercased() })
         guard lowered.contains(name.lowercased()) else { return name }
         let nsName = name as NSString

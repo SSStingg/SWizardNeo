@@ -7,7 +7,7 @@ import Observation
 /// 应用版本唯一真源：界面、Info.plist（构建脚本读此常量）、更新比较都以它为准。
 /// 发新版时只改这里（或构建时 --version 覆盖），不要再从 git tag 推版本号。
 enum AppVersionInfo {
-    static let current = "1.0.6"
+    static let current = "1.0.7"
     static let githubURL = URL(string: "https://github.com/SSStingg/SWizardNeo")!
     static let latestReleaseAPIURL = URL(
         string: "https://api.github.com/repos/SSStingg/SWizardNeo/releases/latest")!
@@ -436,7 +436,7 @@ final class AppUpdateState {
     nonisolated static func detachMountPoint(
         _ mountPoint: URL,
         run: (String, [String]) throws -> Void = { executable, arguments in
-            _ = try AppUpdateState.runProcess(executable, arguments)
+            _ = try AppUpdateState.runProcess(executable, arguments, timeout: 20)
         }
     ) {
         if (try? run("/usr/bin/hdiutil",
@@ -1004,7 +1004,8 @@ final class AppUpdateState {
 
     @discardableResult
     nonisolated static func runProcess(_ executable: String,
-                                       _ arguments: [String]) throws -> String {
+                                       _ arguments: [String],
+                                       timeout: TimeInterval = 120) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -1012,8 +1013,48 @@ final class AppUpdateState {
         process.standardOutput = outputPipe
         process.standardError = outputPipe
         try process.run()
+
+        final class WatchdogState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var timedOut = false
+            private let process: Process
+            init(_ process: Process) { self.process = process }
+            func triggerTerminate() -> Int32? {
+                lock.withLock {
+                    guard process.isRunning else { return nil }
+                    timedOut = true
+                    let pid = process.processIdentifier
+                    process.terminate()
+                    return pid
+                }
+            }
+            func killIfStillRunning(pid: Int32) {
+                lock.withLock {
+                    guard process.isRunning else { return }
+                    kill(pid, SIGKILL)
+                }
+            }
+            func didTimeOut() -> Bool { lock.withLock { timedOut } }
+        }
+        let watchdog = WatchdogState(process)
+        let queue = DispatchQueue.global(qos: .utility)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + timeout)
+        timer.setEventHandler {
+            guard let pid = watchdog.triggerTerminate() else { return }
+            queue.asyncAfter(deadline: .now() + 2) {
+                watchdog.killIfStillRunning(pid: pid)
+            }
+        }
+        timer.resume()
+        defer { timer.cancel() }
+
         let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        if watchdog.didTimeOut() {
+            throw AppUpdateError.operationFailed(
+                detail: trf("{0} 执行超时（超过 {1} 秒）", executable, Int(timeout)))
+        }
         let output = String(data: data, encoding: .utf8) ?? ""
         guard process.terminationStatus == 0 else {
             throw AppUpdateError.operationFailed(
